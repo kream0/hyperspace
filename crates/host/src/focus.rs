@@ -129,6 +129,7 @@ pub fn win32_code(hresult: i32) -> u32 {
 /// The verdict for the window last looked at, kept by window and process,
 /// so that a run of keys or clicks on one window costs one look.
 pub struct Cache {
+    /// The window and process `state` is kept for; None when it is not kept.
     last: Option<(usize, u32)>,
     state: Target,
 }
@@ -140,11 +141,14 @@ impl Cache {
 
     /// The verdict for window `hwnd` (as an integer, 0 for none) of process
     /// `pid` (0 when the window has gone): `look` runs only when either has
-    /// changed, and never without a window.
-    pub fn get(&mut self, hwnd: usize, pid: u32, look: impl FnOnce() -> Target) -> &Target {
+    /// changed or the last verdict was not kept, and never without a window.
+    /// `look` gives the verdict and whether it lasts: one that does not is
+    /// returned for this event only.
+    pub fn get(&mut self, hwnd: usize, pid: u32, look: impl FnOnce() -> (Target, bool)) -> &Target {
         if self.last != Some((hwnd, pid)) {
-            self.last = Some((hwnd, pid));
-            self.state = if hwnd == 0 || pid == 0 { Target::NoWindow } else { look() };
+            let (state, lasts) = if hwnd == 0 || pid == 0 { (Target::NoWindow, true) } else { look() };
+            self.last = if lasts { Some((hwnd, pid)) } else { None };
+            self.state = state;
         }
         &self.state
     }
@@ -167,15 +171,15 @@ impl Posts {
 
     /// The answer for window `hwnd` of process `pid`: `post` runs only for a
     /// window not among the last `POSTS_KEPT` asked about. Only a lasting
-    /// answer is kept: the message went through, or Windows refused it
-    /// (error 5). Any other (the window had just closed, a full message
-    /// queue) says nothing about the next message, so it is asked again.
+    /// answer is kept (see `lasts`). Any other is not kept here, nor is the
+    /// verdict it settles kept in the `Cache` (see `Judge`), so the next
+    /// event to that window posts again.
     pub fn answer(&mut self, hwnd: usize, pid: u32, post: impl FnOnce() -> Result<(), u32>) -> Result<(), u32> {
         if let Some((_, answer)) = self.kept.iter().find(|(key, _)| *key == (hwnd, pid)) {
             return *answer;
         }
         let answer = post();
-        if answer == Ok(()) || answer == Err(ACCESS_DENIED) {
+        if lasts(answer) {
             if self.kept.len() == POSTS_KEPT {
                 self.kept.pop_front();
             }
@@ -183,6 +187,13 @@ impl Posts {
         }
         answer
     }
+}
+
+/// Whether an answer to a test message holds for the next one too: it went
+/// through, or Windows refused it (error 5). Any other (the window had just
+/// closed, a full message queue) says nothing about the next message.
+fn lasts(answer: Result<(), u32>) -> bool {
+    answer == Ok(()) || answer == Err(ACCESS_DENIED)
 }
 
 /// What a probe keeps between looks: the last verdict for keys and the last
@@ -205,10 +216,13 @@ impl Judge {
     /// kept under `root`, the top-level window as an integer (the controls
     /// of one window share it), and `pid`, the process of the window that
     /// gets the event (0 if none). `state` reads that process's level, and
-    /// runs only when `root` or `pid` changed. `post` sends the test message
-    /// to the window that gets the event, which may be a control inside
-    /// `root`, and runs only when the level cannot be read and no answer is
-    /// kept for `root` and `pid`.
+    /// runs only when `root` or `pid` changed, or the last verdict was not
+    /// kept. `post` sends the test message to the window that gets the
+    /// event, which may be a control inside `root`, and runs only when the
+    /// level cannot be read and no answer is kept for `root` and `pid`. A
+    /// verdict settled by an answer that does not last (see `lasts`) is
+    /// returned for this event only: the next event asks again. One that the
+    /// level alone settled is kept.
     pub fn target(
         &mut self,
         aim: Aim,
@@ -225,10 +239,10 @@ impl Judge {
         cache.get(root, pid, || {
             let state = state();
             if !*test || !matches!(state, Target::Unknown { .. }) {
-                return state;
+                return (state, true);
             }
             let answer = posts.answer(root, pid, post);
-            settle(state, answer)
+            (settle(state, answer), lasts(answer))
         })
     }
 }
@@ -239,8 +253,11 @@ pub const SAID_EPISODES: u32 = 5;
 /// What a session's keys, clicks and wheel turns met.
 #[derive(Default)]
 struct Episodes {
-    /// For keys and for the pointer: the last event that told went to a
-    /// window that refuses input. Input is refused while either is.
+    /// For keys and for the pointer: the last look that told found a window
+    /// that refuses input. A look is made by an event, or between events by
+    /// a key that landed (see `FocusWatch::on_input`) or by
+    /// `FocusWatch::refresh`, and only an event sets it. Input is refused
+    /// while either is.
     blocked: [bool; 2],
     /// Times input started being refused.
     episodes: u32,
@@ -399,10 +416,33 @@ impl FocusWatch {
         self.episodes.on_event(Aim::Pointer, &Target::NotHigher).or(line)
     }
 
-    /// The last key, or the last click or wheel turn, that told went to a
-    /// window that refuses input. A look that finds no window, or one whose
-    /// level is unknown, leaves it as it was; a key that lands also looks
-    /// again under a refused pointer (see `on_input`).
+    /// Looks again, between events, at whatever is refused: the window in
+    /// front for refused keys, the window under the pointer for a refused
+    /// pointer, through the same probe and cache as an event. A normal
+    /// window there clears it, and the line to log, if any, is the one that
+    /// says input is back once both are clear. Anything else changes
+    /// nothing and says nothing. It never starts a refusal nor counts one,
+    /// and looks at nothing when the watch is off or nothing is refused.
+    /// So someone who typed into a window that runs as administrator, then
+    /// clicked a normal window and only reads, is not left refused until
+    /// their next key.
+    #[allow(dead_code)] // called on the status tick, in a later change
+    pub fn refresh(&mut self) -> Option<String> {
+        let probe = self.probe.as_mut()?;
+        let mut line = None;
+        for aim in [Aim::Keyboard, Aim::Pointer] {
+            if self.episodes.blocked[slot(aim)] && *probe.target(aim) == Target::NotHigher {
+                line = self.episodes.on_event(aim, &Target::NotHigher).or(line);
+            }
+        }
+        line
+    }
+
+    /// Whether a key, or a click or wheel turn, would now go to a window that
+    /// refuses input, as far as the last look at each tells: the last event
+    /// aimed there, a look by a key that landed (see `on_input`) or by
+    /// `refresh`. A look that finds no window, or one whose level is
+    /// unknown, leaves it as it was.
     #[allow(dead_code)] // for the client's status message, in a later change
     pub fn input_blocked(&self) -> bool {
         self.episodes.blocked()
@@ -901,6 +941,111 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_looks_again_at_refused_keys_and_only_a_normal_window_in_front_clears_them() {
+        // Typing into a terminal that runs as administrator: keys refused.
+        let mut w = watched(Ok(false), false);
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert!(w.watch.on_input(&KEY).unwrap().starts_with("input refused: "));
+        // Still in front, then no window or an unknown one there: nothing
+        // changes and nothing is said; only the keys are looked at.
+        assert_eq!(w.watch.refresh(), None);
+        *w.keys.borrow_mut() = Target::NoWindow;
+        assert_eq!(w.watch.refresh(), None);
+        *w.keys.borrow_mut() = unknown(Some("x.exe"), "cannot open its process");
+        assert_eq!(w.watch.refresh(), None);
+        assert_eq!(*w.asked.borrow(), [K, K, K, K]);
+        assert!(w.watch.input_blocked());
+        assert!(!w.watch.episodes.unknown_said);
+        // A click on a normal window lands and brings it in front, then only
+        // reading: the next refresh finds it there, and input is back.
+        assert_eq!(w.watch.on_input(&CLICK), None);
+        assert!(w.watch.input_blocked());
+        *w.keys.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        assert_eq!(*w.asked.borrow(), [K, K, K, K, P, K]);
+        // Nothing refused: a refresh looks at nothing and says nothing, even
+        // with refusing windows in front and under the pointer.
+        w.answer(higher("a.exe"));
+        for _ in 0..10 {
+            assert_eq!(w.watch.refresh(), None);
+        }
+        assert_eq!(w.asked.borrow().len(), 6);
+        assert!(!w.watch.input_blocked());
+        // Never counted, never a new refusal.
+        assert_eq!(w.watch.blocked_events(), 1);
+        assert_eq!(w.watch.episodes.episodes, 1);
+    }
+
+    #[test]
+    fn a_refresh_looks_again_under_a_refused_pointer_and_says_input_is_back_once_both_are_clear() {
+        let mut w = watched(Ok(false), false);
+        // A wheel turn over a window that runs as administrator, and keys
+        // into one too.
+        assert!(w.watch.on_input(&WHEEL).unwrap().starts_with("input refused: "));
+        assert_eq!(w.watch.on_input(&KEY), None);
+        assert_eq!(*w.asked.borrow(), [P, K]);
+        // Both still there: both looked at, nothing changes.
+        assert_eq!(w.watch.refresh(), None);
+        assert_eq!(*w.asked.borrow(), [P, K, K, P]);
+        // A normal window in front now: keys clear, but the pointer is still
+        // refused, so nothing is said.
+        *w.keys.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.refresh(), None);
+        assert!(w.watch.input_blocked());
+        // No window, then an unknown one, under the pointer: still refused.
+        *w.pointer.borrow_mut() = Target::NoWindow;
+        assert_eq!(w.watch.refresh(), None);
+        *w.pointer.borrow_mut() = unknown(None, "cannot open its process");
+        assert_eq!(w.watch.refresh(), None);
+        assert!(w.watch.input_blocked());
+        assert_eq!(*w.asked.borrow(), [P, K, K, P, K, P, P, P]);
+        assert!(!w.watch.episodes.unknown_said);
+        // A normal window under the pointer too: input is back.
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        assert_eq!(w.asked.borrow().len(), 9);
+        assert_eq!(w.watch.blocked_events(), 2);
+        assert_eq!(w.watch.episodes.episodes, 1);
+        // Both refused again, both clear by the next refresh: one line.
+        w.answer(higher("b.exe"));
+        assert!(w.watch.on_input(&KEY).unwrap().starts_with("input refused: "));
+        assert_eq!(w.watch.on_input(&CLICK), None);
+        w.answer(Target::NotHigher);
+        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
+        assert_eq!(w.watch.refresh(), None);
+        assert!(!w.watch.input_blocked());
+        assert_eq!(w.watch.blocked_events(), 4);
+        assert_eq!(w.watch.episodes.episodes, 2);
+    }
+
+    #[test]
+    fn a_refresh_does_nothing_when_the_watch_is_off_or_nothing_is_refused() {
+        for (admin, view_only) in
+            [(Ok(true), false), (Err("cannot open its access token".to_string()), false), (Ok(false), true)]
+        {
+            let mut w = watched(admin.clone(), view_only);
+            for _ in 0..3 {
+                assert_eq!(w.watch.on_input(&KEY), None);
+                assert_eq!(w.watch.refresh(), None);
+            }
+            assert!(!w.made.get(), "{admin:?}, view only {view_only}");
+            assert!(w.asked.borrow().is_empty(), "{admin:?}, view only {view_only}");
+        }
+        let mut off = FocusWatch::off();
+        assert_eq!(off.refresh(), None);
+        assert!(!off.input_blocked());
+        // Watching, but nothing refused yet: no look, even with refusing
+        // windows in front and under the pointer.
+        let mut w = watched(Ok(false), false);
+        assert_eq!(w.watch.refresh(), None);
+        assert!(w.asked.borrow().is_empty());
+        assert_eq!(w.watch.blocked_events(), 0);
+        assert_eq!(w.watch.episodes.episodes, 0);
+    }
+
+    #[test]
     fn only_a_host_known_to_run_without_administrator_rights_looks() {
         for (admin, view_only) in
             [(Ok(true), false), (Err("cannot open its access token".to_string()), false), (Ok(false), true)]
@@ -933,7 +1078,7 @@ mod tests {
         let looks = Cell::new(0);
         let look = |t: Target| {
             looks.set(looks.get() + 1);
-            t
+            (t, true)
         };
         let mut c = Cache::new();
         assert_eq!(c.get(0x10, 40, || look(higher("a.exe"))), &higher("a.exe"));
@@ -954,6 +1099,13 @@ mod tests {
         // Back to a window seen before: looked at again (only the last is kept).
         assert_eq!(c.get(0x20, 44, || look(Target::NotHigher)), &Target::NotHigher);
         assert_eq!(looks.get(), 4);
+        // A verdict that does not last is given once: the same window and
+        // process is looked at again, until a verdict lasts.
+        assert_eq!(c.get(0x30, 48, || (Target::NoWindow, false)), &Target::NoWindow);
+        assert_eq!(c.get(0x30, 48, || (unknown(None, "test"), false)), &unknown(None, "test"));
+        assert_eq!(c.get(0x30, 48, || look(higher("d.exe"))), &higher("d.exe"));
+        assert_eq!(c.get(0x30, 48, || look(Target::NotHigher)), &higher("d.exe"));
+        assert_eq!(looks.get(), 5);
     }
 
     #[test]
@@ -1000,15 +1152,22 @@ mod tests {
         assert_eq!(p.answer(0x20, 44, || Ok(())), Ok(()));
         assert_eq!(p.answer(0x20, 44, || Err(ACCESS_DENIED)), Ok(()));
         assert_eq!(p.kept.len(), 2);
-        // Through the judge: error 1400 and then error 5 for the same window
-        // is a refusal, kept.
+        // Through the judge, two clicks on the same window with nothing in
+        // between: error 1400 (the control under the pointer had just
+        // closed), then error 5, is a refusal on the second click, kept.
         let state = || unknown(Some("x.exe"), "cannot open its process");
         let refused = Target::Higher { name: Some("x.exe".into()), admin: false };
         let mut j = Judge::new(true);
         assert_eq!(j.target(P, 0x30, 48, state, || Err(INVALID_WINDOW)), &Target::NoWindow);
-        assert_eq!(j.target(P, 0x40, 52, || Target::NotHigher, || Ok(())), &Target::NotHigher);
         assert_eq!(j.target(P, 0x30, 48, state, || Err(ACCESS_DENIED)), &refused);
+        assert_eq!(j.target(P, 0x30, 48, || panic!("looked again"), || panic!("posted again")), &refused);
         assert_eq!(j.target(K, 0x30, 48, state, || panic!("posted again")), &refused);
+        // Keys too: a full message queue, then a message that goes through,
+        // on the same window.
+        let full = j.target(K, 0x50, 52, state, || Err(1816)).clone();
+        assert!(matches!(&full, Target::Unknown { reason, .. } if reason.ends_with("failed with error 1816")), "{full:?}");
+        assert_eq!(j.target(K, 0x50, 52, state, || Ok(())), &Target::NotHigher);
+        assert_eq!(j.target(K, 0x50, 52, || panic!("looked again"), || panic!("posted again")), &Target::NotHigher);
     }
 
     #[test]
