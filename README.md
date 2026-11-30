@@ -25,11 +25,12 @@ Grab both downloads from the [latest release](https://github.com/kream0/hyperspa
 
 **If a window that runs as administrator is often in front on the PC** (an
 administrator terminal, an installer), start the host as administrator:
-right-click `hyperspace-host.exe` and choose *Run as administrator*, or run
-the command above from an administrator terminal. Otherwise the remote mouse
-and keyboard cannot reach that window. The host says at start which way it
-runs. Use the same Windows account, or the host makes a new pairing key (see
-[Limitations](#limitations)).
+right-click `hyperspace-host.exe` and choose *Run as administrator*, or open
+an administrator terminal, `cd` to the unzipped folder (such a terminal
+starts in System32) and run the command above there. Otherwise the remote
+mouse and keyboard cannot reach that window. The host says at start which
+way it runs. Use the same Windows account, or the host makes a new pairing
+key (see [Limitations](#limitations)).
 
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
