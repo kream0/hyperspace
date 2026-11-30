@@ -140,8 +140,8 @@ impl Repairs {
 
 /// The line that closes a session: what it sent, then the repair totals (the
 /// keyframes beside the frames), without the rises of the 5-second line.
-/// `blocked_events` of the input events came while a window that runs as
-/// administrator was in front.
+/// `blocked_events` of the input events (keys, clicks, wheel turns) went to
+/// a window with higher rights, which Windows keeps them from.
 fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64, blocked_events: u64) -> String {
     let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
     let r = Repairs::now(st);
@@ -567,7 +567,7 @@ impl Server {
                 }
                 for (seq, ev) in evs.iter() {
                     if s.input_rx.accept(seq) {
-                        if let Some(line) = s.focus.on_input() {
+                        if let Some(line) = s.focus.on_input(&ev) {
                             log!("{line}");
                         }
                         s.injector.inject(ev);
@@ -840,12 +840,12 @@ mod tests {
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
              13 keyframe requests, 350 resend requests, 1 too old to resend"
         );
-        // Input that came while a window running as administrator was in
-        // front, and so did not land: said beside the count.
+        // Input that went to a window with higher rights, and so did not
+        // land: said beside the count.
         assert_eq!(
             ended_line(3, 12.34, &st, 52, 40),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events \
-             (40 while an administrator window was in front), 13 keyframe requests, 350 resend requests, \
+             (40 refused by a window with higher rights), 13 keyframe requests, 350 resend requests, \
              1 too old to resend"
         );
     }

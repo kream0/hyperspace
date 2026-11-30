@@ -357,13 +357,14 @@ a client is connected.
 - UAC prompts and the lock/login screen run on Windows' secure desktop, which
   a normal process can neither capture nor control: the stream pauses until
   it is dismissed locally.
-- When a window that runs as administrator is in front on the PC (an
-  administrator terminal, an installer), Windows drops the remote mouse and
-  keyboard while the picture keeps coming. To control such windows, start
-  `hyperspace-host` as administrator: right-click it and choose *Run as
-  administrator*, or start it from an administrator terminal. The host says
-  at startup whether it runs as administrator, and its log says when a window
-  that runs as administrator keeps the input from landing. Elevate with the
+- Windows drops remote input aimed at a window that runs as administrator
+  (an administrator terminal, an installer) while the picture keeps coming:
+  keys typed while such a window is in front, and clicks and wheel turns on
+  it. Clicking a normal window or the taskbar gives control back. To control
+  such windows too, start `hyperspace-host` as administrator: right-click it
+  and choose *Run as administrator*, or start it from an administrator
+  terminal. The host says at startup whether it runs as administrator, and
+  its log says when such a window refuses the input. Elevate with the
   same Windows account: the pairing key and the relay setting are kept per
   account, in `%APPDATA%\hyperspace`, so under another account the host finds
   no key, makes a new one (its log says "generated a new pairing key") and
