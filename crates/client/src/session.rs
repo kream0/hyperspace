@@ -546,6 +546,15 @@ fn input_flag(handler: &mut dyn Handler, last: &mut bool, blocked: bool) {
     }
 }
 
+/// A session ended: whether the next one's host refuses input is not known,
+/// so a refusal the handler heard of is taken down without a word, and the
+/// next session starts from not refused.
+fn input_flag_session_ended(handler: &mut dyn Handler, last: &mut bool) {
+    if std::mem::take(last) {
+        handler.input_blocked_reset();
+    }
+}
+
 /// Receives the stream. Called on the network thread.
 pub trait Handler {
     /// Decode and present. Return false if the decoder needs a keyframe to continue.
@@ -554,9 +563,13 @@ pub trait Handler {
     fn cursor_visible(&mut self, visible: bool);
     /// Whether a window on the PC refuses the remote mouse and keyboard, as
     /// the host's STATUS says (a host before 0.3.2 never says so). Called
-    /// only when it changes; it starts false and carries across reconnects,
-    /// so a new session that is not refused says so.
+    /// only when it changes. Each session starts from false: one that ends
+    /// while refused calls `input_blocked_reset` instead.
     fn input_blocked(&mut self, blocked: bool);
+    /// The session ended while input was refused. Take any notice down, but
+    /// without saying input is accepted again: that is not known, only that
+    /// the next session's host has not said yet.
+    fn input_blocked_reset(&mut self);
     fn stats(&mut self, stats: &Stats);
     /// Called once per loop iteration (at least every 20 ms), frames or not.
     fn idle(&mut self) {}
@@ -893,8 +906,7 @@ pub fn run_sessions(
 ) -> Exit {
     let mut wait = RETRY_FIRST;
     let mut cut = opts.cut_first_session;
-    // What the handler last heard: a new session starts from it, so the
-    // first STATUS it sends clears a refusal the last one left.
+    // What the handler last heard in this session, about refused input.
     let mut input_blocked = false;
     loop {
         let began = Instant::now();
@@ -908,6 +920,7 @@ pub fn run_sessions(
             relay.as_deref_mut(),
             &mut input_blocked,
         );
+        input_flag_session_ended(handler, &mut input_blocked);
         if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
             if exit == Exit::Local && conn.relayed {
                 // The goodbyes are queued on the relay link: give it a moment
@@ -1098,9 +1111,37 @@ mod tests {
         }
     }
 
-    /// Hears only `input_blocked`.
+    /// What a handler heard about refused input.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Heard {
+        /// `input_blocked`: the client logs `input_blocked_line` and the Mac
+        /// shows the notice in its title, or takes it down.
+        Blocked(bool),
+        /// `input_blocked_reset`: the Mac takes the notice down; no line.
+        Reset,
+    }
+
+    /// Hears only about refused input.
     #[derive(Default)]
-    struct Flags(Vec<bool>);
+    struct Flags(Vec<Heard>);
+
+    impl Flags {
+        /// The lines the client logged.
+        fn lines(&self) -> Vec<&'static str> {
+            self.0
+                .iter()
+                .filter_map(|h| match h {
+                    Heard::Blocked(b) => Some(input_blocked_line(*b)),
+                    Heard::Reset => None,
+                })
+                .collect()
+        }
+
+        /// Whether the Mac's title shows the notice.
+        fn notice(&self) -> bool {
+            self.0.last() == Some(&Heard::Blocked(true))
+        }
+    }
 
     impl Handler for Flags {
         fn video_frame(&mut self, _: &Frame) -> bool {
@@ -1109,7 +1150,10 @@ mod tests {
         fn cursor_shape(&mut self, _: CursorShape) {}
         fn cursor_visible(&mut self, _: bool) {}
         fn input_blocked(&mut self, blocked: bool) {
-            self.0.push(blocked);
+            self.0.push(Heard::Blocked(blocked));
+        }
+        fn input_blocked_reset(&mut self) {
+            self.0.push(Heard::Reset);
         }
         fn stats(&mut self, _: &Stats) {}
     }
@@ -1127,12 +1171,49 @@ mod tests {
         for blocked in [true, true, true, false, false, true, true] {
             input_flag(&mut h, &mut last, blocked);
         }
-        assert_eq!(h.0, [true, false, true]);
-        // A reconnect keeps `last`: the new session's first STATUS, not
-        // refused, clears what the last one left.
+        assert_eq!(h.0, [Heard::Blocked(true), Heard::Blocked(false), Heard::Blocked(true)]);
+        assert!(h.notice());
+        // A session that ends with nothing refused leaves nothing to take
+        // down.
+        let mut h = Flags::default();
+        let mut last = false;
         input_flag(&mut h, &mut last, false);
-        assert_eq!(h.0, [true, false, true, false]);
-        assert!(!last);
+        input_flag_session_ended(&mut h, &mut last);
+        assert!(h.0.is_empty());
+    }
+
+    #[test]
+    fn a_lost_session_takes_the_refused_notice_down_without_a_word() {
+        let refusing = input_blocked_line(true);
+        for next_refuses in [false, true] {
+            let mut h = Flags::default();
+            let mut last = false;
+            // Refused, and said so.
+            input_flag(&mut h, &mut last, true);
+            input_flag(&mut h, &mut last, true);
+            assert_eq!(h.lines(), [refusing]);
+            assert!(h.notice());
+            // The session is lost: the notice goes, with no line saying
+            // input is accepted, and the next session starts from not
+            // refused.
+            input_flag_session_ended(&mut h, &mut last);
+            assert!(!last);
+            assert_eq!(h.0, [Heard::Blocked(true), Heard::Reset]);
+            assert_eq!(h.lines(), [refusing]);
+            assert!(!h.notice());
+            // The new session's STATUS ticks: only a host that refuses too
+            // brings the notice back, with the refusing line again.
+            for _ in 0..5 {
+                input_flag(&mut h, &mut last, next_refuses);
+            }
+            if next_refuses {
+                assert_eq!(h.lines(), [refusing, refusing]);
+                assert!(h.notice());
+            } else {
+                assert_eq!(h.lines(), [refusing]);
+                assert!(!h.notice());
+            }
+        }
     }
 
     #[test]

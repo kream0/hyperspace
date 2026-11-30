@@ -61,6 +61,10 @@ impl Handler for Headless {
         log!("{}", session::input_blocked_line(blocked));
     }
 
+    // No notice to take down, and nothing to log: input is not known to be
+    // accepted again.
+    fn input_blocked_reset(&mut self) {}
+
     fn stats(&mut self, s: &Stats) {
         self.last = *s;
         if self.print_stats {

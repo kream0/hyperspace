@@ -365,7 +365,7 @@ a client is connected.
   and choose *Run as administrator*, or start it from an administrator
   terminal. The host says at startup whether it runs as administrator, and
   its log says when such a window refuses the input. The Mac client shows
-  it too: at the end of its window title while it lasts, and in its log.
+  it too: in its window title while it lasts, and in its log.
   In full screen the title bar is hidden, so the notice is then only in the
   client log. The notice needs both the host and the client at 0.3.2 or
   later: an older client shows nothing new, and an older host never sends
@@ -379,9 +379,10 @@ a client is connected.
 - Video is 4:2:0 8-bit SDR.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
-- Host and client versions 0.3.0 and 0.3.1 connect to each other, in either
-  combination; updating both brings every fix. For any other pair, keep the
-  host and the client on the same version.
+- Host and client versions 0.3.0 to 0.3.2 connect to each other, in any
+  combination; updating both brings every fix, and the notice of refused
+  mouse and keyboard needs both at 0.3.2. For any other pair, keep the host
+  and the client on the same version.
 
 ## Building
 

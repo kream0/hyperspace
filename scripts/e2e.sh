@@ -502,14 +502,21 @@ stop_pid $RELAY_PID
 end_case relay-k "$LOGS/relay-k1.client.log" "$LOGS/relay-k2.client.log" "$LOGS/relay-k.host.log" "$LOGS/relay-k.relay.log"
 
 # These hosts never watch for refused input (only a Windows host does), so
-# no client may say the PC refuses the remote mouse and keyboard.
+# no client may say the PC refuses the remote mouse and keyboard. A failure
+# here is recorded, not fatal at once, so the summary below still lists the
+# relay cases that failed too.
+CHECKS_FAILED=
 refused=$(grep -l "refusing the remote mouse" "$LOGS"/*client.log || true)
 if [ -n "$refused" ]; then
   echo "FAILED: a client says the PC refuses the remote mouse and keyboard:"
   for f in $refused; do echo "  $(basename "$f")"; done
-  exit 1
+  CHECKS_FAILED+=" refused-input"
+else
+  echo "no client said the PC refuses the remote mouse and keyboard ($(ls "$LOGS"/*client.log | wc -l) client logs)"
 fi
-echo "no client said the PC refuses the remote mouse and keyboard ($(ls "$LOGS"/*client.log | wc -l) client logs)"
 
-if [ -n "$RELAY_FAILED" ]; then echo "FAILED relay cases:$RELAY_FAILED"; exit 1; fi
+FAILED=
+if [ -n "$RELAY_FAILED" ]; then echo "FAILED relay cases:$RELAY_FAILED"; FAILED=1; fi
+if [ -n "$CHECKS_FAILED" ]; then echo "FAILED checks:$CHECKS_FAILED"; FAILED=1; fi
+[ -z "$FAILED" ] || exit 1
 echo "ALL E2E TESTS PASSED"

@@ -146,6 +146,12 @@ impl Handler for NetHandler {
         let _ = self.proxy.send_event(UserEvent::InputBlocked(blocked));
     }
 
+    fn input_blocked_reset(&mut self) {
+        // The plain title again, but no line: input is not known to be
+        // accepted, only no longer known to be refused.
+        let _ = self.proxy.send_event(UserEvent::InputBlocked(false));
+    }
+
     fn stats(&mut self, stats: &Stats) {
         if self.print_stats {
             log!("{}", stats.summary());
