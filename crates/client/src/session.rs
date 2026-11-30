@@ -528,12 +528,35 @@ impl Stats {
     }
 }
 
+/// The client log line for a change in `Handler::input_blocked`.
+pub fn input_blocked_line(blocked: bool) -> &'static str {
+    if blocked {
+        "the PC is refusing the remote mouse and keyboard: a window there runs as administrator; start \
+         hyperspace-host as administrator on the PC"
+    } else {
+        "the PC accepts the remote mouse and keyboard again"
+    }
+}
+
+/// Passes STATUS's input flag on to the handler when it differs from `last`.
+fn input_flag(handler: &mut dyn Handler, last: &mut bool, blocked: bool) {
+    if blocked != *last {
+        *last = blocked;
+        handler.input_blocked(blocked);
+    }
+}
+
 /// Receives the stream. Called on the network thread.
 pub trait Handler {
     /// Decode and present. Return false if the decoder needs a keyframe to continue.
     fn video_frame(&mut self, frame: &Frame) -> bool;
     fn cursor_shape(&mut self, shape: CursorShape);
     fn cursor_visible(&mut self, visible: bool);
+    /// Whether a window on the PC refuses the remote mouse and keyboard, as
+    /// the host's STATUS says (a host before 0.3.2 never says so). Called
+    /// only when it changes; it starts false and carries across reconnects,
+    /// so a new session that is not refused says so.
+    fn input_blocked(&mut self, blocked: bool);
     fn stats(&mut self, stats: &Stats);
     /// Called once per loop iteration (at least every 20 ms), frames or not.
     fn idle(&mut self) {}
@@ -591,6 +614,7 @@ fn reassemblers(chunk: usize, relayed: bool, now: u64) -> (Reassembler, Reassemb
 /// on the way out when the exit is ours. `keyframe_every_us` periodically asks
 /// the host for a keyframe, and `cut_after` ends the session without a
 /// goodbye (testing only).
+#[allow(clippy::too_many_arguments)]
 fn receive_loop(
     conn: &Connection,
     input: &InputTx,
@@ -599,6 +623,7 @@ fn receive_loop(
     keyframe_every_us: Option<u64>,
     cut_after: Option<Duration>,
     mut relay: Option<&mut Relay>,
+    input_blocked: &mut bool,
 ) -> Exit {
     let cut_at = cut_after.map(|d| Instant::now() + d);
     let link = &*conn.link;
@@ -697,11 +722,12 @@ fn receive_loop(
                             cursor.set_rtt_us(rtt);
                         }
                     }
-                    Some(Packet::Status { cursor_serial: _, cursor_visible: v }) => {
+                    Some(Packet::Status { cursor_serial: _, cursor_visible: v, input_blocked: b }) => {
                         if v != cursor_visible {
                             cursor_visible = v;
                             handler.cursor_visible(v);
                         }
+                        input_flag(handler, input_blocked, b);
                     }
                     Some(Packet::Bye(reason)) => break Exit::Host(reason),
                     _ => {}
@@ -867,9 +893,21 @@ pub fn run_sessions(
 ) -> Exit {
     let mut wait = RETRY_FIRST;
     let mut cut = opts.cut_first_session;
+    // What the handler last heard: a new session starts from it, so the
+    // first STATUS it sends clears a refusal the last one left.
+    let mut input_blocked = false;
     loop {
         let began = Instant::now();
-        let exit = receive_loop(&conn, input, stop, handler, keyframe_every_us, cut.take(), relay.as_deref_mut());
+        let exit = receive_loop(
+            &conn,
+            input,
+            stop,
+            handler,
+            keyframe_every_us,
+            cut.take(),
+            relay.as_deref_mut(),
+            &mut input_blocked,
+        );
         if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
             if exit == Exit::Local && conn.relayed {
                 // The goodbyes are queued on the relay link: give it a moment
@@ -1058,5 +1096,52 @@ mod tests {
                 assert_eq!(asks, if relayed { 0 } else { 1 }, "kind {kind}, relayed {relayed}");
             }
         }
+    }
+
+    /// Hears only `input_blocked`.
+    #[derive(Default)]
+    struct Flags(Vec<bool>);
+
+    impl Handler for Flags {
+        fn video_frame(&mut self, _: &Frame) -> bool {
+            true
+        }
+        fn cursor_shape(&mut self, _: CursorShape) {}
+        fn cursor_visible(&mut self, _: bool) {}
+        fn input_blocked(&mut self, blocked: bool) {
+            self.0.push(blocked);
+        }
+        fn stats(&mut self, _: &Stats) {}
+    }
+
+    #[test]
+    fn the_handler_hears_of_refused_input_only_when_it_changes() {
+        let mut h = Flags::default();
+        let mut last = false;
+        // A host before 0.3.2, or one that refuses nothing: never a word.
+        for _ in 0..5 {
+            input_flag(&mut h, &mut last, false);
+        }
+        assert!(h.0.is_empty());
+        // Refused for a few ticks, then accepted, then refused again.
+        for blocked in [true, true, true, false, false, true, true] {
+            input_flag(&mut h, &mut last, blocked);
+        }
+        assert_eq!(h.0, [true, false, true]);
+        // A reconnect keeps `last`: the new session's first STATUS, not
+        // refused, clears what the last one left.
+        input_flag(&mut h, &mut last, false);
+        assert_eq!(h.0, [true, false, true, false]);
+        assert!(!last);
+    }
+
+    #[test]
+    fn refused_input_lines() {
+        assert_eq!(
+            input_blocked_line(true),
+            "the PC is refusing the remote mouse and keyboard: a window there runs as administrator; start \
+             hyperspace-host as administrator on the PC"
+        );
+        assert_eq!(input_blocked_line(false), "the PC accepts the remote mouse and keyboard again");
     }
 }

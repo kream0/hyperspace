@@ -501,5 +501,15 @@ stop_pid $HOST_PID
 stop_pid $RELAY_PID
 end_case relay-k "$LOGS/relay-k1.client.log" "$LOGS/relay-k2.client.log" "$LOGS/relay-k.host.log" "$LOGS/relay-k.relay.log"
 
+# These hosts never watch for refused input (only a Windows host does), so
+# no client may say the PC refuses the remote mouse and keyboard.
+refused=$(grep -l "refusing the remote mouse" "$LOGS"/*client.log || true)
+if [ -n "$refused" ]; then
+  echo "FAILED: a client says the PC refuses the remote mouse and keyboard:"
+  for f in $refused; do echo "  $(basename "$f")"; done
+  exit 1
+fi
+echo "no client said the PC refuses the remote mouse and keyboard ($(ls "$LOGS"/*client.log | wc -l) client logs)"
+
 if [ -n "$RELAY_FAILED" ]; then echo "FAILED relay cases:$RELAY_FAILED"; exit 1; fi
 echo "ALL E2E TESTS PASSED"

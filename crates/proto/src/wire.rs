@@ -57,6 +57,14 @@ pub mod bye {
 /// Frame flags carried in [`FragHeader::flags`].
 pub const FLAG_KEYFRAME: u8 = 1;
 
+/// Bits of the flag byte at the end of STATUS. A host before 0.3.2 sends no
+/// such byte, which reads as all bits clear; bits not listed here are
+/// ignored, kept for later.
+pub mod status_flag {
+    /// A window on the host refuses the remote keyboard and mouse.
+    pub const INPUT_BLOCKED: u8 = 1;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Codec {
@@ -203,7 +211,7 @@ pub enum Packet<'a> {
     Ping { id: u32, t_us: u64, cursor_serial: u32 },
     Pong { id: u32, t_us: u64, peer_t_us: u64 },
     Bye(u8),
-    Status { cursor_serial: u32, cursor_visible: bool },
+    Status { cursor_serial: u32, cursor_visible: bool, input_blocked: bool },
     RequestWelcome,
     SetBitrate(u32),
 }
@@ -268,7 +276,12 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
         pt::PING => Packet::Ping { id: r.u32()?, t_us: r.u64()?, cursor_serial: r.u32()? },
         pt::PONG => Packet::Pong { id: r.u32()?, t_us: r.u64()?, peer_t_us: r.u64()? },
         pt::BYE => Packet::Bye(r.u8()?),
-        pt::STATUS => Packet::Status { cursor_serial: r.u32()?, cursor_visible: r.u8()? != 0 },
+        pt::STATUS => Packet::Status {
+            cursor_serial: r.u32()?,
+            cursor_visible: r.u8()? != 0,
+            // Absent from a host before 0.3.2: not blocked.
+            input_blocked: r.u8().unwrap_or(0) & status_flag::INPUT_BLOCKED != 0,
+        },
         pt::REQ_WELCOME => Packet::RequestWelcome,
         pt::SET_BITRATE => Packet::SetBitrate(r.u32()?),
         pt::HELLO => {
@@ -419,11 +432,15 @@ pub fn bye(reason: u8) -> [u8; 2] {
     [pt::BYE, reason]
 }
 
-pub fn status(cursor_serial: u32, cursor_visible: bool) -> [u8; 6] {
-    let mut b = [0u8; 6];
+/// The first six bytes are what hosts before 0.3.2 send, and all a client
+/// before 0.3.2 reads (it ignores what follows); the seventh holds the
+/// `status_flag` bits.
+pub fn status(cursor_serial: u32, cursor_visible: bool, input_blocked: bool) -> [u8; 7] {
+    let mut b = [0u8; 7];
     b[0] = pt::STATUS;
     b[1..5].copy_from_slice(&cursor_serial.to_le_bytes());
     b[5] = cursor_visible as u8;
+    b[6] = if input_blocked { status_flag::INPUT_BLOCKED } else { 0 };
     b
 }
 
@@ -462,7 +479,10 @@ mod tests {
         assert_eq!(parse(&ping(3, 44, 5)), Some(Packet::Ping { id: 3, t_us: 44, cursor_serial: 5 }));
         assert_eq!(parse(&pong(3, 44, 55)), Some(Packet::Pong { id: 3, t_us: 44, peer_t_us: 55 }));
         assert_eq!(parse(&bye(1)), Some(Packet::Bye(1)));
-        assert_eq!(parse(&status(8, true)), Some(Packet::Status { cursor_serial: 8, cursor_visible: true }));
+        assert_eq!(
+            parse(&status(8, true, false)),
+            Some(Packet::Status { cursor_serial: 8, cursor_visible: true, input_blocked: false })
+        );
         assert_eq!(parse(&input_ack(77)), Some(Packet::InputAck(77)));
         assert_eq!(parse(&req_keyframe()), Some(Packet::RequestKeyframe));
         assert_eq!(parse(&req_welcome()), Some(Packet::RequestWelcome));
@@ -476,6 +496,67 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// STATUS as hosts 0.3.0 and 0.3.1 send it.
+    fn status_before_flags(cursor_serial: u32, cursor_visible: bool) -> [u8; 6] {
+        let mut b = [0u8; 6];
+        b[0] = pt::STATUS;
+        b[1..5].copy_from_slice(&cursor_serial.to_le_bytes());
+        b[5] = cursor_visible as u8;
+        b
+    }
+
+    /// STATUS as clients 0.3.0 and 0.3.1 read it: the fields they know, and
+    /// nothing after them.
+    fn read_before_flags(b: &[u8]) -> Option<(u32, bool)> {
+        let mut r = R(b.get(1..)?);
+        (b[0] == pt::STATUS).then_some(())?;
+        Some((r.u32()?, r.u8()? != 0))
+    }
+
+    #[test]
+    fn status_adds_a_flag_byte_that_older_clients_skip_and_older_hosts_lack() {
+        for (serial, visible) in [(0, false), (8, true), (0x1234_5678, true), (u32::MAX, false)] {
+            let old = status_before_flags(serial, visible);
+            for blocked in [false, true] {
+                let new = status(serial, visible, blocked);
+                // The new encoding cut to the old length is the old one.
+                assert_eq!(new[..6], old, "{serial} {visible} {blocked}");
+                assert_eq!(new[6], blocked as u8);
+                // An older client reads the same values from it.
+                assert_eq!(read_before_flags(&new), Some((serial, visible)));
+                // Flag 1 round-trips.
+                assert_eq!(
+                    parse(&new),
+                    Some(Packet::Status { cursor_serial: serial, cursor_visible: visible, input_blocked: blocked })
+                );
+            }
+            // An older host's STATUS has no flag byte: not blocked.
+            assert_eq!(
+                parse(&old),
+                Some(Packet::Status { cursor_serial: serial, cursor_visible: visible, input_blocked: false })
+            );
+        }
+    }
+
+    #[test]
+    fn status_flag_bits_other_than_input_blocked_are_ignored() {
+        let mut b = status(8, true, false).to_vec();
+        for (flags, blocked) in [(0x00, false), (0x01, true), (0xfe, false), (0xff, true), (0x80, false), (0x03, true)] {
+            b[6] = flags;
+            assert_eq!(
+                parse(&b),
+                Some(Packet::Status { cursor_serial: 8, cursor_visible: true, input_blocked: blocked }),
+                "{flags:#04x}"
+            );
+        }
+        // Bytes after the flags, from a later host, are ignored too.
+        b[6] = 0x01;
+        b.extend_from_slice(&[0xff, 0x00, 0x42]);
+        assert_eq!(parse(&b), Some(Packet::Status { cursor_serial: 8, cursor_visible: true, input_blocked: true }));
+        // Shorter than the old layout: still rejected.
+        assert_eq!(parse(&b[..5]), None);
     }
 
     #[test]

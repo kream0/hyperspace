@@ -256,7 +256,8 @@ struct Episodes {
     /// For keys and for the pointer: the last look that told found a window
     /// that refuses input. A look is made by an event, or between events by
     /// a key that landed (see `FocusWatch::on_input`) or by
-    /// `FocusWatch::refresh`, and only an event sets it. Input is refused
+    /// `FocusWatch::refresh` (which clears it only after a second of looks
+    /// that all find it clear), and only an event sets it. Input is refused
     /// while either is.
     blocked: [bool; 2],
     /// Times input started being refused.
@@ -349,6 +350,23 @@ fn unknown_line(name: Option<&str>, reason: &str) -> String {
 /// wheel turn was refused (see `FocusWatch::on_input`).
 const RECHECK: Duration = Duration::from_secs(1);
 
+/// How long `FocusWatch::refresh` must keep finding keys or the pointer
+/// clear, look after look, before it clears them (see `clears`).
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// Whether a look that finds `target` where `aim` goes counts toward
+/// clearing a refusal there between events: a normal window, or for keys no
+/// window in front at all (the refusing window closed and nothing took its
+/// place, so keys go nowhere rather than to a window that drops them). No
+/// window under the pointer, or one whose level is unknown, tells nothing.
+fn clears(aim: Aim, target: &Target) -> bool {
+    match target {
+        Target::NotHigher => true,
+        Target::NoWindow => aim == Aim::Keyboard,
+        Target::Higher { .. } | Target::Unknown { .. } => false,
+    }
+}
+
 /// One session's watch on the windows its input goes to.
 pub struct FocusWatch {
     /// None when there is nothing to watch for.
@@ -356,6 +374,10 @@ pub struct FocusWatch {
     episodes: Episodes,
     /// When a key that landed last looked under a refused pointer.
     rechecked: Option<Instant>,
+    /// For keys and for the pointer, while refused: when the looks that all
+    /// found it clear began (see `refresh`). Any look that does not clear
+    /// starts them again.
+    clear_since: [Option<Instant>; 2],
 }
 
 impl FocusWatch {
@@ -371,12 +393,12 @@ impl FocusWatch {
     ) -> FocusWatch {
         let watch = !view_only && matches!(admin, Ok(false));
         let probe = if watch { Some(probe()) } else { None };
-        FocusWatch { probe, episodes: Episodes::default(), rechecked: None }
+        FocusWatch { probe, episodes: Episodes::default(), rechecked: None, clear_since: [None; 2] }
     }
 
     /// Watches nothing.
     pub fn off() -> FocusWatch {
-        FocusWatch { probe: None, episodes: Episodes::default(), rechecked: None }
+        FocusWatch { probe: None, episodes: Episodes::default(), rechecked: None, clear_since: [None; 2] }
     }
 
     /// One input event received, before it is injected: the line to log, if
@@ -392,6 +414,9 @@ impl FocusWatch {
     /// clears the pointer. That look is not an event: it is not counted, and
     /// finding no window, an unknown one or a refusing one there changes
     /// nothing and says nothing.
+    ///
+    /// Input that lands clears at once. A look here that does not clear (see
+    /// `clears`) starts `refresh`'s second again.
     pub fn on_input(&mut self, ev: &InputEvent) -> Option<String> {
         self.on_input_at(ev, Instant::now())
     }
@@ -401,6 +426,9 @@ impl FocusWatch {
         let probe = self.probe.as_mut()?;
         let aim = aim(ev)?;
         let target = probe.target(aim);
+        if !clears(aim, target) {
+            self.clear_since[slot(aim)] = None;
+        }
         let landed = aim == Aim::Keyboard && *target == Target::NotHigher;
         let line = self.episodes.on_event(aim, target);
         if !landed || !self.episodes.blocked[slot(Aim::Pointer)] {
@@ -411,6 +439,7 @@ impl FocusWatch {
         }
         self.rechecked = Some(now);
         if *probe.target(Aim::Pointer) != Target::NotHigher {
+            self.clear_since[slot(Aim::Pointer)] = None;
             return line;
         }
         self.episodes.on_event(Aim::Pointer, &Target::NotHigher).or(line)
@@ -418,32 +447,45 @@ impl FocusWatch {
 
     /// Looks again, between events, at whatever is refused: the window in
     /// front for refused keys, the window under the pointer for a refused
-    /// pointer, through the same probe and cache as an event. A normal
-    /// window there clears it, and the line to log, if any, is the one that
-    /// says input is back once both are clear. Anything else changes
-    /// nothing and says nothing. It never starts a refusal nor counts one,
-    /// and looks at nothing when the watch is off or nothing is refused.
-    /// So someone who typed into a window that runs as administrator, then
-    /// clicked a normal window and only reads, is not left refused until
-    /// their next key.
-    #[allow(dead_code)] // called on the status tick, in a later change
+    /// pointer, through the same probe and cache as an event. Called on each
+    /// status tick. Once every look for `SETTLE` has found it clear (see
+    /// `clears`: a normal window, or for keys no window in front), it is
+    /// cleared, and the line to log, if any, is the one that says input is
+    /// back once both are clear. A single look that does not clear, here or
+    /// by an event, starts that second again, so Alt+Tab back and forth
+    /// across a window that runs as administrator never clears it. It never
+    /// starts a refusal nor counts one, and looks at nothing when the watch
+    /// is off or nothing is refused. So someone who typed into a window that
+    /// runs as administrator, then clicked a normal window and only reads,
+    /// is not left refused until their next key.
     pub fn refresh(&mut self) -> Option<String> {
+        self.refresh_at(Instant::now())
+    }
+
+    /// `refresh` at time `now`.
+    fn refresh_at(&mut self, now: Instant) -> Option<String> {
         let probe = self.probe.as_mut()?;
         let mut line = None;
         for aim in [Aim::Keyboard, Aim::Pointer] {
-            if self.episodes.blocked[slot(aim)] && *probe.target(aim) == Target::NotHigher {
-                line = self.episodes.on_event(aim, &Target::NotHigher).or(line);
+            let i = slot(aim);
+            if !self.episodes.blocked[i] || !clears(aim, probe.target(aim)) {
+                self.clear_since[i] = None;
+                continue;
             }
+            let since = *self.clear_since[i].get_or_insert(now);
+            if now.saturating_duration_since(since) < SETTLE {
+                continue;
+            }
+            self.clear_since[i] = None;
+            line = self.episodes.on_event(aim, &Target::NotHigher).or(line);
         }
         line
     }
 
     /// Whether a key, or a click or wheel turn, would now go to a window that
     /// refuses input, as far as the last look at each tells: the last event
-    /// aimed there, a look by a key that landed (see `on_input`) or by
-    /// `refresh`. A look that finds no window, or one whose level is
-    /// unknown, leaves it as it was.
-    #[allow(dead_code)] // for the client's status message, in a later change
+    /// aimed there, a look by a key that landed (see `on_input`), or a
+    /// second of looks by `refresh`. Sent to the client in STATUS.
     pub fn input_blocked(&self) -> bool {
         self.episodes.blocked()
     }
@@ -941,36 +983,45 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_looks_again_at_refused_keys_and_only_a_normal_window_in_front_clears_them() {
+    fn a_refresh_clears_refused_keys_once_a_normal_window_has_been_in_front_for_a_second() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         // Typing into a terminal that runs as administrator: keys refused.
         let mut w = watched(Ok(false), false);
         *w.pointer.borrow_mut() = Target::NotHigher;
-        assert!(w.watch.on_input(&KEY).unwrap().starts_with("input refused: "));
-        // Still in front, then no window or an unknown one there: nothing
-        // changes and nothing is said; only the keys are looked at.
-        assert_eq!(w.watch.refresh(), None);
-        *w.keys.borrow_mut() = Target::NoWindow;
-        assert_eq!(w.watch.refresh(), None);
+        assert!(w.watch.on_input_at(&KEY, at(0)).unwrap().starts_with("input refused: "));
+        // Still in front, then a window whose level is unknown there, for as
+        // long as it lasts: nothing changes and nothing is said; only the
+        // keys are looked at.
+        assert_eq!(w.watch.refresh_at(at(200)), None);
         *w.keys.borrow_mut() = unknown(Some("x.exe"), "cannot open its process");
-        assert_eq!(w.watch.refresh(), None);
-        assert_eq!(*w.asked.borrow(), [K, K, K, K]);
+        for ms in (400..=3000).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+        }
+        assert_eq!(*w.asked.borrow(), [K; 16]);
         assert!(w.watch.input_blocked());
         assert!(!w.watch.episodes.unknown_said);
         // A click on a normal window lands and brings it in front, then only
-        // reading: the next refresh finds it there, and input is back.
-        assert_eq!(w.watch.on_input(&CLICK), None);
+        // reading: the refreshes find it there, and clear the keys once it
+        // has been there for a second of looks.
+        assert_eq!(w.watch.on_input_at(&CLICK, at(3100)), None);
         assert!(w.watch.input_blocked());
         *w.keys.borrow_mut() = Target::NotHigher;
-        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
+        for ms in (3200..=4000).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+            assert!(w.watch.input_blocked(), "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(4200)).as_deref(), Some(BACK));
         assert!(!w.watch.input_blocked());
-        assert_eq!(*w.asked.borrow(), [K, K, K, K, P, K]);
+        assert_eq!(w.asked.borrow().len(), 16 + 1 + 6);
+        assert_eq!(w.asked.borrow()[16], P);
         // Nothing refused: a refresh looks at nothing and says nothing, even
         // with refusing windows in front and under the pointer.
         w.answer(higher("a.exe"));
-        for _ in 0..10 {
-            assert_eq!(w.watch.refresh(), None);
+        for ms in (4400..=6200).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None);
         }
-        assert_eq!(w.asked.borrow().len(), 6);
+        assert_eq!(w.asked.borrow().len(), 23);
         assert!(!w.watch.input_blocked());
         // Never counted, never a new refusal.
         assert_eq!(w.watch.blocked_events(), 1);
@@ -978,45 +1029,182 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_looks_again_under_a_refused_pointer_and_says_input_is_back_once_both_are_clear() {
+    fn a_refresh_clears_a_refused_pointer_only_over_a_normal_window_and_says_input_is_back_once_both_are_clear() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut w = watched(Ok(false), false);
         // A wheel turn over a window that runs as administrator, and keys
         // into one too.
-        assert!(w.watch.on_input(&WHEEL).unwrap().starts_with("input refused: "));
-        assert_eq!(w.watch.on_input(&KEY), None);
+        assert!(w.watch.on_input_at(&WHEEL, at(0)).unwrap().starts_with("input refused: "));
+        assert_eq!(w.watch.on_input_at(&KEY, at(10)), None);
         assert_eq!(*w.asked.borrow(), [P, K]);
         // Both still there: both looked at, nothing changes.
-        assert_eq!(w.watch.refresh(), None);
+        assert_eq!(w.watch.refresh_at(at(200)), None);
         assert_eq!(*w.asked.borrow(), [P, K, K, P]);
-        // A normal window in front now: keys clear, but the pointer is still
-        // refused, so nothing is said.
+        // A normal window in front now: a second later the keys clear, but
+        // the pointer is still refused, so nothing is said.
         *w.keys.borrow_mut() = Target::NotHigher;
-        assert_eq!(w.watch.refresh(), None);
+        for ms in (400..=1400).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+        }
+        assert!(!w.watch.episodes.blocked[slot(K)]);
         assert!(w.watch.input_blocked());
-        // No window, then an unknown one, under the pointer: still refused.
+        assert_eq!(w.asked.borrow().len(), 4 + 12);
+        // No window, then a hung one whose level is unknown, under the
+        // pointer, for a minute: still refused, and only the pointer is
+        // looked at.
         *w.pointer.borrow_mut() = Target::NoWindow;
-        assert_eq!(w.watch.refresh(), None);
+        for n in 1..=150u64 {
+            assert_eq!(w.watch.refresh_at(at(1400 + n * 200)), None, "{n}");
+        }
         *w.pointer.borrow_mut() = unknown(None, "cannot open its process");
-        assert_eq!(w.watch.refresh(), None);
+        for n in 151..=300u64 {
+            assert_eq!(w.watch.refresh_at(at(1400 + n * 200)), None, "{n}");
+        }
         assert!(w.watch.input_blocked());
-        assert_eq!(*w.asked.borrow(), [P, K, K, P, K, P, P, P]);
         assert!(!w.watch.episodes.unknown_said);
-        // A normal window under the pointer too: input is back.
+        assert_eq!(w.asked.borrow().len(), 16 + 300);
+        assert!(w.asked.borrow()[16..].iter().all(|&a| a == P));
+        // A normal window under the pointer: a second later, input is back.
         *w.pointer.borrow_mut() = Target::NotHigher;
-        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
+        for n in 301..=305u64 {
+            assert_eq!(w.watch.refresh_at(at(1400 + n * 200)), None, "{n}");
+        }
+        assert_eq!(w.watch.refresh_at(at(1400 + 306 * 200)).as_deref(), Some(BACK));
         assert!(!w.watch.input_blocked());
-        assert_eq!(w.asked.borrow().len(), 9);
+        assert_eq!(w.asked.borrow().len(), 16 + 306);
         assert_eq!(w.watch.blocked_events(), 2);
         assert_eq!(w.watch.episodes.episodes, 1);
-        // Both refused again, both clear by the next refresh: one line.
+        // Both refused again, both clear: one line, once both have been
+        // clear for a second.
         w.answer(higher("b.exe"));
-        assert!(w.watch.on_input(&KEY).unwrap().starts_with("input refused: "));
-        assert_eq!(w.watch.on_input(&CLICK), None);
+        assert!(w.watch.on_input_at(&KEY, at(63000)).unwrap().starts_with("input refused: "));
+        assert_eq!(w.watch.on_input_at(&CLICK, at(63010)), None);
         w.answer(Target::NotHigher);
-        assert_eq!(w.watch.refresh().as_deref(), Some(BACK));
-        assert_eq!(w.watch.refresh(), None);
+        for ms in (63200..=64000).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(64200)).as_deref(), Some(BACK));
+        assert_eq!(w.watch.refresh_at(at(64400)), None);
         assert!(!w.watch.input_blocked());
         assert_eq!(w.watch.blocked_events(), 4);
+        assert_eq!(w.watch.episodes.episodes, 2);
+    }
+
+    #[test]
+    fn any_look_that_does_not_find_it_clear_starts_the_refresh_second_again() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = watched(Ok(false), false);
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert!(w.watch.on_input_at(&KEY, at(0)).unwrap().starts_with("input refused: "));
+        // Alt+Tab back and forth between a normal window and the terminal,
+        // each refresh finding the other one: never a second of normal
+        // windows only, so never cleared, for two minutes.
+        for n in 1..=600u64 {
+            *w.keys.borrow_mut() = if n % 2 == 1 { Target::NotHigher } else { higher("a.exe") };
+            assert_eq!(w.watch.refresh_at(at(n * 200)), None, "{n}");
+        }
+        assert!(w.watch.input_blocked());
+        // Nor between no window in front and one whose level is unknown.
+        for n in 601..=900u64 {
+            *w.keys.borrow_mut() =
+                if n % 2 == 1 { Target::NoWindow } else { unknown(None, "cannot open its process") };
+            assert_eq!(w.watch.refresh_at(at(n * 200)), None, "{n}");
+        }
+        assert!(w.watch.input_blocked());
+        // A normal window in front for most of a second, then one key into
+        // the terminal (Alt+Tab there and back between two looks): refused,
+        // and the second starts again from the next look.
+        let t = 900 * 200;
+        *w.keys.borrow_mut() = Target::NotHigher;
+        for ms in [200, 400, 600, 800] {
+            assert_eq!(w.watch.refresh_at(at(t + ms)), None, "{ms}");
+        }
+        *w.keys.borrow_mut() = higher("a.exe");
+        assert_eq!(w.watch.on_input_at(&KEY, at(t + 900)), None);
+        *w.keys.borrow_mut() = Target::NotHigher;
+        for ms in [1000, 1200, 1400, 1600, 1800] {
+            assert_eq!(w.watch.refresh_at(at(t + ms)), None, "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(t + 2000)).as_deref(), Some(BACK));
+        assert_eq!(w.watch.blocked_events(), 2);
+        // The same for the pointer, through the look a key that lands makes
+        // under it: a click on the terminal, a normal window under the
+        // pointer for a while, the terminal under it again when a key lands
+        // in a normal window, then the normal window again.
+        let t = t + 3000;
+        *w.pointer.borrow_mut() = higher("a.exe");
+        assert!(w.watch.on_input_at(&CLICK, at(t)).unwrap().starts_with("input refused: "));
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        for ms in [200, 400, 600] {
+            assert_eq!(w.watch.refresh_at(at(t + ms)), None, "{ms}");
+        }
+        *w.pointer.borrow_mut() = higher("a.exe");
+        let asked = w.asked.borrow().len();
+        assert_eq!(w.watch.on_input_at(&KEY, at(t + 700)), None);
+        assert_eq!(w.asked.borrow()[asked..], [K, P]);
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        for ms in [800, 1000, 1200, 1400, 1600] {
+            assert_eq!(w.watch.refresh_at(at(t + ms)), None, "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(t + 1800)).as_deref(), Some(BACK));
+        // Input that lands clears at once, without waiting: a click on a
+        // normal window right after a refused one.
+        let t = t + 3000;
+        *w.pointer.borrow_mut() = higher("a.exe");
+        assert!(w.watch.on_input_at(&CLICK, at(t)).unwrap().starts_with("input refused: "));
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.on_input_at(&CLICK, at(t + 50)).as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        // Refused keys (the key into the terminal mid-second was in the same
+        // episode), then the pointer twice.
+        assert_eq!(w.watch.blocked_events(), 4);
+        assert_eq!(w.watch.episodes.episodes, 3);
+    }
+
+    #[test]
+    fn a_refresh_clears_refused_keys_after_a_second_with_no_window_in_front() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = watched(Ok(false), false);
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert!(w.watch.on_input_at(&KEY, at(0)).unwrap().starts_with("input refused: "));
+        // The terminal closes and no window takes its place in front: keys
+        // go nowhere, not to a window that drops them. No window for an
+        // instant, as focus changes hands, changes nothing.
+        *w.keys.borrow_mut() = Target::NoWindow;
+        assert_eq!(w.watch.refresh_at(at(200)), None);
+        *w.keys.borrow_mut() = higher("a.exe");
+        assert_eq!(w.watch.refresh_at(at(400)), None);
+        *w.keys.borrow_mut() = Target::NoWindow;
+        for ms in (600..=1000).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+            assert!(w.watch.input_blocked(), "{ms}");
+        }
+        // A key typed meanwhile goes nowhere: not counted, and the second
+        // goes on.
+        assert_eq!(w.watch.on_input_at(&KEY, at(1100)), None);
+        for ms in [1200, 1400] {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+            assert!(w.watch.input_blocked(), "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(1600)).as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        // A normal window in front, then none: one second all the same.
+        *w.keys.borrow_mut() = higher("a.exe");
+        assert!(w.watch.on_input_at(&KEY, at(2000)).unwrap().starts_with("input refused: "));
+        *w.keys.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.refresh_at(at(2200)), None);
+        *w.keys.borrow_mut() = Target::NoWindow;
+        for ms in (2400..=3000).step_by(200) {
+            assert_eq!(w.watch.refresh_at(at(ms)), None, "{ms}");
+        }
+        assert_eq!(w.watch.refresh_at(at(3200)).as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        // The pointer was never looked at: it was not refused.
+        assert!(!w.asked.borrow().contains(&P));
+        assert_eq!(w.watch.blocked_events(), 2);
         assert_eq!(w.watch.episodes.episodes, 2);
     }
 

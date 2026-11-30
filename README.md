@@ -364,7 +364,12 @@ a client is connected.
   such windows too, start `hyperspace-host` as administrator: right-click it
   and choose *Run as administrator*, or start it from an administrator
   terminal. The host says at startup whether it runs as administrator, and
-  its log says when such a window refuses the input. Elevate with the
+  its log says when such a window refuses the input. The Mac client shows
+  it too: at the end of its window title while it lasts, and in its log.
+  In full screen the title bar is hidden, so the notice is then only in the
+  client log. The notice needs both the host and the client at 0.3.2 or
+  later: an older client shows nothing new, and an older host never sends
+  it. Elevate with the
   same Windows account: the pairing key and the relay setting are kept per
   account, in `%APPDATA%\hyperspace`, so under another account the host finds
   no key, makes a new one (its log says "generated a new pairing key") and

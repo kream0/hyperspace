@@ -172,6 +172,9 @@ pub struct Shared {
     video: Mutex<VideoTx>,
     cursor: Mutex<CursorTx>,
     stats: Stats,
+    /// The session's `FocusWatch::input_blocked`, as of the last input or
+    /// status tick, for every STATUS: the pipeline thread sends one too.
+    input_blocked: AtomicBool,
 }
 
 impl Shared {
@@ -186,6 +189,11 @@ impl Shared {
             self.secure.seal(plain, &mut w);
             let _ = self.sock.send_to(&w, self.addr());
         });
+    }
+
+    /// STATUS for the cursor as `c` holds it, and whether input is refused.
+    fn status(&self, c: &CursorTx) -> [u8; 7] {
+        wire::status(c.serial, c.visible, self.input_blocked.load(Ordering::Relaxed))
     }
 
     fn send_cursor_shape(&self, c: &mut CursorTx) {
@@ -314,7 +322,7 @@ impl Sink for Shared {
         }
         if c.visible != visible || shape.is_some() {
             c.visible = visible;
-            self.send(&wire::status(c.serial, c.visible));
+            self.send(&self.status(&c));
         }
     }
 }
@@ -573,6 +581,7 @@ impl Server {
                         s.injector.inject(ev);
                     }
                 }
+                s.shared.input_blocked.store(s.focus.input_blocked(), Ordering::Relaxed);
                 s.shared.send(&wire::input_ack(s.input_rx.last()));
             }
             Packet::Nack(n) => {
@@ -649,6 +658,7 @@ impl Server {
             video: Mutex::new(VideoTx { dump, ..Default::default() }),
             cursor: Mutex::new(CursorTx { visible: true, ..Default::default() }),
             stats: Stats::default(),
+            input_blocked: AtomicBool::new(false),
         });
         self.next_session_id += 1;
         let ctl = Arc::new(Control::default());
@@ -719,8 +729,14 @@ impl Server {
         }
         if now.duration_since(s.last_status) >= STATUS_INTERVAL {
             s.last_status = now;
+            // Between events too: a refused window may have gone, or
+            // another taken its place, with no input since.
+            if let Some(line) = s.focus.refresh() {
+                log!("{line}");
+            }
+            s.shared.input_blocked.store(s.focus.input_blocked(), Ordering::Relaxed);
             let mut c = s.shared.cursor.lock().unwrap();
-            s.shared.send(&wire::status(c.serial, c.visible));
+            s.shared.send(&s.shared.status(&c));
             // Cursor shapes are the one host->client message that must arrive.
             if c.serial != 0 && s.client_cursor_serial != c.serial && now_us().saturating_sub(c.last_sent_us) > 250_000 {
                 s.shared.send_cursor_shape(&mut c);

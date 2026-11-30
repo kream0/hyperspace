@@ -64,14 +64,28 @@ pub struct UiShared {
 enum UserEvent {
     Cursor(CursorShape),
     CursorVisible(bool),
+    /// A window on the PC refuses the remote mouse and keyboard, or no
+    /// longer does.
+    InputBlocked(bool),
     Stats(Stats),
     /// A new session replaced the last (after a reconnect).
     Session { relayed: bool },
     Ended { exit: Exit, decoded: u64, presented: u64 },
 }
 
-fn window_title(host: &str, relayed: bool) -> String {
-    format!("hyperspace - {host}{}", if relayed { " (relay)" } else { "" })
+/// Ends the window title while the PC refuses the remote mouse and keyboard.
+/// Not seen in full screen, where the title bar is hidden: the client log
+/// says it there.
+const INPUT_BLOCKED_NOTICE: &str = " - the PC is refusing the mouse and keyboard (a window there runs as administrator)";
+
+/// The window title, before any statistics: they follow it, so a notice
+/// stays in view when the title is cut short.
+fn window_title(host: &str, relayed: bool, input_blocked: bool) -> String {
+    format!(
+        "hyperspace - {host}{}{}",
+        if relayed { " (relay)" } else { "" },
+        if input_blocked { INPUT_BLOCKED_NOTICE } else { "" }
+    )
 }
 
 fn log_connected(conn: &session::Connection) {
@@ -127,6 +141,11 @@ impl Handler for NetHandler {
         let _ = self.proxy.send_event(UserEvent::CursorVisible(visible));
     }
 
+    fn input_blocked(&mut self, blocked: bool) {
+        log!("{}", session::input_blocked_line(blocked));
+        let _ = self.proxy.send_event(UserEvent::InputBlocked(blocked));
+    }
+
     fn stats(&mut self, stats: &Stats) {
         if self.print_stats {
             log!("{}", stats.summary());
@@ -173,6 +192,8 @@ struct Running {
     stopping_since: Option<Instant>,
     /// The session goes through the relay.
     relayed: bool,
+    /// The PC refuses the remote mouse and keyboard: the title says so.
+    input_blocked: bool,
     fallback_video: (u32, u32),
     caps: bool,
     /// A local shortcut was used while Command was held.
@@ -234,7 +255,7 @@ impl App {
                 scale = scale.min(s.width as f64 * 0.92 / vw).min(s.height as f64 * 0.82 / vh);
             }
         }
-        let title = window_title(&self.args.host_name, conn.relayed);
+        let title = window_title(&self.args.host_name, conn.relayed, false);
         let relayed = conn.relayed;
         let mut attrs = Window::default_attributes()
             .with_title(title.clone())
@@ -308,6 +329,7 @@ impl App {
             cursor_scale: 0.0,
             stopping_since: None,
             relayed,
+            input_blocked: false,
             fallback_video: (w.width as u32, w.height as u32),
             caps: caps_lock_on(),
             mask_win: false,
@@ -567,7 +589,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::CursorVisible(v) => r.window.set_cursor_visible(v),
             UserEvent::Session { relayed } => {
                 r.relayed = relayed;
-                r.title = window_title(&self.args.host_name, relayed);
+                r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
+                r.window.set_title(&r.title);
+            }
+            UserEvent::InputBlocked(blocked) => {
+                r.input_blocked = blocked;
+                r.title = window_title(&self.args.host_name, r.relayed, blocked);
                 r.window.set_title(&r.title);
             }
             UserEvent::Stats(s) => {
@@ -601,5 +628,30 @@ impl ApplicationHandler<UserEvent> for App {
                 el.exit();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_title_says_while_the_pc_refuses_the_mouse_and_keyboard() {
+        assert_eq!(window_title("studio", false, false), "hyperspace - studio");
+        assert_eq!(window_title("studio", true, false), "hyperspace - studio (relay)");
+        assert_eq!(
+            window_title("studio", false, true),
+            "hyperspace - studio - the PC is refusing the mouse and keyboard (a window there runs as administrator)"
+        );
+        assert_eq!(
+            window_title("studio", true, true),
+            "hyperspace - studio (relay) - the PC is refusing the mouse and keyboard (a window there runs as \
+             administrator)"
+        );
+        // Cleared: back to the plain title.
+        assert_eq!(
+            window_title("studio", true, true).replace(INPUT_BLOCKED_NOTICE, ""),
+            window_title("studio", true, false)
+        );
     }
 }

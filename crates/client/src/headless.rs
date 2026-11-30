@@ -57,6 +57,10 @@ impl Handler for Headless {
         log!("cursor visible: {visible}");
     }
 
+    fn input_blocked(&mut self, blocked: bool) {
+        log!("{}", session::input_blocked_line(blocked));
+    }
+
     fn stats(&mut self, s: &Stats) {
         self.last = *s;
         if self.print_stats {
