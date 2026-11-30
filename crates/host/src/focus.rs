@@ -16,6 +16,7 @@
 
 use hyperspace_proto::input::InputEvent;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// The integrity level of a process that runs as administrator
 /// (SECURITY_MANDATORY_HIGH_RID; medium is 0x2000, system 0x4000).
@@ -165,17 +166,70 @@ impl Posts {
     }
 
     /// The answer for window `hwnd` of process `pid`: `post` runs only for a
-    /// window not among the last `POSTS_KEPT` asked about.
+    /// window not among the last `POSTS_KEPT` asked about. Only a lasting
+    /// answer is kept: the message went through, or Windows refused it
+    /// (error 5). Any other (the window had just closed, a full message
+    /// queue) says nothing about the next message, so it is asked again.
     pub fn answer(&mut self, hwnd: usize, pid: u32, post: impl FnOnce() -> Result<(), u32>) -> Result<(), u32> {
         if let Some((_, answer)) = self.kept.iter().find(|(key, _)| *key == (hwnd, pid)) {
             return *answer;
         }
         let answer = post();
-        if self.kept.len() == POSTS_KEPT {
-            self.kept.pop_front();
+        if answer == Ok(()) || answer == Err(ACCESS_DENIED) {
+            if self.kept.len() == POSTS_KEPT {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(((hwnd, pid), answer));
         }
-        self.kept.push_back(((hwnd, pid), answer));
         answer
+    }
+}
+
+/// What a probe keeps between looks: the last verdict for keys and the last
+/// for the pointer (keys and clicks often go to different windows, so each
+/// keeps its own), and the answers to its test messages, for both alike.
+pub struct Judge {
+    /// Whether a window whose level cannot be read gets a test message.
+    test: bool,
+    keyboard: Cache,
+    pointer: Cache,
+    posts: Posts,
+}
+
+impl Judge {
+    pub fn new(test: bool) -> Judge {
+        Judge { test, keyboard: Cache::new(), pointer: Cache::new(), posts: Posts::new() }
+    }
+
+    /// The verdict for the window that gets an event aimed at `aim`. It is
+    /// kept under `root`, the top-level window as an integer (the controls
+    /// of one window share it), and `pid`, the process of the window that
+    /// gets the event (0 if none). `state` reads that process's level, and
+    /// runs only when `root` or `pid` changed. `post` sends the test message
+    /// to the window that gets the event, which may be a control inside
+    /// `root`, and runs only when the level cannot be read and no answer is
+    /// kept for `root` and `pid`.
+    pub fn target(
+        &mut self,
+        aim: Aim,
+        root: usize,
+        pid: u32,
+        state: impl FnOnce() -> Target,
+        post: impl FnOnce() -> Result<(), u32>,
+    ) -> &Target {
+        let Judge { test, keyboard, pointer, posts } = self;
+        let cache = match aim {
+            Aim::Keyboard => keyboard,
+            Aim::Pointer => pointer,
+        };
+        cache.get(root, pid, || {
+            let state = state();
+            if !*test || !matches!(state, Target::Unknown { .. }) {
+                return state;
+            }
+            let answer = posts.answer(root, pid, post);
+            settle(state, answer)
+        })
     }
 }
 
@@ -274,11 +328,17 @@ fn unknown_line(name: Option<&str>, reason: &str) -> String {
     )
 }
 
+/// How often keys that land look again under a pointer whose last press or
+/// wheel turn was refused (see `FocusWatch::on_input`).
+const RECHECK: Duration = Duration::from_secs(1);
+
 /// One session's watch on the windows its input goes to.
 pub struct FocusWatch {
     /// None when there is nothing to watch for.
     probe: Option<Box<dyn Probe>>,
     episodes: Episodes,
+    /// When a key that landed last looked under a refused pointer.
+    rechecked: Option<Instant>,
 }
 
 impl FocusWatch {
@@ -293,26 +353,56 @@ impl FocusWatch {
         probe: impl FnOnce() -> Box<dyn Probe>,
     ) -> FocusWatch {
         let watch = !view_only && matches!(admin, Ok(false));
-        FocusWatch { probe: if watch { Some(probe()) } else { None }, episodes: Episodes::default() }
+        let probe = if watch { Some(probe()) } else { None };
+        FocusWatch { probe, episodes: Episodes::default(), rechecked: None }
     }
 
     /// Watches nothing.
     pub fn off() -> FocusWatch {
-        FocusWatch { probe: None, episodes: Episodes::default() }
+        FocusWatch { probe: None, episodes: Episodes::default(), rechecked: None }
     }
 
     /// One input event received, before it is injected: the line to log, if
     /// any. Pointer moves and button releases are not looked at, nor
     /// counted (see `aim`).
+    ///
+    /// Only a press or a wheel turn looks under the pointer, so after one
+    /// was refused, someone who switches to a normal window with the
+    /// keyboard and types would leave input refused for as long as they do
+    /// not click. So a key that lands while the pointer is refused also
+    /// looks under the pointer, at once and then at most once per `RECHECK`,
+    /// through the same probe and cache as a press: a normal window there
+    /// clears the pointer. That look is not an event: it is not counted, and
+    /// finding no window, an unknown one or a refusing one there changes
+    /// nothing and says nothing.
     pub fn on_input(&mut self, ev: &InputEvent) -> Option<String> {
+        self.on_input_at(ev, Instant::now())
+    }
+
+    /// `on_input` at time `now`.
+    fn on_input_at(&mut self, ev: &InputEvent, now: Instant) -> Option<String> {
         let probe = self.probe.as_mut()?;
         let aim = aim(ev)?;
-        self.episodes.on_event(aim, probe.target(aim))
+        let target = probe.target(aim);
+        let landed = aim == Aim::Keyboard && *target == Target::NotHigher;
+        let line = self.episodes.on_event(aim, target);
+        if !landed || !self.episodes.blocked[slot(Aim::Pointer)] {
+            return line;
+        }
+        if matches!(self.rechecked, Some(at) if now.saturating_duration_since(at) < RECHECK) {
+            return line;
+        }
+        self.rechecked = Some(now);
+        if *probe.target(Aim::Pointer) != Target::NotHigher {
+            return line;
+        }
+        self.episodes.on_event(Aim::Pointer, &Target::NotHigher).or(line)
     }
 
     /// The last key, or the last click or wheel turn, that told went to a
     /// window that refuses input. A look that finds no window, or one whose
-    /// level is unknown, leaves it as it was.
+    /// level is unknown, leaves it as it was; a key that lands also looks
+    /// again under a refused pointer (see `on_input`).
     #[allow(dead_code)] // for the client's status message, in a later change
     pub fn input_blocked(&self) -> bool {
         self.episodes.blocked()
@@ -571,17 +661,23 @@ mod tests {
         assert!(e.blocked());
     }
 
-    /// Records where it was asked to look, and answers `answer`.
+    /// Records where it was asked to look, and answers `keys` for a key and
+    /// `pointer` for the pointer.
     struct Scripted {
         asked: Rc<RefCell<Vec<Aim>>>,
-        answer: Rc<RefCell<Target>>,
+        keys: Rc<RefCell<Target>>,
+        pointer: Rc<RefCell<Target>>,
         state: Target,
     }
 
     impl Probe for Scripted {
         fn target(&mut self, aim: Aim) -> &Target {
             self.asked.borrow_mut().push(aim);
-            self.state = self.answer.borrow().clone();
+            let answer = match aim {
+                Aim::Keyboard => &self.keys,
+                Aim::Pointer => &self.pointer,
+            };
+            self.state = answer.borrow().clone();
             &self.state
         }
     }
@@ -589,22 +685,40 @@ mod tests {
     struct Watched {
         watch: FocusWatch,
         asked: Rc<RefCell<Vec<Aim>>>,
-        answer: Rc<RefCell<Target>>,
+        /// What a key finds in front.
+        keys: Rc<RefCell<Target>>,
+        /// What a look under the pointer finds.
+        pointer: Rc<RefCell<Target>>,
         /// The probe was made.
         made: Rc<Cell<bool>>,
     }
 
+    impl Watched {
+        /// Keys and the pointer both find `target`.
+        fn answer(&self, target: Target) {
+            *self.keys.borrow_mut() = target.clone();
+            *self.pointer.borrow_mut() = target;
+        }
+
+        /// Looks under the pointer so far.
+        fn pointer_looks(&self) -> usize {
+            self.asked.borrow().iter().filter(|&&a| a == P).count()
+        }
+    }
+
     fn watched(admin: Result<bool, String>, view_only: bool) -> Watched {
         let asked = Rc::new(RefCell::new(Vec::new()));
-        let answer = Rc::new(RefCell::new(higher("a.exe")));
+        let keys = Rc::new(RefCell::new(higher("a.exe")));
+        let pointer = Rc::new(RefCell::new(higher("a.exe")));
         let made = Rc::new(Cell::new(false));
-        let probe = Scripted { asked: asked.clone(), answer: answer.clone(), state: Target::NoWindow };
+        let probe =
+            Scripted { asked: asked.clone(), keys: keys.clone(), pointer: pointer.clone(), state: Target::NoWindow };
         let made_by = made.clone();
         let watch = FocusWatch::new(&admin, view_only, move || {
             made_by.set(true);
             Box::new(probe) as Box<dyn Probe>
         });
-        Watched { watch, asked, answer, made }
+        Watched { watch, asked, keys, pointer, made }
     }
 
     #[test]
@@ -628,7 +742,7 @@ mod tests {
         // Moves and button releases over any window: not looked at, not
         // counted, and the refusal goes on even though a look would now find
         // a normal window.
-        *w.answer.borrow_mut() = Target::NotHigher;
+        w.answer(Target::NotHigher);
         for _ in 0..50 {
             assert_eq!(w.watch.on_input(&MOVE), None);
             assert_eq!(w.watch.on_input(&NUDGE), None);
@@ -651,10 +765,10 @@ mod tests {
         // Pressed on a normal window, released over one that runs as
         // administrator: the release goes to the pressed window.
         let mut w = watched(Ok(false), false);
-        *w.answer.borrow_mut() = Target::NotHigher;
+        w.answer(Target::NotHigher);
         assert_eq!(w.watch.on_input(&CLICK), None);
         assert_eq!(w.watch.on_input(&MOVE), None);
-        *w.answer.borrow_mut() = higher("a.exe");
+        w.answer(higher("a.exe"));
         assert_eq!(w.watch.on_input(&RELEASE), None);
         assert_eq!(*w.asked.borrow(), [Aim::Pointer]);
         assert_eq!(w.watch.blocked_events(), 0);
@@ -695,11 +809,95 @@ mod tests {
         assert!(e.blocked());
         assert_eq!(e.episodes, 1);
         assert_eq!(e.blocked_events, 2);
-        // No window or an unknown one clears neither.
+        // Both refused: no window or an unknown one, for keys or for the
+        // pointer, clears neither.
+        assert_eq!(e.on_event(P, &higher("a.exe")), None);
+        assert_eq!(e.blocked, [true, true]);
         assert_eq!(e.on_event(K, &Target::NoWindow), None);
-        assert!(e.blocked());
-        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
+        assert_eq!(e.on_event(P, &Target::NoWindow), None);
+        let line = e.on_event(K, &unknown(Some("c.exe"), "cannot open its process")).unwrap();
+        assert!(line.starts_with("could not check "), "{line}");
+        assert_eq!(e.on_event(P, &unknown(None, "cannot open its process")), None);
+        assert_eq!(e.blocked, [true, true]);
+        assert_eq!(e.episodes, 1);
+        assert_eq!(e.blocked_events, 3);
+        // Each clears with a normal window: input is back once both are.
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
+        assert_eq!(e.blocked, [false, true]);
+        assert_eq!(e.on_event(P, &Target::NotHigher).as_deref(), Some(BACK));
         assert!(!e.blocked());
+    }
+
+    #[test]
+    fn a_key_that_lands_looks_again_under_a_refused_pointer_at_most_once_a_second() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = watched(Ok(false), false);
+        // A click on a terminal that runs as administrator: refused.
+        assert!(w.watch.on_input_at(&CLICK, at(0)).unwrap().starts_with("input refused: "));
+        // Alt+Tab to a normal window, and typing into it, the pointer still
+        // over the terminal: the first key that lands looks under it at once.
+        *w.keys.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.on_input_at(&KEY, at(100)), None);
+        assert_eq!(*w.asked.borrow(), [P, K, P]);
+        // Then at most once a second, however many keys land.
+        for ms in (150..=1050).step_by(50) {
+            assert_eq!(w.watch.on_input_at(&KEY, at(ms)), None);
+        }
+        assert_eq!(w.pointer_looks(), 2);
+        assert!(w.watch.input_blocked());
+        assert_eq!(w.watch.on_input_at(&KEY, at(1100)), None);
+        assert_eq!(w.pointer_looks(), 3);
+        assert!(w.watch.input_blocked());
+        // The look is not a click: not counted.
+        assert_eq!(w.watch.blocked_events(), 1);
+        // The terminal is now behind the normal window: the next look finds
+        // the normal window under the pointer, and input is back.
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.on_input_at(&KEY, at(2050)), None);
+        assert!(w.watch.input_blocked());
+        assert_eq!(w.watch.on_input_at(&KEY, at(2100)).as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        assert_eq!(w.pointer_looks(), 4);
+        // Nothing refused: keys look in front only.
+        for ms in 3000..3020 {
+            assert_eq!(w.watch.on_input_at(&KEY, at(ms * 10)), None);
+        }
+        assert_eq!(w.pointer_looks(), 4);
+        assert_eq!(w.watch.blocked_events(), 1);
+    }
+
+    #[test]
+    fn only_a_key_that_lands_looks_under_a_refused_pointer_and_only_a_normal_window_there_clears_it() {
+        let t0 = Instant::now();
+        let mut w = watched(Ok(false), false);
+        assert!(w.watch.on_input_at(&WHEEL, t0).unwrap().starts_with("input refused: "));
+        // Keys refused too, or that find no window: no look under the pointer.
+        assert_eq!(w.watch.on_input_at(&KEY, t0), None);
+        *w.keys.borrow_mut() = Target::NoWindow;
+        assert_eq!(w.watch.on_input_at(&KEY, t0), None);
+        assert_eq!(*w.asked.borrow(), [P, K, K]);
+        assert_eq!(w.watch.blocked_events(), 2);
+        // Keys that land look, but no window, an unknown one or a refusing
+        // one under the pointer leaves it refused, and says nothing.
+        *w.keys.borrow_mut() = Target::NotHigher;
+        *w.pointer.borrow_mut() = Target::NoWindow;
+        assert_eq!(w.watch.on_input_at(&KEY, t0), None);
+        *w.pointer.borrow_mut() = unknown(Some("x.exe"), "cannot open its process");
+        assert_eq!(w.watch.on_input_at(&KEY, t0 + RECHECK), None);
+        *w.pointer.borrow_mut() = higher("b.exe");
+        assert_eq!(w.watch.on_input_at(&KEY, t0 + RECHECK * 2), None);
+        assert_eq!(*w.asked.borrow(), [P, K, K, K, P, K, P, K, P]);
+        assert!(w.watch.input_blocked());
+        assert_eq!(w.watch.blocked_events(), 2);
+        // A normal window there clears it.
+        *w.pointer.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.on_input_at(&KEY, t0 + RECHECK * 3).as_deref(), Some(BACK));
+        assert!(!w.watch.input_blocked());
+        // And a press that is refused again starts a new refusal.
+        *w.pointer.borrow_mut() = higher("b.exe");
+        assert!(w.watch.on_input_at(&CLICK, t0 + RECHECK * 3).unwrap().starts_with("input refused: "));
+        assert_eq!(w.watch.blocked_events(), 3);
     }
 
     #[test]
@@ -787,6 +985,66 @@ mod tests {
         let last = 0x100 + POSTS_KEPT - 1;
         assert_eq!(p.answer(last, 4, || post((last, 4), Err(5))), Ok(()));
         assert_eq!(posted.borrow().len(), 4 + POSTS_KEPT);
+    }
+
+    #[test]
+    fn only_a_lasting_answer_to_a_test_message_is_kept() {
+        let mut p = Posts::new();
+        // The window had just closed, then a full message queue: asked again.
+        assert_eq!(p.answer(0x10, 40, || Err(INVALID_WINDOW)), Err(INVALID_WINDOW));
+        assert_eq!(p.answer(0x10, 40, || Err(1816)), Err(1816));
+        assert!(p.kept.is_empty());
+        // Refused, or through: kept.
+        assert_eq!(p.answer(0x10, 40, || Err(ACCESS_DENIED)), Err(ACCESS_DENIED));
+        assert_eq!(p.answer(0x10, 40, || Ok(())), Err(ACCESS_DENIED));
+        assert_eq!(p.answer(0x20, 44, || Ok(())), Ok(()));
+        assert_eq!(p.answer(0x20, 44, || Err(ACCESS_DENIED)), Ok(()));
+        assert_eq!(p.kept.len(), 2);
+        // Through the judge: error 1400 and then error 5 for the same window
+        // is a refusal, kept.
+        let state = || unknown(Some("x.exe"), "cannot open its process");
+        let refused = Target::Higher { name: Some("x.exe".into()), admin: false };
+        let mut j = Judge::new(true);
+        assert_eq!(j.target(P, 0x30, 48, state, || Err(INVALID_WINDOW)), &Target::NoWindow);
+        assert_eq!(j.target(P, 0x40, 52, || Target::NotHigher, || Ok(())), &Target::NotHigher);
+        assert_eq!(j.target(P, 0x30, 48, state, || Err(ACCESS_DENIED)), &refused);
+        assert_eq!(j.target(K, 0x30, 48, state, || panic!("posted again")), &refused);
+    }
+
+    #[test]
+    fn a_verdict_is_kept_under_the_top_level_window_and_the_test_message_goes_to_the_control() {
+        let posted = RefCell::new(Vec::new());
+        let post = |hwnd: usize, answer: Result<(), u32>| {
+            posted.borrow_mut().push(hwnd);
+            answer
+        };
+        let state = || unknown(Some("x.exe"), "cannot open its process");
+        let refused = Target::Higher { name: Some("x.exe".into()), admin: false };
+        let mut j = Judge::new(true);
+        // Under the pointer, control 0x101 of top-level window 0x100, whose
+        // process's level cannot be read: the test message goes to the
+        // control, and Windows refuses it.
+        assert_eq!(j.target(P, 0x100, 40, state, || post(0x101, Err(ACCESS_DENIED))), &refused);
+        assert_eq!(*posted.borrow(), [0x101]);
+        // Another control of the same window: the same verdict, no look.
+        let looked = Cell::new(false);
+        let look = || {
+            looked.set(true);
+            Target::NotHigher
+        };
+        assert_eq!(j.target(P, 0x100, 40, look, || post(0x102, Ok(()))), &refused);
+        assert!(!looked.get());
+        // After another window, a third control of it: looked at again, but
+        // the answer kept for the top-level window stands, no new message.
+        assert_eq!(j.target(P, 0x200, 44, || Target::NotHigher, || post(0x200, Ok(()))), &Target::NotHigher);
+        assert_eq!(j.target(P, 0x100, 40, state, || post(0x103, Ok(()))), &refused);
+        // Keys to the top-level window itself share that answer.
+        assert_eq!(j.target(K, 0x100, 40, state, || post(0x100, Ok(()))), &refused);
+        assert_eq!(*posted.borrow(), [0x101]);
+        // Without a test message the level stays unknown.
+        let mut j = Judge::new(false);
+        assert_eq!(j.target(P, 0x100, 40, state, || post(0x101, Err(ACCESS_DENIED))), &state());
+        assert_eq!(*posted.borrow(), [0x101]);
     }
 
     #[test]

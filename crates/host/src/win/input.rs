@@ -2,7 +2,7 @@
 //! to that tells when Windows drops it (see `focus`).
 
 use super::hr_str;
-use crate::focus::{self, Aim, Cache, FocusWatch, Posts, Probe, Target};
+use crate::focus::{self, Aim, FocusWatch, Judge, Probe, Target};
 use crate::inject::{HeldState, Injector};
 use hyperspace_proto::input::InputEvent;
 use std::sync::OnceLock;
@@ -292,36 +292,22 @@ fn post_test(hwnd: HWND, msg: u32) -> Result<(), u32> {
     unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.map_err(|e| focus::win32_code(e.code().0))
 }
 
-/// How window `hwnd` of process `pid` compares with the host: from the
-/// process's token, or, when that cannot be read, from whether Windows lets
-/// the host post it a test message (`test_msg`, 0 if there is none). The
-/// answer is kept in `posts` under `key`, so a window gets one message.
-fn look(hwnd: HWND, key: usize, pid: u32, own_rid: u32, test_msg: u32, posts: &mut Posts) -> Target {
-    let state = window_state(pid, own_rid);
-    if test_msg == 0 || !matches!(state, Target::Unknown { .. }) {
-        return state;
-    }
-    let post = posts.answer(key, pid, || post_test(hwnd, test_msg));
-    focus::settle(state, post)
-}
-
-/// Looks at the window each key, click and wheel turn goes to, and works out
-/// its level only when that window or its process changed. Keys and clicks
-/// often go to different windows, so each keeps its own last verdict.
+/// Looks at the window each key, click and wheel turn goes to. Its level
+/// comes from its process's token, or, when that cannot be read, from
+/// whether Windows lets the host post it a test message; `judge` keeps the
+/// verdicts, so a window is worked out only when it or its process changed,
+/// and gets one message.
 struct WinProbe {
     own_rid: u32,
     /// The registered test message, 0 if it could not be registered.
     test_msg: u32,
-    keyboard: Cache,
-    pointer: Cache,
-    /// Test message answers, for keys and the pointer alike.
-    posts: Posts,
+    judge: Judge,
 }
 
 impl WinProbe {
     fn new(own_rid: u32) -> WinProbe {
         let test_msg = unsafe { RegisterWindowMessageW(w!("hyperspace-uipi-probe")) };
-        WinProbe { own_rid, test_msg, keyboard: Cache::new(), pointer: Cache::new(), posts: Posts::new() }
+        WinProbe { own_rid, test_msg, judge: Judge::new(test_msg != 0) }
     }
 }
 
@@ -345,7 +331,7 @@ impl Probe for WinProbe {
     fn target(&mut self, aim: Aim) -> &Target {
         // The window that gets the event, and the one its verdict is kept
         // under.
-        let (hwnd, key) = match aim {
+        let (hwnd, root) = match aim {
             Aim::Keyboard => {
                 let hwnd = unsafe { GetForegroundWindow() };
                 (hwnd, hwnd)
@@ -358,13 +344,10 @@ impl Probe for WinProbe {
         if !hwnd.is_invalid() {
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         }
-        let WinProbe { own_rid, test_msg, keyboard, pointer, posts } = self;
-        let cache = match aim {
-            Aim::Keyboard => keyboard,
-            Aim::Pointer => pointer,
-        };
-        let key = key.0 as usize;
-        cache.get(key, pid, || look(hwnd, key, pid, *own_rid, *test_msg, posts))
+        let (own_rid, test_msg) = (self.own_rid, self.test_msg);
+        // The test message goes to the window that gets the event, which
+        // may be a control inside `root`.
+        self.judge.target(aim, root.0 as usize, pid, || window_state(pid, own_rid), || post_test(hwnd, test_msg))
     }
 }
 
@@ -412,8 +395,12 @@ mod tests {
         let probe = WinProbe::new(own.rid);
         assert!((0xC000..=0xFFFF).contains(&probe.test_msg), "{:#x}", probe.test_msg);
         let fake = HWND(0x7fff_fff0usize as *mut _);
-        let mut posts = Posts::new();
-        let state = look(fake, fake.0 as usize, gone, own.rid, probe.test_msg, &mut posts);
+        let mut judge = Judge::new(true);
+        let state = judge
+            .target(Aim::Pointer, fake.0 as usize, gone, || window_state(gone, own.rid), || {
+                post_test(fake, probe.test_msg)
+            })
+            .clone();
         assert!(matches!(state, Target::NoWindow | Target::Unknown { .. }), "{state:?}");
         // The test message to a window that does not exist (one that closed
         // since it was looked at) finds no window, which is not a refusal.
