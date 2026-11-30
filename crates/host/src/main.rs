@@ -2,6 +2,7 @@
 //! applies the client's keyboard/mouse input.
 
 mod file_source;
+mod focus;
 mod inject;
 mod pipeline;
 mod reach;
@@ -389,7 +390,14 @@ fn wait_while(flag: &std::sync::atomic::AtomicBool, limit: std::time::Duration) 
 fn serve(mut cfg: Config, extra: Extra) -> Result<(), String> {
     let serving = Serving::start();
     #[cfg(windows)]
-    win::process_setup();
+    {
+        win::process_setup();
+        // Whether the remote mouse and keyboard can reach windows that run
+        // as administrator. Nothing to say when no input is applied.
+        if !cfg.view_only {
+            win::input::report_elevation();
+        }
+    }
     cfg.key = load_key(&extra)?;
     let (mut server, relay) = start_server(&cfg, &extra)?;
     let local = server.local_addr();

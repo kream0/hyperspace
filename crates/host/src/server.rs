@@ -9,6 +9,7 @@
 //! with the pairing key, so to anyone else the port is indistinguishable
 //! from a closed one.
 
+use crate::focus::{self, FocusWatch};
 use crate::inject::{new_injector, Injector};
 use crate::pipeline::{self, Config, Control, Sink, StreamInfo, StreamRequest};
 use hyperspace_proto::clock::now_us;
@@ -139,12 +140,15 @@ impl Repairs {
 
 /// The line that closes a session: what it sent, then the repair totals (the
 /// keyframes beside the frames), without the rises of the 5-second line.
-fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64) -> String {
+/// `blocked_events` of the input events came while a window that runs as
+/// administrator was in front.
+fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64, blocked_events: u64) -> String {
     let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
     let r = Repairs::now(st);
+    let input = focus::input_events_text(input_events, blocked_events);
     format!(
         "session {session} ended after {secs:.1}s: {} frames ({} keyframes), {:.1} MB, {} retransmits, \
-         {input_events} input events, {} keyframe requests, {} resend requests, {} too old to resend",
+         {input}, {} keyframe requests, {} resend requests, {} too old to resend",
         n(&st.frames),
         r.keyframes,
         n(&st.bytes) as f64 / 1e6,
@@ -354,6 +358,8 @@ struct Session {
     last_repairs: Repairs,
     input_rx: InputReceiver,
     injector: Box<dyn Injector>,
+    /// Whether the window in front on the PC lets that input land.
+    focus: FocusWatch,
     applied_rect: Option<(i32, i32, i32, i32)>,
     client_cursor_serial: u32,
 }
@@ -561,6 +567,9 @@ impl Server {
                 }
                 for (seq, ev) in evs.iter() {
                     if s.input_rx.accept(seq) {
+                        if let Some(line) = s.focus.on_input() {
+                            log!("{line}");
+                        }
                         s.injector.inject(ev);
                     }
                 }
@@ -682,6 +691,7 @@ impl Server {
             last_repairs: Repairs::default(),
             input_rx: InputReceiver::default(),
             injector: new_injector(self.cfg.view_only),
+            focus: focus::session_watch(self.cfg.view_only),
             applied_rect: None,
             client_cursor_serial: 0,
         });
@@ -764,7 +774,13 @@ impl Server {
         }
         log!(
             "{}",
-            ended_line(s.shared.session, s.started_at.elapsed().as_secs_f64(), &s.shared.stats, s.injector.injected())
+            ended_line(
+                s.shared.session,
+                s.started_at.elapsed().as_secs_f64(),
+                &s.shared.stats,
+                s.injector.injected(),
+                s.focus.blocked_events()
+            )
         );
     }
 }
@@ -820,9 +836,17 @@ mod tests {
         add(&st.too_old, 1);
         // Totals only: the session is over, there is no rise to show.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52),
+            ended_line(3, 12.34, &st, 52, 0),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
              13 keyframe requests, 350 resend requests, 1 too old to resend"
+        );
+        // Input that came while a window running as administrator was in
+        // front, and so did not land: said beside the count.
+        assert_eq!(
+            ended_line(3, 12.34, &st, 52, 40),
+            "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events \
+             (40 while an administrator window was in front), 13 keyframe requests, 350 resend requests, \
+             1 too old to resend"
         );
     }
 

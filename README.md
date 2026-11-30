@@ -23,6 +23,9 @@ Grab both downloads from the [latest release](https://github.com/kream0/hyperspa
 .\hyperspace-host.exe
 ```
 
+To also control windows that run as administrator, start it as
+administrator (see [Limitations](#limitations)).
+
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
 once whether to allow it through the firewall: allow it (tick both private
@@ -353,8 +356,18 @@ a client is connected.
   control of the PC.
 - UAC prompts and the lock/login screen run on Windows' secure desktop, which
   a normal process can neither capture nor control: the stream pauses until
-  it is dismissed locally. Run the host from an elevated prompt if you need to
-  control elevated applications.
+  it is dismissed locally.
+- When a window that runs as administrator is in front on the PC (an
+  administrator terminal, an installer), Windows drops the remote mouse and
+  keyboard while the picture keeps coming. To control such windows, start
+  `hyperspace-host` as administrator: right-click it and choose *Run as
+  administrator*, or start it from an administrator terminal. The host says
+  at startup whether it runs as administrator, and its log says when a window
+  that runs as administrator keeps the input from landing. Elevate with the
+  same Windows account: the pairing key and the relay setting are kept per
+  account, in `%APPDATA%\hyperspace`, so under another account the host finds
+  no key, makes a new one (its log says "generated a new pairing key") and
+  every client must pair again.
 - Absolute pointer only: games that capture the mouse for camera control will
   not work properly yet.
 - Video is 4:2:0 8-bit SDR.
