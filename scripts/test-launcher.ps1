@@ -1,0 +1,273 @@
+# End-to-end test of packaging/windows/Start hyperspace host.cmd, laid out as in
+# the Windows zip (the launcher next to hyperspace-host.exe). CI runs it on the
+# Windows runner, which is elevated, so the UAC prompt itself is never shown:
+# the elevated relaunch is tested from the command line the launcher builds.
+#
+#   pwsh scripts/test-launcher.ps1 -Bin target/release -Stream testdata/testsrc_720p.h264
+#
+# Ports 45821 and 45822. Pairing strings stay out of the output: a failure prints
+# the logs with them masked.
+param(
+    [string]$Bin = 'target/release',
+    [string]$Stream = 'testdata/testsrc_720p.h264',
+    [string]$Work = (Join-Path $PWD 'launcher-test')
+)
+$ErrorActionPreference = 'Stop'
+
+$launcherSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\windows\Start hyperspace host.cmd'
+$hostExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-host.exe')).Path
+$clientExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-client.exe')).Path
+$streamPath = (Resolve-Path -LiteralPath $Stream).Path
+$winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$mask = 'hs1.<hidden: see pairing.txt>'
+# The launcher runs its PowerShell part with this command; keep the two the same.
+$psRun = '$t=[IO.File]::ReadAllText($env:HS_SELF); & ([ScriptBlock]::Create($t.Substring($t.LastIndexOf(''#''+''HS-PS'', [StringComparison]::Ordinal))))'
+
+$script:failures = 0
+$script:started = [Collections.Generic.List[Diagnostics.Process]]::new()
+$script:shown = [Collections.Generic.List[string]]::new()
+
+function Check([string]$what, [bool]$ok) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failures++ }
+}
+
+function Wait-For([scriptblock]$cond, [double]$seconds) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (& $cond) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return [bool](& $cond)
+}
+
+# Reads a file that another process may still be writing (or renaming).
+function Read-Shared([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return '' }
+    try {
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        try { return [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)).ReadToEnd() }
+        finally { $fs.Dispose() }
+    } catch { return '' }
+}
+
+function Hide([string]$text) { [regex]::Replace($text, '\bhs1\.\S+', 'hs1.<masked by the test>') }
+
+# A folder as the zip leaves it: the launcher, and the host unless told otherwise.
+function New-RunFolder([string]$name, [bool]$withHost = $true) {
+    $d = Join-Path $Work $name
+    $null = New-Item -ItemType Directory -Force -Path $d
+    Copy-Item -LiteralPath $launcherSrc -Destination $d
+    if ($withHost) { Copy-Item -LiteralPath $hostExe -Destination $d }
+    $script:shown.Add((Join-Path $d 'host.log'))
+    $script:shown.Add((Join-Path $d 'host-previous.log'))
+    return $d
+}
+
+# The launcher in this console, stdin from NUL (its closing pause returns at
+# once), everything it writes to the window going to $windowFile.
+function Start-Launcher([string]$dir, [string]$arguments, [string]$windowFile) {
+    $launcher = Join-Path $dir 'Start hyperspace host.cmd'
+    $line = '/d /s /c ""' + $launcher + '" ' + $arguments + ' < NUL > "' + $windowFile + '" 2>&1"'
+    $p = Start-Process -FilePath $cmdExe -ArgumentList $line -NoNewWindow -PassThru
+    $null = $p.Handle
+    $script:started.Add($p)
+    $script:shown.Add($windowFile)
+    return $p
+}
+
+function Start-Client([string]$arguments, [string]$name) {
+    $out = Join-Path $Work "$name.out.txt"
+    $err = Join-Path $Work "$name.err.txt"
+    $p = Start-Process -FilePath $clientExe -ArgumentList $arguments -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+    $null = $p.Handle
+    $script:started.Add($p)
+    $script:shown.Add($out)
+    $script:shown.Add($err)
+    return $p
+}
+
+function Get-Key([string]$cfg) {
+    $text = Read-Shared (Join-Path $cfg 'pairing.txt')
+    $fields = $text.Trim().Split('.')
+    if ($fields.Count -lt 3 -or $fields[1].Length -lt 16) { return $null }
+    return $fields[1]
+}
+
+function Pair([string]$cfg, [string]$clientCfg) {
+    $ErrorActionPreference = 'Continue'
+    $pairing = (Read-Shared (Join-Path $cfg 'pairing.txt')).Trim()
+    $null = & $clientExe pair $pairing --config-dir $clientCfg 2>&1
+    return $LASTEXITCODE -eq 0
+}
+
+# The command line the launcher gives cmd.exe when it asks for elevation.
+function Get-ElevateArgs([string]$self, [string]$cfg, [string]$argText) {
+    $ErrorActionPreference = 'Continue'
+    $env:HS_SELF = $self
+    $env:HS_CFG = $cfg
+    $env:HS_ARGS = $argText
+    try {
+        $out = & $winPs -NoLogo -NoProfile -NonInteractive -InputFormat None -Command $psRun elevate-args
+        return ($out -join "`n").TrimEnd()
+    } finally {
+        Remove-Item Env:HS_SELF, Env:HS_CFG, Env:HS_ARGS -ErrorAction SilentlyContinue
+    }
+}
+
+# A process and all its descendants (process ids).
+function Get-TreeIds([int]$rootId) {
+    $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+    $ids = [Collections.Generic.HashSet[int]]::new()
+    $null = $ids.Add($rootId)
+    do {
+        $added = $false
+        foreach ($p in $all) {
+            if ($ids.Contains([int]$p.ParentProcessId) -and $ids.Add([int]$p.ProcessId)) { $added = $true }
+        }
+    } while ($added)
+    return ,@($ids)
+}
+
+# Launcher processes still alive: its Windows PowerShell parts, hosts under $dir.
+function Get-Leftovers([string]$dir) {
+    @(Get-CimInstance Win32_Process | Where-Object {
+        ($_.Name -eq 'powershell.exe' -and [string]$_.CommandLine -like '*HS-PS*') -or
+        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase))
+    })
+}
+
+try {
+    if ($Work -match '\s') { throw "the test folder must have no space in its path: $Work" }
+    $null = New-Item -ItemType Directory -Force -Path $Work
+
+    # --- 1. A session through the launcher, then a second start in the same folder.
+    Write-Host '--- run 1: a session through the launcher (an elevated account: no UAC step)'
+    $run1 = New-RunFolder 'run1'
+    $cfg1 = Join-Path $Work ('cfg-' + [char]0xE9)
+    $win1 = Join-Path $Work 'run1-window.txt'
+    $l1 = Start-Launcher $run1 ('--once --port 45821 --file "' + $streamPath + '" --no-upnp --no-dht --config-dir "' + $cfg1 + '"') $win1
+    $ready = Wait-For { Test-Path -LiteralPath (Join-Path $cfg1 'pairing.txt') } 60
+    Check 'run 1: the host started and wrote pairing.txt' $ready
+    $key1 = $null
+    if ($ready) {
+        Start-Sleep -Milliseconds 500
+        $key1 = Get-Key $cfg1
+        Check 'run 1: the client pairs' (Pair $cfg1 (Join-Path $Work 'client1'))
+        $c1 = Start-Client ('127.0.0.1:45821 --config-dir "' + (Join-Path $Work 'client1') + '" --headless --frames 30') 'client1'
+        Check 'run 1: the client gets 30 frames and exits 0' ($c1.WaitForExit(60000) -and $c1.ExitCode -eq 0)
+    }
+    Check 'run 1: the launcher ends after the host, its pause reading NUL' ($l1.WaitForExit(60000))
+    $log1 = Read-Shared (Join-Path $run1 'host.log')
+    $w1 = Read-Shared $win1
+    Check 'host.log has the startup line' ($log1 -match 'hyperspace-host \S+ listening on udp')
+    Check 'host.log has the session' ($log1 -match 'client \S+ connected')
+    Check 'host.log keeps non-ASCII text (UTF-8)' ($log1.Contains($cfg1))
+    Check 'host.log has no RemoteException line' (-not $log1.Contains('RemoteException'))
+    Check 'host.log does not hold the pairing key' ($null -ne $key1 -and -not $log1.Contains($key1))
+    Check 'host.log has the masked pairing string' ($log1.Contains($mask))
+    Check 'the window shows the pairing string unmasked' ($null -ne $key1 -and $w1.Contains($key1))
+    Check 'the window has no RemoteException line' (-not $w1.Contains('RemoteException'))
+    Check 'the window says the host stopped' ($w1.Contains('The host has stopped. Press a key to close this window.'))
+
+    $win1b = Join-Path $Work 'run1b-window.txt'
+    $l1b = Start-Launcher $run1 '--version' $win1b
+    Check 'run 1, second start: the launcher ends' ($l1b.WaitForExit(30000))
+    $prev = Read-Shared (Join-Path $run1 'host-previous.log')
+    $log1b = Read-Shared (Join-Path $run1 'host.log')
+    Check 'host-previous.log keeps the first run' ($prev -match 'listening on udp' -and $prev.Contains($mask))
+    Check 'host.log has the second run only' ($log1b -match 'hyperspace-host \d' -and $log1b -notmatch 'listening on udp')
+    Check 'host.log of the second run has no RemoteException line' (-not $log1b.Contains('RemoteException'))
+
+    # --- 2. No host next to the launcher.
+    Write-Host '--- run 2: the launcher alone in its folder'
+    $run2 = New-RunFolder 'run2' $false
+    $win2 = Join-Path $Work 'run2-window.txt'
+    $l2 = Start-Launcher $run2 '' $win2
+    $ended2 = $l2.WaitForExit(30000)
+    Check 'run 2: the launcher says the host is missing and exits 1' ($ended2 -and $l2.ExitCode -eq 1 -and (Read-Shared $win2).Contains('hyperspace-host.exe is not in this folder'))
+
+    # --- 3. The elevated relaunch: the command line the launcher builds for it.
+    Write-Host '--- run 3: the elevated relaunch, in its own console window, closed during a session'
+    $run3 = New-RunFolder 'run3'
+    $self3 = Join-Path $run3 'Start hyperspace host.cmd'
+    $cfgKept = Join-Path $Work 'cfg-kept'
+    $cfgOther = Join-Path $Work 'cfg-other'
+    $q = [string][char]34
+    $hostArgs = '--port 45822 --file ' + $q + $streamPath + $q + ' --no-upnp --no-dht'
+    $a3 = Get-ElevateArgs $self3 $cfgKept $hostArgs
+    $want3 = '/d /s /c ' + $q + $q + $self3 + $q + ' /hs-elevated --config-dir ' + $q + $cfgKept + $q + ' ' + $hostArgs + $q
+    Check 'elevation passes the settings folder of the account that started it' ($a3 -eq $want3)
+    $aOwn = Get-ElevateArgs $self3 $cfgKept ('--config-dir ' + $q + $cfgOther + $q + ' --version')
+    $wantOwn = '/d /s /c ' + $q + $q + $self3 + $q + ' /hs-elevated --config-dir ' + $q + $cfgOther + $q + ' --version' + $q
+    Check 'elevation keeps a --config-dir given by the caller, and only that one' ($aOwn -eq $wantOwn)
+    $aNone = Get-ElevateArgs $self3 $cfgKept ''
+    $wantNone = '/d /s /c ' + $q + $q + $self3 + $q + ' /hs-elevated --config-dir ' + $q + $cfgKept + $q + $q
+    Check 'elevation with no arguments (a double-click)' ($aNone -eq $wantNone)
+
+    # Run cmd.exe with that command line in a classic console window of its own,
+    # as Windows does after Yes; a small batch file carries it past conhost's
+    # own parsing of its command line.
+    $wrap = Join-Path $Work 'elevated.cmd'
+    [IO.File]::WriteAllText($wrap, '@' + $q + $cmdExe + $q + ' ' + $a3 + "`r`n", [Text.Encoding]::ASCII)
+    $con = Start-Process -FilePath $conhost -ArgumentList ($cmdExe + ' /d /c ' + $wrap) -PassThru
+    $script:started.Add($con)
+    $ready3 = Wait-For { Test-Path -LiteralPath (Join-Path $cfgKept 'pairing.txt') } 60
+    Check 'run 3: the elevated host uses the settings folder passed to it' $ready3
+    $log3path = Join-Path $run3 'host.log'
+    if ($ready3) {
+        Start-Sleep -Milliseconds 500
+        $key3 = Get-Key $cfgKept
+        Check 'run 3: the client pairs' (Pair $cfgKept (Join-Path $Work 'client3'))
+        $c3 = Start-Client ('127.0.0.1:45822 --config-dir "' + (Join-Path $Work 'client3') + '" --headless') 'client3'
+        Check 'run 3: the session starts' (Wait-For { (Read-Shared $log3path) -match 'client \S+ connected' } 30)
+        Start-Sleep -Seconds 2
+        $script:window = $null
+        $found = Wait-For {
+            # Only this console's processes: the step's own console must stay open.
+            $ids = Get-TreeIds $con.Id
+            $script:window = Get-Process -Id $ids -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowTitle -like '*hyperspace host - close this window to stop it*' } |
+                Select-Object -First 1
+            $null -ne $script:window
+        } 15
+        if ($found) { Write-Host "     window title: $($script:window.MainWindowTitle)" }
+        Check 'run 3: the window has the title' $found
+        if ($found) {
+            $null = $script:window.CloseMainWindow()
+            $cEnded = $c3.WaitForExit(20000)
+            $cText = (Read-Shared (Join-Path $Work 'client3.out.txt')) + (Read-Shared (Join-Path $Work 'client3.err.txt'))
+            Check 'run 3: closing the window ends the client cleanly (exit 0)' ($cEnded -and $c3.ExitCode -eq 0)
+            Check 'run 3: the client got the host goodbye' ($cText.Contains('host closed the session: peer quit') -and $cText.Contains('CLIENT OK'))
+            Check 'run 3: host.log has the shutdown and the session end' (Wait-For {
+                $t = Read-Shared $log3path
+                $t.Contains('shutting down') -and $t -match 'session \d+ ended after'
+            } 15)
+            $t3 = Read-Shared $log3path
+            Check 'run 3: host.log does not hold the pairing key' ($null -ne $key3 -and -not $t3.Contains($key3) -and $t3.Contains($mask))
+            Check 'run 3: host.log has no RemoteException line' (-not $t3.Contains('RemoteException'))
+            Check 'run 3: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
+        }
+    }
+} catch {
+    Write-Host "FAIL the test itself: $($_.Exception.Message)"
+    $script:failures++
+} finally {
+    foreach ($p in $script:started) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch {} }
+    foreach ($x in (Get-Leftovers $Work)) { try { Stop-Process -Id $x.ProcessId -Force } catch {} }
+}
+
+if ($script:failures -gt 0) {
+    foreach ($f in $script:shown) {
+        if (Test-Path -LiteralPath $f) {
+            Write-Host "--- $f"
+            Write-Host (Hide (Read-Shared $f))
+        }
+    }
+    Write-Host "$($script:failures) launcher check(s) failed"
+    exit 1
+}
+Write-Host 'launcher: all checks passed'
+exit 0

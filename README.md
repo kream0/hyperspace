@@ -32,6 +32,11 @@ mouse and keyboard cannot reach that window. The host says at start which
 way it runs. Use the same Windows account, or the host makes a new pairing
 key (see [Limitations](#limitations)).
 
+**Or double-click `Start hyperspace host.cmd`** (in the same zip): it asks
+Windows for administrator rights (someone at the PC clicks Yes), keeps its
+window open, and writes `host.log` next to it with the pairing string masked.
+The full pairing string stays in `pairing.txt`, in `%APPDATA%\hyperspace`.
+
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
 once whether to allow it through the firewall: allow it (tick both private

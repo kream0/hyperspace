@@ -193,7 +193,7 @@ jobs:
           cat >> notes.md <<NOTES
           ## Install
 
-          **Windows host** (the machine you want to control): unzip \`hyperspace-host-windows-x64.zip\` and run \`hyperspace-host.exe\`. Allow it through the firewall when Windows asks. It prints a pairing command. If a window that runs as administrator is often in front on that PC (an administrator terminal, an installer), start the host as administrator instead (right-click, *Run as administrator*): otherwise the remote mouse and keyboard cannot reach that window. The host says at start which way it runs. Use the same Windows account, or the host makes a new pairing key.
+          **Windows host** (the machine you want to control): unzip \`hyperspace-host-windows-x64.zip\` and run \`hyperspace-host.exe\`. Allow it through the firewall when Windows asks. It prints a pairing command. If a window that runs as administrator is often in front on that PC (an administrator terminal, an installer), start the host as administrator instead (right-click, *Run as administrator*): otherwise the remote mouse and keyboard cannot reach that window. A double-click on *Start hyperspace host.cmd*, in the same zip, starts it that way: Windows asks for administrator rights (someone at the PC clicks Yes), the window stays open, and host.log next to it keeps the host's lines with the pairing string masked. The host says at start which way it runs. Use the same Windows account, or the host makes a new pairing key.
 
           **macOS client** (the machine you sit at):
 
@@ -234,6 +234,10 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target\release\hyperspace-host.exe, README.md dist\
+          # The launcher must reach the zip with CRLF line ends (.gitattributes):
+          # cmd.exe finds its labels unreliably in a batch file with bare LFs.
+          Copy-Item -LiteralPath "packaging\windows\Start hyperspace host.cmd" -Destination dist\
+          if ((Get-Content -Raw -LiteralPath "dist\Start hyperspace host.cmd") -match "(?<!\r)\n") { throw "Start hyperspace host.cmd has bare LF line ends" }
           Compress-Archive -Path dist\* -DestinationPath "hyperspace-host-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:

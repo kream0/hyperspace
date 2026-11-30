@@ -95,6 +95,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --release --workspace
+      - name: Windows test client (for a check on a real PC; not part of any release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-client
+          path: target/release/hyperspace-client.exe
+          retention-days: 7
       - name: List displays and encoders
         run: target\release\hyperspace-host.exe --list
       - name: Capture + encode self-test
@@ -110,6 +116,10 @@ jobs:
           sleep 2
           echo "--- host log"; cat host.log
           exit $status
+      - name: Launcher (Start hyperspace host.cmd)
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/test-launcher.ps1 -Bin target/release -Stream testdata/testsrc_720p.h264
       - name: Desktop streaming through the relay over loopback
         # The address in the pairing string never answers (192.0.2.1 is a
         # documentation address): the session must go through the relay
