@@ -10,13 +10,12 @@
 //! cannot land. Everything here but the look itself (`win::input`) is plain
 //! logic.
 
-use std::collections::VecDeque;
-
 // Outside Windows nothing looks at any window: only the tests build the
 // states below.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use hyperspace_proto::input::InputEvent;
+use std::collections::VecDeque;
 
 /// The integrity level of a process that runs as administrator
 /// (SECURITY_MANDATORY_HIGH_RID; medium is 0x2000, system 0x4000).
