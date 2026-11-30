@@ -10,6 +10,8 @@
 //! cannot land. Everything here but the look itself (`win::input`) is plain
 //! logic.
 
+use std::collections::VecDeque;
+
 // Outside Windows nothing looks at any window: only the tests build the
 // states below.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -29,14 +31,21 @@ pub enum Aim {
     Pointer,
 }
 
-/// Where an event goes, or None for a pointer move: the pointer crosses
-/// many windows on its way, and looking at each would only make the verdict
-/// flicker. A click or a key then says where input goes.
+/// Where an event goes, or None for an event not looked at:
+/// - a pointer move: the pointer crosses many windows on its way, and
+///   looking at each would only make the verdict flicker;
+/// - a button release: it goes to the window that has the mouse captured
+///   (the one the button went down on), not to the window under the pointer.
+///
+/// With "Scroll inactive windows" off in Windows' settings, a wheel turn
+/// goes to the window with the keyboard focus, not the one under the
+/// pointer: a wheel turn over a window that runs as administrator is then
+/// counted as refused although it landed (and the other way round).
 pub fn aim(ev: &InputEvent) -> Option<Aim> {
     match ev {
         InputEvent::Key { .. } => Some(Aim::Keyboard),
-        InputEvent::Button { .. } | InputEvent::Wheel { .. } => Some(Aim::Pointer),
-        InputEvent::MouseAbs { .. } | InputEvent::MouseRel { .. } => None,
+        InputEvent::Button { down: true, .. } | InputEvent::Wheel { .. } => Some(Aim::Pointer),
+        InputEvent::Button { down: false, .. } | InputEvent::MouseAbs { .. } | InputEvent::MouseRel { .. } => None,
     }
 }
 
@@ -83,16 +92,21 @@ pub fn runs_as_admin(elevated: bool, rid: u32) -> bool {
 /// The Windows error a message refused by Windows' input isolation gets
 /// (ERROR_ACCESS_DENIED).
 const ACCESS_DENIED: u32 = 5;
+/// The Windows error for a window that does not exist
+/// (ERROR_INVALID_WINDOW_HANDLE).
+pub const INVALID_WINDOW: u32 = 1400;
 
 /// Settles a window whose level could not be read with a test message
 /// posted to it (`post`: Ok, or the Windows error code): Windows refuses
 /// that message with "access denied" when it keeps the host from the
-/// window, as it does the input. Any other answer leaves it unknown.
+/// window, as it does the input, and finds no window when it closed between
+/// the look and the message. Any other answer leaves it unknown.
 pub fn settle(target: Target, post: Result<(), u32>) -> Target {
     match target {
         Target::Unknown { name, reason } => match post {
             Ok(()) => Target::NotHigher,
             Err(ACCESS_DENIED) => Target::Higher { name, admin: false },
+            Err(INVALID_WINDOW) => Target::NoWindow,
             Err(code) => {
                 Target::Unknown { name, reason: format!("{reason}; a test message to it failed with error {code}") }
             }
@@ -136,15 +150,46 @@ impl Cache {
     }
 }
 
+/// Test messages kept: a window among the last this many settled is not
+/// posted to again.
+pub const POSTS_KEPT: usize = 32;
+
+/// The answers to the test messages (see `settle`), by window and process,
+/// so that each window gets one message, not one per key or click on it.
+pub struct Posts {
+    kept: VecDeque<((usize, u32), Result<(), u32>)>,
+}
+
+impl Posts {
+    pub fn new() -> Posts {
+        Posts { kept: VecDeque::with_capacity(POSTS_KEPT) }
+    }
+
+    /// The answer for window `hwnd` of process `pid`: `post` runs only for a
+    /// window not among the last `POSTS_KEPT` asked about.
+    pub fn answer(&mut self, hwnd: usize, pid: u32, post: impl FnOnce() -> Result<(), u32>) -> Result<(), u32> {
+        if let Some((_, answer)) = self.kept.iter().find(|(key, _)| *key == (hwnd, pid)) {
+            return *answer;
+        }
+        let answer = post();
+        if self.kept.len() == POSTS_KEPT {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(((hwnd, pid), answer));
+        answer
+    }
+}
+
 /// Refusals said per session; later ones are only counted.
 pub const SAID_EPISODES: u32 = 5;
 
 /// What a session's keys, clicks and wheel turns met.
 #[derive(Default)]
 struct Episodes {
-    /// The last of them that told went to a window that refuses input.
-    blocked: bool,
-    /// Times input started going to such a window.
+    /// For keys and for the pointer: the last event that told went to a
+    /// window that refuses input. Input is refused while either is.
+    blocked: [bool; 2],
+    /// Times input started being refused.
     episodes: u32,
     /// Events that went to such a window.
     blocked_events: u64,
@@ -153,16 +198,31 @@ struct Episodes {
 
 const BACK: &str = "input reaches the window it is aimed at again";
 
+fn slot(aim: Aim) -> usize {
+    match aim {
+        Aim::Keyboard => 0,
+        Aim::Pointer => 1,
+    }
+}
+
 impl Episodes {
-    /// One key, click or wheel turn; the line to log, if any.
-    fn on_event(&mut self, target: &Target) -> Option<String> {
+    fn blocked(&self) -> bool {
+        self.blocked.iter().any(|&b| b)
+    }
+
+    /// One key, click or wheel turn going where `aim` says; the line to log,
+    /// if any. Lines mark when input as a whole starts and stops being
+    /// refused: typing into a window that runs as administrator while
+    /// scrolling a normal one beside it is one refusal, not one per switch.
+    fn on_event(&mut self, aim: Aim, target: &Target) -> Option<String> {
         match target {
             Target::Higher { name, admin } => {
                 self.blocked_events += 1;
-                if self.blocked {
+                let already = self.blocked();
+                self.blocked[slot(aim)] = true;
+                if already {
                     return None;
                 }
-                self.blocked = true;
                 self.episodes += 1;
                 if self.episodes > SAID_EPISODES {
                     return None;
@@ -170,12 +230,13 @@ impl Episodes {
                 Some(refused_line(name.as_deref(), *admin, self.episodes == SAID_EPISODES))
             }
             Target::NotHigher => {
-                if !self.blocked {
+                if !self.blocked[slot(aim)] {
                     return None;
                 }
-                self.blocked = false;
-                // Only after a refusal that was said.
-                if self.episodes > SAID_EPISODES {
+                self.blocked[slot(aim)] = false;
+                // Not while the other is refused, and only after a refusal
+                // that was said.
+                if self.blocked() || self.episodes > SAID_EPISODES {
                     return None;
                 }
                 Some(BACK.into())
@@ -226,9 +287,14 @@ impl FocusWatch {
     /// administrator rights looks: one that runs as administrator reaches
     /// administrator windows, and one that could not read its own level has
     /// nothing to compare with. Nor does `--view-only`, which sends no input.
-    pub fn new(admin: &Result<bool, String>, view_only: bool, probe: Option<Box<dyn Probe>>) -> FocusWatch {
+    /// `probe` makes the probe, and runs only when the watch looks.
+    pub fn new(
+        admin: &Result<bool, String>,
+        view_only: bool,
+        probe: impl FnOnce() -> Box<dyn Probe>,
+    ) -> FocusWatch {
         let watch = !view_only && matches!(admin, Ok(false));
-        FocusWatch { probe: if watch { probe } else { None }, episodes: Episodes::default() }
+        FocusWatch { probe: if watch { Some(probe()) } else { None }, episodes: Episodes::default() }
     }
 
     /// Watches nothing.
@@ -237,18 +303,20 @@ impl FocusWatch {
     }
 
     /// One input event received, before it is injected: the line to log, if
-    /// any. Pointer moves are not looked at, nor counted.
+    /// any. Pointer moves and button releases are not looked at, nor
+    /// counted (see `aim`).
     pub fn on_input(&mut self, ev: &InputEvent) -> Option<String> {
         let probe = self.probe.as_mut()?;
         let aim = aim(ev)?;
-        self.episodes.on_event(probe.target(aim))
+        self.episodes.on_event(aim, probe.target(aim))
     }
 
-    /// The last key, click or wheel turn went to a window that refuses
-    /// input. It stays set while there is no window or its level is unknown.
+    /// The last key, or the last click or wheel turn, that told went to a
+    /// window that refuses input. A look that finds no window, or one whose
+    /// level is unknown, leaves it as it was.
     #[allow(dead_code)] // for the client's status message, in a later change
     pub fn input_blocked(&self) -> bool {
-        self.episodes.blocked
+        self.episodes.blocked()
     }
 
     /// Keys, clicks and wheel turns that went to a window that refuses input.
@@ -342,8 +410,12 @@ mod tests {
         Target::Unknown { name: name.map(Into::into), reason: reason.into() }
     }
 
+    const K: Aim = Aim::Keyboard;
+    const P: Aim = Aim::Pointer;
+
     const KEY: InputEvent = InputEvent::Key { scancode: 0x1e, down: true };
     const CLICK: InputEvent = InputEvent::Button { button: 0, down: true };
+    const RELEASE: InputEvent = InputEvent::Button { button: 0, down: false };
     const WHEEL: InputEvent = InputEvent::Wheel { dx: 0, dy: 120 };
     const MOVE: InputEvent = InputEvent::MouseAbs { x: 100, y: 200 };
     const NUDGE: InputEvent = InputEvent::MouseRel { dx: 3, dy: -2 };
@@ -351,25 +423,25 @@ mod tests {
     #[test]
     fn a_refusal_is_said_once_per_episode_and_its_end_once() {
         let mut e = Episodes::default();
-        assert_eq!(e.on_event(&Target::NotHigher), None);
-        assert!(!e.blocked);
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
+        assert!(!e.blocked());
         assert_eq!(
-            e.on_event(&higher("admin-tool.exe")).as_deref(),
+            e.on_event(K, &higher("admin-tool.exe")).as_deref(),
             Some(
                 "input refused: a window on this PC that runs as administrator (admin-tool.exe) is getting the \
                  remote keyboard or mouse, and Windows drops it; start hyperspace-host as administrator to \
                  control it"
             )
         );
-        assert!(e.blocked);
+        assert!(e.blocked());
         // Every further key into the same window: counted, not said.
         for _ in 0..3 {
-            assert_eq!(e.on_event(&higher("admin-tool.exe")), None);
+            assert_eq!(e.on_event(K, &higher("admin-tool.exe")), None);
         }
-        assert_eq!(e.on_event(&Target::NotHigher).as_deref(), Some(BACK));
+        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
         assert_eq!(BACK, "input reaches the window it is aimed at again");
-        assert!(!e.blocked);
-        assert_eq!(e.on_event(&Target::NotHigher), None);
+        assert!(!e.blocked());
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
         assert_eq!(e.blocked_events, 4);
         assert_eq!(e.episodes, 1);
     }
@@ -378,7 +450,7 @@ mod tests {
     fn a_refusal_without_a_name_leaves_it_out() {
         let mut e = Episodes::default();
         assert_eq!(
-            e.on_event(&Target::Higher { name: None, admin: true }).as_deref(),
+            e.on_event(K, &Target::Higher { name: None, admin: true }).as_deref(),
             Some(
                 "input refused: a window on this PC that runs as administrator is getting the remote keyboard or \
                  mouse, and Windows drops it; start hyperspace-host as administrator to control it"
@@ -390,7 +462,7 @@ mod tests {
     fn a_window_above_the_host_but_not_administrator_is_named_for_its_rights() {
         let mut e = Episodes::default();
         assert_eq!(
-            e.on_event(&Target::Higher { name: Some("helper.exe".into()), admin: false }).as_deref(),
+            e.on_event(K, &Target::Higher { name: Some("helper.exe".into()), admin: false }).as_deref(),
             Some(
                 "input refused: a window on this PC that runs with higher rights than hyperspace-host \
                  (helper.exe) is getting the remote keyboard or mouse, and Windows drops it; start \
@@ -403,16 +475,16 @@ mod tests {
     fn no_window_neither_ends_an_episode_nor_counts() {
         let mut e = Episodes::default();
         // Alone: nothing said, nothing counted, nothing blocked.
-        assert_eq!(e.on_event(&Target::NoWindow), None);
-        assert!(!e.blocked);
+        assert_eq!(e.on_event(K, &Target::NoWindow), None);
+        assert!(!e.blocked());
         assert_eq!(e.blocked_events, 0);
         // Focus passing between two administrator windows, or a UAC prompt
         // over one: still the same episode.
-        assert!(e.on_event(&higher("a.exe")).is_some());
-        assert_eq!(e.on_event(&Target::NoWindow), None);
-        assert_eq!(e.on_event(&Target::NoWindow), None);
-        assert!(e.blocked);
-        assert_eq!(e.on_event(&higher("a.exe")), None);
+        assert!(e.on_event(K, &higher("a.exe")).is_some());
+        assert_eq!(e.on_event(K, &Target::NoWindow), None);
+        assert_eq!(e.on_event(K, &Target::NoWindow), None);
+        assert!(e.blocked());
+        assert_eq!(e.on_event(K, &higher("a.exe")), None);
         assert_eq!(e.episodes, 1);
         assert_eq!(e.blocked_events, 2);
     }
@@ -420,10 +492,10 @@ mod tests {
     #[test]
     fn a_refusal_then_no_window_then_a_normal_window_says_input_is_back() {
         let mut e = Episodes::default();
-        assert!(e.on_event(&higher("a.exe")).is_some());
-        assert_eq!(e.on_event(&Target::NoWindow), None);
-        assert_eq!(e.on_event(&Target::NotHigher).as_deref(), Some(BACK));
-        assert!(!e.blocked);
+        assert!(e.on_event(K, &higher("a.exe")).is_some());
+        assert_eq!(e.on_event(K, &Target::NoWindow), None);
+        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
+        assert!(!e.blocked());
         assert_eq!(e.blocked_events, 1);
     }
 
@@ -431,7 +503,7 @@ mod tests {
     fn an_unknown_window_is_said_once_per_session_and_never_counted() {
         let mut e = Episodes::default();
         assert_eq!(
-            e.on_event(&unknown(Some("setup.exe"), "cannot open its access token: Access is denied. (0x80070005)"))
+            e.on_event(K, &unknown(Some("setup.exe"), "cannot open its access token: Access is denied. (0x80070005)"))
                 .as_deref(),
             Some(
                 "could not check whether the window on this PC getting the remote keyboard or mouse (setup.exe) \
@@ -439,13 +511,13 @@ mod tests {
                  remote keyboard and mouse do nothing, start hyperspace-host as administrator"
             )
         );
-        assert_eq!(e.on_event(&Target::NotHigher), None);
-        assert_eq!(e.on_event(&unknown(None, "cannot open its process: other")), None);
-        assert!(!e.blocked);
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
+        assert_eq!(e.on_event(K, &unknown(None, "cannot open its process: other")), None);
+        assert!(!e.blocked());
         assert_eq!(e.blocked_events, 0);
         let mut e = Episodes::default();
         assert_eq!(
-            e.on_event(&unknown(None, "why")).as_deref(),
+            e.on_event(K, &unknown(None, "why")).as_deref(),
             Some(
                 "could not check whether the window on this PC getting the remote keyboard or mouse runs as \
                  administrator (why); if the remote keyboard and mouse do nothing, start hyperspace-host as \
@@ -457,21 +529,21 @@ mod tests {
     #[test]
     fn an_unknown_window_after_a_refusal_does_not_say_input_is_back() {
         let mut e = Episodes::default();
-        assert!(e.on_event(&higher("a.exe")).is_some());
-        let line = e.on_event(&unknown(Some("b.exe"), "why")).unwrap();
+        assert!(e.on_event(K, &higher("a.exe")).is_some());
+        let line = e.on_event(K, &unknown(Some("b.exe"), "why")).unwrap();
         assert!(line.starts_with("could not check"), "{line}");
-        assert!(e.blocked);
+        assert!(e.blocked());
         assert_eq!(e.blocked_events, 1);
-        assert_eq!(e.on_event(&Target::NotHigher).as_deref(), Some(BACK));
+        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
     }
 
     #[test]
     fn a_refusal_after_an_unknown_window_is_still_said() {
         let mut e = Episodes::default();
-        assert!(e.on_event(&unknown(None, "why")).unwrap().starts_with("could not check"));
-        assert!(!e.blocked);
-        assert!(e.on_event(&higher("a.exe")).unwrap().starts_with("input refused: "));
-        assert!(e.blocked);
+        assert!(e.on_event(K, &unknown(None, "why")).unwrap().starts_with("could not check"));
+        assert!(!e.blocked());
+        assert!(e.on_event(K, &higher("a.exe")).unwrap().starts_with("input refused: "));
+        assert!(e.blocked());
         assert_eq!(e.blocked_events, 1);
     }
 
@@ -481,9 +553,9 @@ mod tests {
         let mut lines = Vec::new();
         for _ in 0..SAID_EPISODES + 2 {
             for _ in 0..3 {
-                lines.extend(e.on_event(&higher("a.exe")));
+                lines.extend(e.on_event(K, &higher("a.exe")));
             }
-            lines.extend(e.on_event(&Target::NotHigher));
+            lines.extend(e.on_event(K, &Target::NotHigher));
         }
         // Each said refusal with its end, and nothing after the cap.
         assert_eq!(lines.len(), 2 * SAID_EPISODES as usize);
@@ -496,8 +568,8 @@ mod tests {
         assert_eq!(e.episodes, SAID_EPISODES + 2);
         assert_eq!(e.blocked_events, 3 * (SAID_EPISODES as u64 + 2));
         // Still blocked when it should be, past the cap too.
-        assert_eq!(e.on_event(&higher("a.exe")), None);
-        assert!(e.blocked);
+        assert_eq!(e.on_event(K, &higher("a.exe")), None);
+        assert!(e.blocked());
     }
 
     /// Records where it was asked to look, and answers `answer`.
@@ -519,22 +591,32 @@ mod tests {
         watch: FocusWatch,
         asked: Rc<RefCell<Vec<Aim>>>,
         answer: Rc<RefCell<Target>>,
+        /// The probe was made.
+        made: Rc<Cell<bool>>,
     }
 
     fn watched(admin: Result<bool, String>, view_only: bool) -> Watched {
         let asked = Rc::new(RefCell::new(Vec::new()));
         let answer = Rc::new(RefCell::new(higher("a.exe")));
+        let made = Rc::new(Cell::new(false));
         let probe = Scripted { asked: asked.clone(), answer: answer.clone(), state: Target::NoWindow };
-        Watched { watch: FocusWatch::new(&admin, view_only, Some(Box::new(probe))), asked, answer }
+        let made_by = made.clone();
+        let watch = FocusWatch::new(&admin, view_only, move || {
+            made_by.set(true);
+            Box::new(probe) as Box<dyn Probe>
+        });
+        Watched { watch, asked, answer, made }
     }
 
     #[test]
-    fn a_key_looks_in_front_a_click_or_wheel_under_the_pointer_and_a_move_nowhere() {
+    fn a_key_looks_in_front_a_press_or_wheel_under_the_pointer_and_a_move_or_release_nowhere() {
         assert_eq!(aim(&KEY), Some(Aim::Keyboard));
         assert_eq!(aim(&InputEvent::Key { scancode: 0x11d, down: false }), Some(Aim::Keyboard));
         assert_eq!(aim(&CLICK), Some(Aim::Pointer));
-        assert_eq!(aim(&InputEvent::Button { button: 4, down: false }), Some(Aim::Pointer));
+        assert_eq!(aim(&InputEvent::Button { button: 4, down: true }), Some(Aim::Pointer));
         assert_eq!(aim(&WHEEL), Some(Aim::Pointer));
+        assert_eq!(aim(&RELEASE), None);
+        assert_eq!(aim(&InputEvent::Button { button: 4, down: false }), None);
         assert_eq!(aim(&MOVE), None);
         assert_eq!(aim(&NUDGE), None);
 
@@ -544,19 +626,81 @@ mod tests {
         assert_eq!(w.watch.on_input(&WHEEL), None);
         assert_eq!(*w.asked.borrow(), [Aim::Keyboard, Aim::Pointer, Aim::Pointer]);
         assert_eq!(w.watch.blocked_events(), 3);
-        // Moves over any window: not looked at, not counted, and the episode
-        // goes on even though a look would now find a normal window.
+        // Moves and button releases over any window: not looked at, not
+        // counted, and the refusal goes on even though a look would now find
+        // a normal window.
         *w.answer.borrow_mut() = Target::NotHigher;
         for _ in 0..50 {
             assert_eq!(w.watch.on_input(&MOVE), None);
             assert_eq!(w.watch.on_input(&NUDGE), None);
+            assert_eq!(w.watch.on_input(&RELEASE), None);
         }
         assert_eq!(w.asked.borrow().len(), 3);
         assert_eq!(w.watch.blocked_events(), 3);
         assert!(w.watch.input_blocked());
-        // The next click says where input goes.
-        assert_eq!(w.watch.on_input(&CLICK).as_deref(), Some(BACK));
+        // A press lands: the pointer is clear, but keys still are refused.
+        assert_eq!(w.watch.on_input(&CLICK), None);
+        assert!(w.watch.input_blocked());
+        // A key lands too: input is back.
+        assert_eq!(w.watch.on_input(&KEY).as_deref(), Some(BACK));
         assert!(!w.watch.input_blocked());
+        assert_eq!(w.asked.borrow().len(), 5);
+    }
+
+    #[test]
+    fn a_drag_released_over_a_refusing_window_is_not_a_refusal() {
+        // Pressed on a normal window, released over one that runs as
+        // administrator: the release goes to the pressed window.
+        let mut w = watched(Ok(false), false);
+        *w.answer.borrow_mut() = Target::NotHigher;
+        assert_eq!(w.watch.on_input(&CLICK), None);
+        assert_eq!(w.watch.on_input(&MOVE), None);
+        *w.answer.borrow_mut() = higher("a.exe");
+        assert_eq!(w.watch.on_input(&RELEASE), None);
+        assert_eq!(*w.asked.borrow(), [Aim::Pointer]);
+        assert_eq!(w.watch.blocked_events(), 0);
+        assert!(!w.watch.input_blocked());
+    }
+
+    #[test]
+    fn typing_into_a_refusing_window_while_scrolling_a_normal_one_is_one_refusal() {
+        let mut e = Episodes::default();
+        let mut lines = Vec::new();
+        // An administrator terminal in front, a normal window under the
+        // pointer: keys refused, wheel turns land, again and again.
+        for _ in 0..20 {
+            lines.extend(e.on_event(K, &higher("admin-tool.exe")));
+            lines.extend(e.on_event(P, &Target::NotHigher));
+            lines.extend(e.on_event(P, &Target::NotHigher));
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("input refused: "), "{}", lines[0]);
+        assert!(e.blocked());
+        assert_eq!(e.episodes, 1);
+        assert_eq!(e.blocked_events, 20);
+        // A key that lands: both are clear, input is back.
+        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
+        assert!(!e.blocked());
+    }
+
+    #[test]
+    fn a_refused_pointer_keeps_input_refused_while_keys_land() {
+        let mut e = Episodes::default();
+        assert!(e.on_event(P, &higher("a.exe")).unwrap().starts_with("input refused: "));
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
+        assert_eq!(e.on_event(K, &Target::NotHigher), None);
+        assert!(e.blocked());
+        // The refusal moves from the pointer to the keys: nothing new said.
+        assert_eq!(e.on_event(K, &higher("b.exe")), None);
+        assert_eq!(e.on_event(P, &Target::NotHigher), None);
+        assert!(e.blocked());
+        assert_eq!(e.episodes, 1);
+        assert_eq!(e.blocked_events, 2);
+        // No window or an unknown one clears neither.
+        assert_eq!(e.on_event(K, &Target::NoWindow), None);
+        assert!(e.blocked());
+        assert_eq!(e.on_event(K, &Target::NotHigher).as_deref(), Some(BACK));
+        assert!(!e.blocked());
     }
 
     #[test]
@@ -565,6 +709,8 @@ mod tests {
             [(Ok(true), false), (Err("cannot open its access token".to_string()), false), (Ok(false), true)]
         {
             let mut w = watched(admin.clone(), view_only);
+            // Not even made.
+            assert!(!w.made.get(), "{admin:?}, view only {view_only}");
             for _ in 0..10 {
                 assert_eq!(w.watch.on_input(&KEY), None);
                 assert_eq!(w.watch.on_input(&CLICK), None);
@@ -577,6 +723,7 @@ mod tests {
         assert_eq!(w.on_input(&KEY), None);
         // Without administrator rights: every key, click and wheel turn looks.
         let mut w = watched(Ok(false), false);
+        assert!(w.made.get());
         assert!(w.watch.on_input(&KEY).unwrap().starts_with("input refused: "));
         assert_eq!(w.watch.on_input(&KEY), None);
         assert_eq!(w.asked.borrow().len(), 2);
@@ -613,6 +760,37 @@ mod tests {
     }
 
     #[test]
+    fn each_window_gets_one_test_message_while_it_is_among_the_last_asked_about() {
+        let posted = RefCell::new(Vec::new());
+        let post = |key: (usize, u32), answer: Result<(), u32>| {
+            posted.borrow_mut().push(key);
+            answer
+        };
+        let mut p = Posts::new();
+        assert_eq!(p.answer(0x10, 40, || post((0x10, 40), Err(5))), Err(5));
+        assert_eq!(p.answer(0x20, 44, || post((0x20, 44), Ok(()))), Ok(()));
+        // Back to the first window after another: its kept answer, no message.
+        assert_eq!(p.answer(0x10, 40, || post((0x10, 40), Ok(()))), Err(5));
+        assert_eq!(p.answer(0x20, 44, || post((0x20, 44), Err(5))), Ok(()));
+        assert_eq!(*posted.borrow(), [(0x10_usize, 40_u32), (0x20, 44)]);
+        // The same window with another process behind it is another window.
+        assert_eq!(p.answer(0x10, 48, || post((0x10, 48), Ok(()))), Ok(()));
+        assert_eq!(posted.borrow().len(), 3);
+        // Past the limit the oldest is let go, and asked again.
+        for hwnd in 0x100..0x100 + POSTS_KEPT {
+            let _ = p.answer(hwnd, 4, || post((hwnd, 4), Ok(())));
+        }
+        assert_eq!(p.kept.len(), POSTS_KEPT);
+        assert_eq!(posted.borrow().len(), 3 + POSTS_KEPT);
+        assert_eq!(p.answer(0x10, 40, || post((0x10, 40), Ok(()))), Ok(()));
+        assert_eq!(posted.borrow().len(), 4 + POSTS_KEPT);
+        // The most recent are still kept.
+        let last = 0x100 + POSTS_KEPT - 1;
+        assert_eq!(p.answer(last, 4, || post((last, 4), Err(5))), Ok(()));
+        assert_eq!(posted.borrow().len(), 4 + POSTS_KEPT);
+    }
+
+    #[test]
     fn the_level_decides_and_names_the_rights() {
         const MEDIUM: u32 = 0x2000;
         const SYSTEM: u32 = 0x4000;
@@ -638,13 +816,17 @@ mod tests {
         let u = || unknown(Some("a.exe"), "cannot open its access token: denied");
         assert_eq!(settle(u(), Err(5)), Target::Higher { name: Some("a.exe".into()), admin: false });
         assert_eq!(settle(u(), Ok(())), Target::NotHigher);
+        // The window closed between the look and the message.
+        assert_eq!(settle(u(), Err(INVALID_WINDOW)), Target::NoWindow);
+        assert_eq!(INVALID_WINDOW, 1400);
         assert_eq!(
-            settle(u(), Err(1400)),
-            unknown(Some("a.exe"), "cannot open its access token: denied; a test message to it failed with error 1400")
+            settle(u(), Err(1816)),
+            unknown(Some("a.exe"), "cannot open its access token: denied; a test message to it failed with error 1816")
         );
         // A known verdict is left as it is.
         for t in [higher("a.exe"), Target::NotHigher, Target::NoWindow] {
             assert_eq!(settle(t.clone(), Err(5)), t);
+            assert_eq!(settle(t.clone(), Err(INVALID_WINDOW)), t);
             assert_eq!(settle(t.clone(), Ok(())), t);
         }
         // HRESULTs from Windows errors, and others.
