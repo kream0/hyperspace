@@ -68,9 +68,10 @@ function New-RunFolder([string]$name, [bool]$withHost = $true) {
 
 # The launcher in this console, stdin from NUL (its closing pause returns at
 # once), everything it writes to the window going to $windowFile.
-function Start-Launcher([string]$dir, [string]$arguments, [string]$windowFile) {
+# $before: cmd.exe commands run first in the same cmd.exe, ending with an ampersand.
+function Start-Launcher([string]$dir, [string]$arguments, [string]$windowFile, [string]$before = '') {
     $launcher = Join-Path $dir 'Start hyperspace host.cmd'
-    $line = '/d /s /c ""' + $launcher + '" ' + $arguments + ' < NUL > "' + $windowFile + '" 2>&1"'
+    $line = '/d /s /c "' + $before + '"' + $launcher + '" ' + $arguments + ' < NUL > "' + $windowFile + '" 2>&1"'
     $p = Start-Process -FilePath $cmdExe -ArgumentList $line -NoNewWindow -PassThru
     $null = $p.Handle
     $script:started.Add($p)
@@ -251,6 +252,56 @@ try {
             Check 'run 3: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
         }
     }
+
+    # --- 4. host.log held open by another program: one message, the host still runs.
+    Write-Host '--- run 4: host.log cannot be written'
+    $run4 = New-RunFolder 'run4'
+    $log4path = Join-Path $run4 'host.log'
+    $win4 = Join-Path $Work 'run4-window.txt'
+    $held = [IO.File]::Open($log4path, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $l4 = Start-Launcher $run4 '--version' $win4
+        $ended4 = $l4.WaitForExit(30000)
+    } finally { $held.Dispose() }
+    $w4 = Read-Shared $win4
+    $said = $w4.IndexOf('host.log cannot be written here: ')
+    $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
+    Check 'run 4: the launcher ends' ($ended4 -and $l4.ExitCode -eq 0)
+    Check 'run 4: the window says once that host.log cannot be written' ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
+    Check 'run 4: the host still runs, its lines shown after that message' ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
+    Check 'run 4: the held host.log is left as it was' ((Get-Item -LiteralPath $log4path).Length -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $run4 'host-previous.log')))
+
+    # --- 5. No Windows PowerShell, then one that does not run: the launcher says
+    # which, asks for no administrator rights, and starts the host as it is.
+    # SystemRoot is changed for that cmd.exe only, so the launcher looks for
+    # powershell.exe under a folder of this test.
+    Write-Host '--- run 5: Windows PowerShell missing, then not running'
+    $run5 = New-RunFolder 'run5'
+    $fakeRoot = Join-Path $Work 'fake-root'
+    $null = New-Item -ItemType Directory -Force -Path $fakeRoot
+    $setRoot = 'set "SystemRoot=' + $fakeRoot + '" & '
+    $cases = @(
+        @{ name = 'missing'; why = 'Windows PowerShell is not on this PC, so this launcher writes no host.log' },
+        @{ name = 'not running'; why = 'Windows PowerShell does not run here (it may be blocked), so this launcher writes no host.log' }
+    )
+    foreach ($case in $cases) {
+        if ($case.name -eq 'not running') {
+            # A powershell.exe that fails at once: a copy of the host, which refuses -NoLogo.
+            $fakePs = Join-Path $fakeRoot 'System32\WindowsPowerShell\v1.0'
+            $null = New-Item -ItemType Directory -Force -Path $fakePs
+            Copy-Item -LiteralPath $hostExe -Destination (Join-Path $fakePs 'powershell.exe')
+        }
+        $win5 = Join-Path $Work ('run5-' + $case.name.Replace(' ', '-') + '-window.txt')
+        $l5 = Start-Launcher $run5 '--version' $win5 $setRoot
+        $ended5 = $l5.WaitForExit(30000)
+        $w5 = Read-Shared $win5
+        Check "run 5, PowerShell $($case.name): the launcher ends" ($ended5 -and $l5.ExitCode -eq 0)
+        Check "run 5, PowerShell $($case.name): the window names the cause" ($w5.Contains($case.why))
+        Check "run 5, PowerShell $($case.name): no administrator rights are asked for" (-not $w5.Contains('Asking Windows') -and -not $w5.Contains('Windows gave no administrator rights'))
+        Check "run 5, PowerShell $($case.name): the host runs in the window" ($w5 -match 'hyperspace-host \d' -and $w5.Contains('The host has stopped'))
+        Check "run 5, PowerShell $($case.name): no host.log" (-not (Test-Path -LiteralPath (Join-Path $run5 'host.log')))
+    }
+    Check 'at the end: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
 } catch {
     Write-Host "FAIL the test itself: $($_.Exception.Message)"
     $script:failures++

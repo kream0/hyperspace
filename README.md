@@ -36,6 +36,8 @@ key (see [Limitations](#limitations)).
 Windows for administrator rights (someone at the PC clicks Yes), keeps its
 window open, and writes `host.log` next to it with the pairing string masked.
 The full pairing string stays in `pairing.txt`, in `%APPDATA%\hyperspace`.
+The administrator prompt names the program *Windows Command Processor*, and
+for a file from a downloaded zip Windows may first ask whether to run it.
 
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks

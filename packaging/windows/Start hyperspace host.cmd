@@ -3,7 +3,8 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Start hyperspace host.cmd: starts hyperspace-host.exe from this folder.
 rem  - Asks Windows for administrator rights (someone at the PC clicks Yes), so that
 rem    the remote mouse and keyboard also reach windows that run as administrator.
-rem    If that is refused, the host starts in this window without them.
+rem    If that is refused, the host starts in this window without them. Without
+rem    Windows PowerShell, it starts in this window as it is, and host.log is not written.
 rem  - Shows the host's lines in this window and copies them to host.log next to this
 rem    file, with the pairing string masked: the full string stays in pairing.txt in
 rem    the host's settings folder. The previous run's log becomes host-previous.log.
@@ -29,8 +30,15 @@ set HS_PSRUN="%HS_PS%" -NoLogo -NoProfile -NonInteractive -InputFormat None -Com
 set HS_ARGS=%*
 set "HS_CFG="
 if defined APPDATA set "HS_CFG=%APPDATA%\hyperspace"
-if /i "%~1"=="/hs-elevated" goto elevated
+set "HS_ELEV="
+if /i "%~1"=="/hs-elevated" goto unmark
+
+:checkps
+set "HS_WHY=Windows PowerShell is not on this PC"
 if not exist "%HS_PS%" goto plain
+set "HS_WHY=Windows PowerShell does not run here (it may be blocked)"
+%HS_PSRUN% check >nul 2>&1 || goto plain
+if defined HS_ELEV goto run
 fltmc >nul 2>&1 && goto run
 echo Asking Windows for administrator rights: someone at this PC clicks Yes.
 %HS_PSRUN% elevate || goto refused
@@ -38,22 +46,21 @@ echo The host now runs in the new administrator window. This window closes.
 timeout /t 3 /nobreak >nul 2>&1
 exit /b 0
 
+:unmark
+set "HS_ELEV=1"
+set HS_ARGS=%HS_ARGS:*/hs-elevated=%
+goto checkps
+
 :refused
 echo Windows gave no administrator rights: the host starts in this window without them.
-goto run
-
-:elevated
-set HS_ARGS=%HS_ARGS:*/hs-elevated=%
 
 :run
 title %HS_TITLE%
-if not exist "%HS_PS%" goto plain
-%HS_PSRUN% check >nul 2>&1 || goto plain
 "%~dp0hyperspace-host.exe" %HS_ARGS% 2>&1 | %HS_PSRUN% tee | %HS_PSRUN% show
 goto stopped
 
 :plain
-echo Windows PowerShell does not run here, so host.log is not written. The host starts anyway.
+echo %HS_WHY%, so this launcher writes no host.log and cannot ask Windows for administrator rights. The host starts in this window as it is.
 "%~dp0hyperspace-host.exe" %HS_ARGS%
 
 :stopped
