@@ -23,8 +23,13 @@ Grab both downloads from the [latest release](https://github.com/kream0/hyperspa
 .\hyperspace-host.exe
 ```
 
-To also control windows that run as administrator, start it as
-administrator (see [Limitations](#limitations)).
+**If a window that runs as administrator is often in front on the PC** (an
+administrator terminal, an installer), start the host as administrator:
+right-click `hyperspace-host.exe` and choose *Run as administrator*, or run
+the command above from an administrator terminal. Otherwise the remote mouse
+and keyboard cannot reach that window. The host says at start which way it
+runs. Use the same Windows account, or the host makes a new pairing key (see
+[Limitations](#limitations)).
 
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
@@ -381,8 +386,8 @@ a client is connected.
   slightly soft on Retina displays.
 - Host and client versions 0.3.0 to 0.3.2 connect to each other, in any
   combination; updating both brings every fix, and the notice of refused
-  mouse and keyboard needs both at 0.3.2. For any other pair, keep the host
-  and the client on the same version.
+  mouse and keyboard needs both at 0.3.2 or later. For any other pair, keep
+  the host and the client on the same version.
 
 ## Building
 

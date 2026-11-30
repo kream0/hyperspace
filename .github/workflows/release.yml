@@ -193,7 +193,7 @@ jobs:
           cat >> notes.md <<NOTES
           ## Install
 
-          **Windows host** (the machine you want to control): unzip \`hyperspace-host-windows-x64.zip\` and run \`hyperspace-host.exe\`. Allow it through the firewall when Windows asks. It prints a pairing command.
+          **Windows host** (the machine you want to control): unzip \`hyperspace-host-windows-x64.zip\` and run \`hyperspace-host.exe\`. Allow it through the firewall when Windows asks. It prints a pairing command. If a window that runs as administrator is often in front on that PC (an administrator terminal, an installer), start the host as administrator instead (right-click, *Run as administrator*) with the same Windows account: otherwise the remote mouse and keyboard cannot reach that window. The host says at start which way it runs.
 
           **macOS client** (the machine you sit at):
 
@@ -205,7 +205,7 @@ jobs:
 
           **Relay** (optional, only for networks that block UDP): \`hyperspace-relay-linux-x64.tar.gz\` is a static Linux x64 binary to run behind a TLS reverse proxy.
 
-          Host and client must be the same version. See the README for options, shortcuts and limitations. \`SHA256SUMS.txt\` lists the checksum of every file.
+          Host and client versions 0.3.0 to 0.3.2 connect to each other, in any combination; updating both brings every fix, and the notice of refused mouse and keyboard needs both at 0.3.2 or later. For any other pair, keep the host and the client on the same version. See the README for options, shortcuts and limitations. \`SHA256SUMS.txt\` lists the checksum of every file.
           NOTES
           echo "----- release page text for $TAG (from $src) -----"
           cat notes.md
