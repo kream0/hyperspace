@@ -438,9 +438,23 @@ try {
     Check 'run 6: the host runs in the window' ($w6 -match 'hyperspace-host \d' -and $w6.Contains('The host has stopped'))
     Check 'run 6: host.log is written next to the launcher' ((Read-Shared (Join-Path $run6 'host.log')) -match 'hyperspace-host \d')
 
-    # --- 7. The test's own guard: a launcher-test that is a junction to another folder
-    # is refused before anything is removed, and that folder keeps its file.
-    Write-Host '--- run 7: the test refuses a launcher-test that is a link'
+    # --- 7. The test's own guards: an empty -Work, a drive root, a -Work that is not on
+    # disk, and a launcher-test that is a junction to another folder are refused before
+    # anything is removed. Each case runs this test again in a child, with a -Bin that
+    # does not exist: should a guard fail, the child stops there with exit 1, before it
+    # removes anything or starts a host.
+    Write-Host '--- run 7: the test refuses an unsafe -Work'
+    $noBin7 = Join-Path $Work 'no bin (7)'
+    function Get-Refusal7([string]$w) {
+        $out = (& (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Bin $noBin7 -Work $w) -join "`n"
+        [pscustomobject]@{ Rc = $LASTEXITCODE; Out = $out }
+    }
+    $r7 = Get-Refusal7 ''
+    Check 'run 7: the test refuses an empty -Work' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: -Work is empty'))
+    $r7 = Get-Refusal7 ($env:SystemDrive + '\')
+    Check 'run 7: the test refuses a drive root as -Work' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: -Work is a drive root'))
+    $r7 = Get-Refusal7 'HKLM:\'
+    Check 'run 7: the test refuses a -Work that is not on disk (HKLM:\)' ($r7.Rc -eq 2 -and $r7.Out.Contains('is not a folder on disk'))
     $parent7 = Join-Path $Work 'guard (7)'
     $target7 = Join-Path $Work 'guard target (7)'
     $null = New-Item -ItemType Directory -Force -Path $parent7, $target7
@@ -448,9 +462,8 @@ try {
     [IO.File]::WriteAllText($kept7, "kept`r`n", [Text.Encoding]::ASCII)
     $link7 = Join-Path $parent7 'launcher-test'
     $null = New-Item -ItemType Junction -Path $link7 -Target $target7
-    $out7 = (& (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Work $parent7) -join "`n"
-    $rc7 = $LASTEXITCODE
-    Check 'run 7: the test refuses a launcher-test that is a junction, and its target keeps its file' ($rc7 -eq 2 -and $out7.Contains('launcher test not started: launcher-test under -Work is a link') -and (Test-Path -LiteralPath $kept7))
+    $r7 = Get-Refusal7 $parent7
+    Check 'run 7: the test refuses a launcher-test that is a junction, and its target keeps its file' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: launcher-test under -Work is a link') -and (Test-Path -LiteralPath $kept7))
     [IO.Directory]::Delete($link7)
     Check 'at the end: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
 } catch {
