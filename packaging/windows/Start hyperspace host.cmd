@@ -11,17 +11,19 @@ rem    the host's settings folder. The previous run's log becomes host-previous.
 rem    while another program or another launcher holds host.log or host-previous.log,
 rem    both files stay as they are and this run's lines show in this window only.
 rem  - Closing the window stops the host, which still says goodbye to its client.
-rem  - Ends with the host's exit code when the host runs without host.log. With
-rem    host.log, and once it has handed the host to an administrator window, it ends
-rem    with 0: this file waits for a key at the end, so it is not meant for scripts.
+rem  - Ends with the host's exit code when Windows PowerShell is missing or does not
+rem    run, and with 1 when hyperspace-host.exe is not next to this file. Otherwise it
+rem    ends with 0, also once it has handed the host to an administrator window: this
+rem    file waits for a key at the end, so it is not meant for scripts.
 rem Arguments go to hyperspace-host.exe, also across the elevation step. Limits:
 rem  - put an argument in double quotes when it holds a space, an ampersand, a pipe,
 rem    an angle bracket or a caret; an argument cannot hold a double quote itself, a
 rem    quoted argument cannot end with a backslash, and percent signs may be read as
 rem    variable names;
 rem  - the path of this file's folder cannot hold a variable name between two percent
-rem    signs, such as a%PATH%b: cmd.exe reads that path a second time, for host.log
-rem    and for the elevation step, and puts the variable's value in its place;
+rem    signs, such as a%PATH%b: the elevation step starts this file again through
+rem    cmd.exe, which reads that path a second time and puts the variable's value in
+rem    its place (a double-click on this file in such a folder may fail too; untested);
 rem  - a relative path is taken from this folder, not from where the command was typed;
 rem  - after elevation the host keeps the settings folder of the account that started
 rem    this file (it is passed as --config-dir), unless the arguments name one;

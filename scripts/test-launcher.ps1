@@ -157,15 +157,27 @@ function Get-ElevateArgs([string]$self, [string]$cfg, [string]$argText) {
     }
 }
 
-# A process and all its descendants (process ids).
+# A process and all its descendants (process ids). A child counts only when it started
+# no earlier than its parent: a process whose own parent has exited, and whose parent's
+# id Windows has since given to one of these processes, stays out, so the finally never
+# kills it. A process whose start time cannot be read stays out too.
 function Get-TreeIds([int]$rootId) {
-    $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+    $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)
+    $born = @{}
+    foreach ($p in $all) { if ($null -ne $p.CreationDate) { $born[[int]$p.ProcessId] = [datetime]$p.CreationDate } }
     $ids = [Collections.Generic.HashSet[int]]::new()
     $null = $ids.Add($rootId)
+    if (-not $born.ContainsKey($rootId)) { return ,@($ids) }
     do {
         $added = $false
         foreach ($p in $all) {
-            if ($ids.Contains([int]$p.ParentProcessId) -and $ids.Add([int]$p.ProcessId)) { $added = $true }
+            $id = [int]$p.ProcessId
+            $parent = [int]$p.ParentProcessId
+            if ($id -ne $parent -and $ids.Contains($parent) -and -not $ids.Contains($id) -and
+                $born.ContainsKey($id) -and $born[$id] -ge $born[$parent]) {
+                $null = $ids.Add($id)
+                $added = $true
+            }
         }
     } while ($added)
     return ,@($ids)
