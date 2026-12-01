@@ -22,6 +22,7 @@ $clientExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-client.exe')
 $streamPath = (Resolve-Path -LiteralPath $Stream).Path
 $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
 $mask = 'hs1.<hidden: see pairing.txt>'
 # The launcher runs its PowerShell part with this command; keep the two the same.
 $psRun = '$t=[IO.File]::ReadAllText($env:HS_SELF); & ([ScriptBlock]::Create($t.Substring($t.LastIndexOf(''#''+''HS-PS'', [StringComparison]::Ordinal))))'
@@ -233,9 +234,14 @@ try {
     $wantNone = '/d /s /c ' + $q + $q + $self3 + $q + ' /hs-elevated --config-dir ' + $q + $cfgKept + $q + $q
     Check 'elevation with no arguments (a double-click)' ($aNone -eq $wantNone)
 
-    # Run cmd.exe with that command line in a console window of its own, as Windows
-    # does after Yes: Start-Process hands the one string to cmd.exe as it is.
-    $con = Start-Process -FilePath $cmdExe -ArgumentList $a3 -PassThru
+    # Run cmd.exe with that command line in a classic console window of its own, as
+    # Windows does after Yes. conhost.exe parses its own command line again, so it
+    # runs a Windows PowerShell (its code encoded, which that parse leaves alone) that
+    # starts cmd.exe in that console with the one string as it is (-ArgumentList):
+    # no batch parse, which would leave the launcher's path outside quotes.
+    $wrapper = '$p = Start-Process -FilePath ''' + $cmdExe + ''' -ArgumentList ''' + $a3.Replace("'", "''") + ''' -NoNewWindow -PassThru; $p.WaitForExit()'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+    $con = Start-Process -FilePath $conhost -ArgumentList ($winPs + ' -NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $encoded) -PassThru
     $script:started.Add($con)
     $ready3 = Wait-For { Test-Path -LiteralPath (Join-Path $cfgKept 'pairing.txt') } 60
     Check 'run 3: the elevated host uses the settings folder passed to it' $ready3
@@ -256,7 +262,16 @@ try {
                 Select-Object -First 1
             $null -ne $script:window
         } 15
-        if ($found) { Write-Host "     window title: $($script:window.MainWindowTitle)" }
+        if ($found) {
+            Write-Host "     window title: $($script:window.MainWindowTitle) (process: $($script:window.ProcessName))"
+        } else {
+            Get-Process -Id (Get-TreeIds $con.Id) -ErrorAction SilentlyContinue | ForEach-Object {
+                Write-Host "     started process: $($_.ProcessName) $($_.Id), window title: '$($_.MainWindowTitle)'"
+            }
+            Get-Process | Where-Object { $_.MainWindowTitle -like '*hyperspace host*' } | ForEach-Object {
+                Write-Host "     a window with that title outside the started processes: $($_.ProcessName), $($_.MainWindowTitle)"
+            }
+        }
         Check 'run 3: the window has the title' $found
         if ($found) {
             $null = $script:window.CloseMainWindow()
