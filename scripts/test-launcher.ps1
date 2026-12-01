@@ -161,30 +161,50 @@ function Get-ElevateArgs([string]$self, [string]$cfg, [string]$argText) {
     }
 }
 
-# A process and all its descendants (process ids). A child counts only when it started
-# no earlier than its parent: a process whose own parent has exited, and whose parent's
-# id Windows has since given to one of these processes, stays out, so the finally never
-# kills it. A process whose start time cannot be read stays out too.
-function Get-TreeIds([int]$rootId) {
+# A process and all its descendants, as a table of process id to start time. A child
+# counts only when it started no earlier than its parent: a process whose own parent
+# has exited, and whose parent's id Windows has since given to one of these processes,
+# stays out, so the finally never kills it. A process whose start time cannot be read
+# stays out too, and so does the whole tree when the root's cannot.
+function Get-TreeTimes([int]$rootId) {
     $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)
     $born = @{}
     foreach ($p in $all) { if ($null -ne $p.CreationDate) { $born[[int]$p.ProcessId] = [datetime]$p.CreationDate } }
-    $ids = [Collections.Generic.HashSet[int]]::new()
-    $null = $ids.Add($rootId)
-    if (-not $born.ContainsKey($rootId)) { return ,@($ids) }
+    $tree = @{}
+    if (-not $born.ContainsKey($rootId)) { return $tree }
+    $tree[$rootId] = $born[$rootId]
     do {
         $added = $false
         foreach ($p in $all) {
             $id = [int]$p.ProcessId
             $parent = [int]$p.ParentProcessId
-            if ($id -ne $parent -and $ids.Contains($parent) -and -not $ids.Contains($id) -and
+            if ($id -ne $parent -and $tree.ContainsKey($parent) -and -not $tree.ContainsKey($id) -and
                 $born.ContainsKey($id) -and $born[$id] -ge $born[$parent]) {
-                $null = $ids.Add($id)
+                $tree[$id] = $born[$id]
                 $added = $true
             }
         }
     } while ($added)
-    return ,@($ids)
+    return $tree
+}
+
+# The processes of that tree, each with its handle open. A process is kept only when its
+# start time, read through that handle, matches the one in the snapshot: a member that
+# exits between the snapshot and this lookup may hand its id to another process, which
+# then stays out. The snapshot's times are coarser than the process's own, hence the
+# 1 ms margin. A process that is gone, or cannot be opened, stays out.
+function Get-TreeProcesses([int]$rootId) {
+    $tree = Get-TreeTimes $rootId
+    foreach ($id in @($tree.Keys)) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($null -eq $p) { continue }
+        try {
+            # The handle first: once it is open, the id cannot pass to another process.
+            $null = $p.Handle
+            $gap = ($p.StartTime.ToUniversalTime() - $tree[$id].ToUniversalTime()).TotalMilliseconds
+            if ([Math]::Abs($gap) -le 1) { $p }
+        } catch {}
+    }
 }
 
 # Launcher processes still alive: its Windows PowerShell parts, hosts under $dir.
@@ -311,8 +331,7 @@ try {
         $script:window = $null
         $found = Wait-For {
             # Only this console's processes: the step's own console must stay open.
-            $ids = Get-TreeIds $con.Id
-            $script:window = Get-Process -Id $ids -ErrorAction SilentlyContinue |
+            $script:window = Get-TreeProcesses $con.Id |
                 Where-Object { $_.MainWindowTitle -like '*hyperspace host - close this window to stop it*' } |
                 Select-Object -First 1
             $null -ne $script:window
@@ -320,7 +339,7 @@ try {
         if ($found) {
             Write-Host "     window title: $($script:window.MainWindowTitle) (process: $($script:window.ProcessName))"
         } else {
-            Get-Process -Id (Get-TreeIds $con.Id) -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-TreeProcesses $con.Id | ForEach-Object {
                 Write-Host "     started process: $($_.ProcessName) $($_.Id), window title: '$($_.MainWindowTitle)'"
             }
             Get-Process | Where-Object { $_.MainWindowTitle -like '*hyperspace host*' } | ForEach-Object {
@@ -332,9 +351,7 @@ try {
             # Every process of that console, the encoded wrapper among them: it holds no
             # "HS-PS" text, so Get-Leftovers alone would not see it left behind.
             $tree3 = [Collections.Generic.List[Diagnostics.Process]]::new()
-            foreach ($p in @(Get-Process -Id (Get-TreeIds $con.Id) -ErrorAction SilentlyContinue)) {
-                try { $null = $p.Handle; $tree3.Add($p); $script:started.Add($p) } catch {}
-            }
+            foreach ($p in @(Get-TreeProcesses $con.Id)) { $tree3.Add($p); $script:started.Add($p) }
             Write-Host "     processes of that console: $(($tree3 | ForEach-Object { $_.ProcessName }) -join ', ')"
             $null = $script:window.CloseMainWindow()
             $cEnded = $c3.WaitForExit(20000)
