@@ -11,25 +11,24 @@ rem    the host's settings folder. The previous run's log becomes host-previous.
 rem    while another program or another launcher holds host.log, both files stay as
 rem    they are and the host's lines show in this window only.
 rem  - Closing the window stops the host, which still says goodbye to its client.
-rem  - Ends with the host's exit code; with 1 when that code is lost, which can happen
-rem    after Ctrl+C or when the temporary folder cannot be written; and with 0 once it
-rem    has handed the host to an administrator window.
+rem  - Ends with the host's exit code when the host runs without host.log. With
+rem    host.log, and once it has handed the host to an administrator window, it ends
+rem    with 0: this file waits for a key at the end, so it is not meant for scripts.
 rem Arguments go to hyperspace-host.exe, also across the elevation step. Limits:
 rem  - put an argument in double quotes when it holds a space, an ampersand, a pipe,
 rem    an angle bracket or a caret; an argument cannot hold a double quote itself, a
 rem    quoted argument cannot end with a backslash, and percent signs may be read as
 rem    variable names;
+rem  - the path of this file's folder cannot hold a variable name between two percent
+rem    signs, such as a%PATH%b: cmd.exe reads that path a second time, for host.log
+rem    and for the elevation step, and puts the variable's value in its place;
 rem  - a relative path is taken from this folder, not from where the command was typed;
 rem  - after elevation the host keeps the settings folder of the account that started
 rem    this file (it is passed as --config-dir), unless the arguments name one;
-rem  - /hs-elevated and /hs-host are this file's own markers, not host arguments.
+rem  - /hs-elevated is this file's own marker, not a host argument.
 rem The end of this file, from the marker line on, is Windows PowerShell code that
-rem the lines below run; nothing after the marker runs as a batch command. This file
-rem also runs itself once more, as the host's side of the pipe below (/hs-host), and
-rem keeps the host's exit code in a temporary file.
+rem the lines below run; nothing after the marker runs as a batch command.
 
-if "%~1"=="/hs-host" if defined HS_RCFILE goto hostmode
-set "HS_RCFILE="
 set "HS_SELF=%~f0"
 set "HS_DIR=%~dp0"
 set "HS_TITLE=hyperspace host - close this window to stop it"
@@ -42,7 +41,6 @@ set HS_ARGS=%*
 set "HS_CFG="
 if defined APPDATA set "HS_CFG=%APPDATA%\hyperspace"
 set "HS_ELEV="
-set "HS_RC=1"
 if /i "%~1"=="/hs-elevated" goto unmark
 
 :checkps
@@ -68,11 +66,8 @@ echo Windows gave no administrator rights: the host starts in this window withou
 
 :run
 title %HS_TITLE%
-set "HS_RCFILE=%TEMP%\hyperspace-launcher-%RANDOM%%RANDOM%.txt"
-del "%HS_RCFILE%" >nul 2>&1
-"%HS_SELF%" /hs-host 2>&1 | %HS_PSRUN% tee | %HS_PSRUN% show
-if exist "%HS_RCFILE%" set /p HS_RC=<"%HS_RCFILE%"
-del "%HS_RCFILE%" >nul 2>&1
+"%HS_DIR%hyperspace-host.exe" %HS_ARGS% 2>&1 | %HS_PSRUN% tee | %HS_PSRUN% show
+set "HS_RC=0"
 goto stopped
 
 :plain
@@ -89,11 +84,6 @@ exit /b %HS_RC%
 echo hyperspace-host.exe is not in this folder. Keep this file next to it, as in the zip.
 pause
 exit /b 1
-
-:hostmode
-"%HS_DIR%hyperspace-host.exe" %HS_ARGS%
-2>nul >"%HS_RCFILE%" echo %errorlevel%
-exit /b
 
 #HS-PS
 # Windows PowerShell part of this launcher. The batch lines above run it with one word:

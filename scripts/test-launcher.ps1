@@ -183,7 +183,7 @@ try {
         Check 'run 1: the client gets 30 frames and exits 0' ($c1.WaitForExit(60000) -and $c1.ExitCode -eq 0)
     }
     Check 'run 1: the launcher ends after the host, its pause reading NUL' ($l1.WaitForExit(60000))
-    Check 'run 1: the launcher exits with the host exit code (0)' ($l1.HasExited -and $l1.ExitCode -eq 0)
+    Check 'run 1: the launcher ends with exit code 0' ($l1.HasExited -and $l1.ExitCode -eq 0)
     Check 'run 1: no fltmc.bat in the launcher folder ran' (-not (Test-Path -LiteralPath $stray))
     $log1 = Read-Shared (Join-Path $run1 'host.log')
     $w1 = Read-Shared $win1
@@ -212,7 +212,10 @@ try {
     $win1c = Join-Path $Work 'run1c-window.txt'
     $l1c = Start-Launcher $run1 '--no-such-option' $win1c
     $ended1c = $l1c.WaitForExit(30000)
-    Check 'run 1, third start: the launcher exits with the host exit code (2)' ($ended1c -and $l1c.ExitCode -eq 2)
+    # With host.log the launcher ends with 0 whatever the host's exit code: passing it
+    # on would take a second batch in the pipe, and with it a second Ctrl+C question.
+    # Run 5 checks the host's exit code on the path without host.log.
+    Check 'run 1, third start: the launcher ends with exit code 0, as it does with host.log' ($ended1c -and $l1c.ExitCode -eq 0)
     Check 'run 1, third start: the window and host.log have the host error' ((Read-Shared $win1c).Contains("unknown option '--no-such-option'") -and (Read-Shared (Join-Path $run1 'host.log')).Contains("unknown option '--no-such-option'"))
     # This rotation replaces the host-previous.log that the second start made.
     $prev1c = Read-Shared (Join-Path $run1 'host-previous.log')
@@ -285,6 +288,13 @@ try {
         }
         Check 'run 3: the window has the title' $found
         if ($found) {
+            # Every process of that console, the encoded wrapper among them: it holds no
+            # "HS-PS" text, so Get-Leftovers alone would not see it left behind.
+            $tree3 = [Collections.Generic.List[Diagnostics.Process]]::new()
+            foreach ($p in @(Get-Process -Id (Get-TreeIds $con.Id) -ErrorAction SilentlyContinue)) {
+                try { $null = $p.Handle; $tree3.Add($p); $script:started.Add($p) } catch {}
+            }
+            Write-Host "     processes of that console: $(($tree3 | ForEach-Object { $_.ProcessName }) -join ', ')"
             $null = $script:window.CloseMainWindow()
             $cEnded = $c3.WaitForExit(20000)
             $cText = (Read-Shared (Join-Path $Work 'client3.out.txt')) + (Read-Shared (Join-Path $Work 'client3.err.txt'))
@@ -298,7 +308,12 @@ try {
             Check 'run 3: host.log does not hold the pairing key' ($null -ne $key3 -and -not $t3.Contains($key3) -and $t3.Contains($mask))
             # A regression guard, as in run 1: it cannot fail today.
             Check 'run 3: host.log has no RemoteException line' (-not $t3.Contains('RemoteException'))
-            Check 'run 3: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
+            $gone3 = Wait-For { (Get-Leftovers $Work).Count -eq 0 -and @($tree3 | Where-Object { -not $_.HasExited }).Count -eq 0 } 15
+            if (-not $gone3) {
+                foreach ($p in $tree3) { if (-not $p.HasExited) { Write-Host "     still running: $($p.ProcessName) $($p.Id)" } }
+                foreach ($x in (Get-Leftovers $Work)) { Write-Host "     still running: $($x.Name) $($x.ProcessId)" }
+            }
+            Check 'run 3: no process of that window is left (wrapper, launcher, host)' $gone3
         }
     }
 
