@@ -45,8 +45,15 @@ $Work = [IO.Path]::Combine($full, 'launcher-test')
 # A junction or a symbolic link is refused: removing launcher-test must never reach
 # into another folder. LinkType names only those two for a folder; the ReparsePoint
 # attribute alone would also refuse a cloud-synced folder, which is no link.
+# Only a launcher-test (or a drive) that is not there yet passes unchecked; any other
+# error, such as access denied, stops the test, since it could hide a link.
 $item = $null
-try { $item = Get-Item -LiteralPath $Work -Force -ErrorAction Stop } catch {}
+try {
+    $item = Get-Item -LiteralPath $Work -Force -ErrorAction Stop
+} catch [System.Management.Automation.ItemNotFoundException], [System.Management.Automation.DriveNotFoundException] {
+} catch {
+    Stop-Setup ('launcher-test under -Work cannot be checked for a link (' + $_.Exception.GetType().FullName + ').')
+}
 if ($null -ne $item -and @('Junction', 'SymbolicLink') -contains [string]$item.LinkType) {
     Stop-Setup 'launcher-test under -Work is a link to another folder (a junction or a symbolic link). Remove the link, then start the test again.'
 }
