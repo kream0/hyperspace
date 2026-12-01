@@ -303,22 +303,25 @@ try {
     }
 
     # --- 4. host.log held open by another program, then as a running launcher holds
-    # it (write, others may read): one message, the host still runs, and both logs
-    # stay as they were. host-previous.log holds an earlier run, which a rotation that
-    # deleted it before it moved host.log would lose.
+    # it (write, others may read), then host-previous.log held: one message, the host
+    # still runs, and both logs stay as they were. Both hold an earlier run, which a
+    # rotation that deleted host-previous.log before it moved host.log would lose.
     Write-Host '--- run 4: host.log cannot be written'
     $run4 = New-RunFolder 'run 4 (4) a&b!c^d 100%'
     $log4path = Join-Path $run4 'host.log'
     $prev4path = Join-Path $run4 'host-previous.log'
+    $seedLog4 = "the last run, kept by the test`r`n"
     $seed4 = "an earlier run, kept by the test`r`n"
+    [IO.File]::WriteAllText($log4path, $seedLog4, [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText($prev4path, $seed4, [Text.Encoding]::ASCII)
     $holds = @(
-        @{ name = 'by another program'; share = [IO.FileShare]::None },
-        @{ name = 'by another launcher'; share = [IO.FileShare]::Read }
+        @{ name = 'host.log held by another program'; path = $log4path; share = [IO.FileShare]::None },
+        @{ name = 'host.log held by another launcher'; path = $log4path; share = [IO.FileShare]::Read },
+        @{ name = 'host-previous.log held by another program'; path = $prev4path; share = [IO.FileShare]::Read }
     )
     foreach ($hold in $holds) {
         $win4 = Join-Path $Work ('run4-' + $hold.name.Replace(' ', '-') + '-window.txt')
-        $held = [IO.File]::Open($log4path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, $hold.share)
+        $held = [IO.File]::Open($hold.path, [IO.FileMode]::Open, [IO.FileAccess]::Write, $hold.share)
         try {
             $l4 = Start-Launcher $run4 '--version' $win4
             $ended4 = $l4.WaitForExit(30000)
@@ -326,11 +329,11 @@ try {
         $w4 = Read-Shared $win4
         $said = $w4.IndexOf('host.log cannot be written here: ')
         $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
-        $label = "run 4, host.log held $($hold.name)"
+        $label = "run 4, $($hold.name)"
         Check "${label}: the launcher ends" ($ended4 -and $l4.ExitCode -eq 0)
         Check "${label}: the window says once that host.log cannot be written" ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
         Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
-        Check "${label}: host.log is left as it was" ((Get-Item -LiteralPath $log4path).Length -eq 0)
+        Check "${label}: host.log is left as it was" ((Read-Shared $log4path) -eq $seedLog4)
         Check "${label}: host-previous.log keeps the earlier run" ((Read-Shared $prev4path) -eq $seed4)
         Check "${label}: no temporary file is left" (@(Get-ChildItem -LiteralPath $run4 -Filter 'host-rotating-*').Count -eq 0)
     }
