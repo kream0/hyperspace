@@ -8,13 +8,19 @@
 # Ports 45821 and 45822. Pairing strings stay out of the output: a failure prints
 # the logs with them masked. The launcher folders have a space, parentheses, an
 # ampersand, an exclamation mark and a caret in their names (one also a percent
-# sign), so that each run also tests the launcher's quoting.
+# sign), so that each run also tests the launcher's quoting. Every run starts from an
+# empty folder, launcher-test, under -Work (by default the current folder).
 param(
     [string]$Bin = 'target/release',
     [string]$Stream = 'testdata/testsrc_720p.h264',
-    [string]$Work = (Join-Path $PWD 'launcher-test')
+    # The folder that holds the test's own folder, launcher-test.
+    [string]$Work = (Get-Location).Path
 )
 $ErrorActionPreference = 'Stop'
+# The test works only in launcher-test under -Work, and removes that folder before it
+# starts. The name is written here, not taken from the command line, so nothing else
+# under -Work is touched.
+$Work = Join-Path $Work 'launcher-test'
 
 $launcherSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\windows\Start hyperspace host.cmd'
 $hostExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-host.exe')).Path
@@ -149,6 +155,7 @@ function Get-Leftovers([string]$dir) {
 }
 
 try {
+    if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }
     $null = New-Item -ItemType Directory -Force -Path $Work
 
     # --- 1. A session through the launcher, then a second start in the same folder.
@@ -198,7 +205,7 @@ try {
     Check 'run 1, second start: the launcher ends with exit code 0' ($l1b.WaitForExit(30000) -and $l1b.ExitCode -eq 0)
     $prev = Read-Shared (Join-Path $run1 'host-previous.log')
     $log1b = Read-Shared (Join-Path $run1 'host.log')
-    Check 'host-previous.log keeps the first run' ($prev -match 'listening on udp' -and $prev.Contains($mask))
+    Check 'run 1, second start: host-previous.log is the first run''s host.log, unchanged' ($log1.Length -gt 0 -and $prev -eq $log1)
     Check 'host.log has the second run only' ($log1b -match 'hyperspace-host \d' -and $log1b -notmatch 'listening on udp')
     Check 'host.log of the second run has no RemoteException line' (-not $log1b.Contains('RemoteException'))
 
@@ -207,6 +214,10 @@ try {
     $ended1c = $l1c.WaitForExit(30000)
     Check 'run 1, third start: the launcher exits with the host exit code (2)' ($ended1c -and $l1c.ExitCode -eq 2)
     Check 'run 1, third start: the window and host.log have the host error' ((Read-Shared $win1c).Contains("unknown option '--no-such-option'") -and (Read-Shared (Join-Path $run1 'host.log')).Contains("unknown option '--no-such-option'"))
+    # This rotation replaces the host-previous.log that the second start made.
+    $prev1c = Read-Shared (Join-Path $run1 'host-previous.log')
+    Check 'run 1, third start: host-previous.log is the second run''s host.log' ($log1b.Length -gt 0 -and $prev1c -eq $log1b)
+    Check 'run 1: no temporary file is left from the rotations' (@(Get-ChildItem -LiteralPath $run1 -Filter 'host-rotating-*').Count -eq 0)
 
     # --- 2. No host next to the launcher.
     Write-Host '--- run 2: the launcher alone in its folder'
@@ -291,36 +302,54 @@ try {
         }
     }
 
-    # --- 4. host.log held open by another program: one message, the host still runs.
+    # --- 4. host.log held open by another program, then as a running launcher holds
+    # it (write, others may read): one message, the host still runs, and both logs
+    # stay as they were. host-previous.log holds an earlier run, which a rotation that
+    # deleted it before it moved host.log would lose.
     Write-Host '--- run 4: host.log cannot be written'
     $run4 = New-RunFolder 'run 4 (4) a&b!c^d 100%'
     $log4path = Join-Path $run4 'host.log'
-    $win4 = Join-Path $Work 'run4-window.txt'
-    $held = [IO.File]::Open($log4path, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    try {
-        $l4 = Start-Launcher $run4 '--version' $win4
-        $ended4 = $l4.WaitForExit(30000)
-    } finally { $held.Dispose() }
-    $w4 = Read-Shared $win4
-    $said = $w4.IndexOf('host.log cannot be written here: ')
-    $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
-    Check 'run 4: the launcher ends' ($ended4 -and $l4.ExitCode -eq 0)
-    Check 'run 4: the window says once that host.log cannot be written' ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
-    Check 'run 4: the host still runs, its lines shown after that message' ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
-    Check 'run 4: the held host.log is left as it was' ((Get-Item -LiteralPath $log4path).Length -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $run4 'host-previous.log')))
+    $prev4path = Join-Path $run4 'host-previous.log'
+    $seed4 = "an earlier run, kept by the test`r`n"
+    [IO.File]::WriteAllText($prev4path, $seed4, [Text.Encoding]::ASCII)
+    $holds = @(
+        @{ name = 'by another program'; share = [IO.FileShare]::None },
+        @{ name = 'by another launcher'; share = [IO.FileShare]::Read }
+    )
+    foreach ($hold in $holds) {
+        $win4 = Join-Path $Work ('run4-' + $hold.name.Replace(' ', '-') + '-window.txt')
+        $held = [IO.File]::Open($log4path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, $hold.share)
+        try {
+            $l4 = Start-Launcher $run4 '--version' $win4
+            $ended4 = $l4.WaitForExit(30000)
+        } finally { $held.Dispose() }
+        $w4 = Read-Shared $win4
+        $said = $w4.IndexOf('host.log cannot be written here: ')
+        $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
+        $label = "run 4, host.log held $($hold.name)"
+        Check "${label}: the launcher ends" ($ended4 -and $l4.ExitCode -eq 0)
+        Check "${label}: the window says once that host.log cannot be written" ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
+        Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
+        Check "${label}: host.log is left as it was" ((Get-Item -LiteralPath $log4path).Length -eq 0)
+        Check "${label}: host-previous.log keeps the earlier run" ((Read-Shared $prev4path) -eq $seed4)
+        Check "${label}: no temporary file is left" (@(Get-ChildItem -LiteralPath $run4 -Filter 'host-rotating-*').Count -eq 0)
+    }
 
     # --- 5. No Windows PowerShell, then one that does not run: the launcher says
     # which, asks for no administrator rights, and starts the host as it is.
     # SystemRoot is changed for that cmd.exe only, so the launcher looks for
-    # powershell.exe under a folder of this test.
+    # powershell.exe under a folder of this test. The fake SystemRoot reaches the host
+    # too, and a session there may fail at its first socket: run 5 must keep to
+    # --version and --no-such-option, which both stop while the host reads its
+    # arguments, before any socket opens.
     Write-Host '--- run 5: Windows PowerShell missing, then not running'
     $run5 = New-RunFolder 'run 5 (5) a&b!c^d'
     $fakeRoot = Join-Path $Work 'fake-root'
     $null = New-Item -ItemType Directory -Force -Path $fakeRoot
     $setRoot = 'set "SystemRoot=' + $fakeRoot + '" & '
     $cases = @(
-        @{ name = 'missing'; why = 'Windows PowerShell is not on this PC, so this launcher writes no host.log' },
-        @{ name = 'not running'; why = 'Windows PowerShell does not run here (it may be blocked), so this launcher writes no host.log' }
+        @{ name = 'missing'; why = 'Windows PowerShell is not on this PC, so the host starts in this window without host.log.' },
+        @{ name = 'not running'; why = 'Windows PowerShell does not run here (it may be blocked), so the host starts in this window without host.log.' }
     )
     foreach ($case in $cases) {
         if ($case.name -eq 'not running') {
@@ -335,8 +364,16 @@ try {
         $w5 = Read-Shared $win5
         Check "run 5, PowerShell $($case.name): the launcher ends" ($ended5 -and $l5.ExitCode -eq 0)
         Check "run 5, PowerShell $($case.name): the window names the cause" ($w5.Contains($case.why))
-        Check "run 5, PowerShell $($case.name): no administrator rights are asked for" (-not $w5.Contains('Asking Windows') -and -not $w5.Contains('Windows gave no administrator rights'))
+        # This check tests the order of the launcher's steps. fltmc.exe is called by its
+        # full path, so it is missing under the fake SystemRoot: a launcher that asked
+        # fltmc before it checked Windows PowerShell would print the elevation line.
+        Check "run 5, PowerShell $($case.name): no administrator rights are asked for" (-not $w5.Contains('Asking Windows for administrator rights') -and -not $w5.Contains('Windows gave no administrator rights') -and -not $w5.Contains('new administrator window'))
+        # fltmc.exe and timeout.exe are missing here too. This path does not call them;
+        # were it to, cmd.exe's error for a missing program must stay out of the window.
+        Check "run 5, PowerShell $($case.name): cmd.exe prints no missing-program error" (-not $w5.Contains('is not recognized') -and -not $w5.Contains('cannot find the path'))
         Check "run 5, PowerShell $($case.name): the host runs in the window" ($w5 -match 'hyperspace-host \d' -and $w5.Contains('The host has stopped'))
+        # A regression guard: without a Windows PowerShell that runs, nothing here can
+        # write host.log, so it cannot fail today.
         Check "run 5, PowerShell $($case.name): no host.log" (-not (Test-Path -LiteralPath (Join-Path $run5 'host.log')))
     }
     # Still with the PowerShell that does not run. A fake SystemRoot is safe here: the

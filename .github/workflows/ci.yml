@@ -95,15 +95,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --release --workspace
-      - name: Windows test client (for a check on a real PC; not part of any release)
-        # Pushes to this repository only: a pull request from a fork must not
-        # publish an executable under this name.
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-test-client-${{ github.sha }}
-          path: target/release/hyperspace-client.exe
-          retention-days: 7
       - name: List displays and encoders
         run: target\release\hyperspace-host.exe --list
       - name: Capture + encode self-test
@@ -171,6 +162,16 @@ jobs:
             selftest.bin
             desktop.bin
           if-no-files-found: ignore
+      - name: Windows test client (for a check on a real PC; not part of any release)
+        # The job's last step, so a red job publishes no client. Pushes to this
+        # repository only: a pull request from a fork must not publish an
+        # executable under this name.
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-client-${{ github.sha }}
+          path: target/release/hyperspace-client.exe
+          retention-days: 7
 
   macos:
     name: Client (macOS)
