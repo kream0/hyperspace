@@ -9,7 +9,8 @@ rem  - Shows the host's lines in this window and copies them to host.log next to
 rem    file, with the pairing string masked: the full string stays in pairing.txt in
 rem    the host's settings folder. The previous run's log becomes host-previous.log;
 rem    while another program or another launcher holds host.log or host-previous.log,
-rem    both files stay as they are and this run's lines show in this window only.
+rem    this run's lines show in this window only and both logs are kept (should the
+rem    last run's log end up under another name, the window names that file).
 rem  - Closing the window stops the host, which still says goodbye to its client.
 rem  - Ends with the host's exit code when Windows PowerShell is missing or does not
 rem    run, and with 1 when hyperspace-host.exe is not next to this file. Otherwise it

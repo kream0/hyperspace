@@ -10,9 +10,11 @@
 # ampersand, an exclamation mark and a caret in their names (one also a percent
 # sign), so that each run also tests the launcher's quoting. Every run starts from an
 # empty folder, launcher-test, under -Work (by default the current folder). The test
-# stops before it touches anything when -Work is empty, a drive root or not a folder
-# on disk, or when launcher-test there is a link to another folder.
-#Requires -Version 7
+# stops before it touches anything when -Work is empty, a drive root or a path outside
+# the file system (such as HKLM:\), or when launcher-test there is a junction or a
+# symbolic link. PowerShell 7.3 or later: older versions drop an empty argument, which
+# run 7 passes.
+#Requires -Version 7.3
 param(
     [string]$Bin = 'target/release',
     [string]$Stream = 'testdata/testsrc_720p.h264',
@@ -32,18 +34,20 @@ function Stop-Setup([string]$why) {
 if ([string]::IsNullOrWhiteSpace($Work)) { Stop-Setup '-Work is empty: name the folder that is to hold launcher-test.' }
 $full = $null
 try { $full = [IO.Path]::GetFullPath($Work, (Get-Location -PSProvider FileSystem).ProviderPath) } catch {}
-# A colon after the drive letter is no folder on disk: a PowerShell location such as
-# HKLM:\ or Env:, or a provider path.
-if ($null -eq $full -or $full.IndexOf(':', 2) -ge 0) { Stop-Setup "-Work '$Work' is not a folder on disk." }
+# A colon after the drive letter marks a path outside the file system: a PowerShell
+# location such as HKLM:\ or Env:, or a provider path. A folder that does not exist yet
+# is fine: the test creates it.
+if ($null -eq $full -or $full.IndexOf(':', 2) -ge 0) { Stop-Setup "-Work '$Work' is a path outside the file system (such as HKLM:\)." }
 if ($full.TrimEnd('\', '/') -eq ([string][IO.Path]::GetPathRoot($full)).TrimEnd('\', '/')) {
     Stop-Setup '-Work is a drive root: name a folder for launcher-test.'
 }
 $Work = [IO.Path]::Combine($full, 'launcher-test')
-# A junction or a symbolic link is refused, even one that points nowhere: removing
-# launcher-test must never reach into another folder.
-$attr = $null
-try { $attr = [IO.File]::GetAttributes($Work) } catch {}
-if ($null -ne $attr -and ($attr -band [IO.FileAttributes]::ReparsePoint)) {
+# A junction or a symbolic link is refused: removing launcher-test must never reach
+# into another folder. LinkType names only those two for a folder; the ReparsePoint
+# attribute alone would also refuse a cloud-synced folder, which is no link.
+$item = $null
+try { $item = Get-Item -LiteralPath $Work -Force -ErrorAction Stop } catch {}
+if ($null -ne $item -and @('Junction', 'SymbolicLink') -contains [string]$item.LinkType) {
     Stop-Setup 'launcher-test under -Work is a link to another folder (a junction or a symbolic link). Remove the link, then start the test again.'
 }
 
@@ -450,11 +454,12 @@ try {
     Check 'run 6: the host runs in the window' ($w6 -match 'hyperspace-host \d' -and $w6.Contains('The host has stopped'))
     Check 'run 6: host.log is written next to the launcher' ((Read-Shared (Join-Path $run6 'host.log')) -match 'hyperspace-host \d')
 
-    # --- 7. The test's own guards: an empty -Work, a drive root, a -Work that is not on
-    # disk, and a launcher-test that is a junction to another folder are refused before
-    # anything is removed. Each case runs this test again in a child, with a -Bin that
-    # does not exist: should a guard fail, the child stops there with exit 1, before it
-    # removes anything or starts a host.
+    # --- 7. The test's own guards: an empty -Work, a drive root, a -Work outside the
+    # file system, and a launcher-test that is a junction to another folder are refused
+    # before anything is removed. Each case runs this test again in a child, with a -Bin
+    # that does not exist: should a guard fail, the child stops there with exit 1,
+    # before it removes anything or starts a host. Exit 2 thus shows that the guard
+    # came first; the junction's target keeping its file is only a sanity check.
     Write-Host '--- run 7: the test refuses an unsafe -Work'
     $noBin7 = Join-Path $Work 'no bin (7)'
     function Get-Refusal7([string]$w) {
@@ -466,7 +471,7 @@ try {
     $r7 = Get-Refusal7 ($env:SystemDrive + '\')
     Check 'run 7: the test refuses a drive root as -Work' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: -Work is a drive root'))
     $r7 = Get-Refusal7 'HKLM:\'
-    Check 'run 7: the test refuses a -Work that is not on disk (HKLM:\)' ($r7.Rc -eq 2 -and $r7.Out.Contains('is not a folder on disk'))
+    Check 'run 7: the test refuses a -Work outside the file system (HKLM:\)' ($r7.Rc -eq 2 -and $r7.Out.Contains('is a path outside the file system'))
     $parent7 = Join-Path $Work 'guard (7)'
     $target7 = Join-Path $Work 'guard target (7)'
     $null = New-Item -ItemType Directory -Force -Path $parent7, $target7
@@ -475,7 +480,7 @@ try {
     $link7 = Join-Path $parent7 'launcher-test'
     $null = New-Item -ItemType Junction -Path $link7 -Target $target7
     $r7 = Get-Refusal7 $parent7
-    Check 'run 7: the test refuses a launcher-test that is a junction, and its target keeps its file' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: launcher-test under -Work is a link') -and (Test-Path -LiteralPath $kept7))
+    Check 'run 7: the test refuses a launcher-test that is a junction, before any removal' ($r7.Rc -eq 2 -and $r7.Out.Contains('launcher test not started: launcher-test under -Work is a link') -and (Test-Path -LiteralPath $kept7))
     [IO.Directory]::Delete($link7)
     Check 'at the end: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
 } catch {
