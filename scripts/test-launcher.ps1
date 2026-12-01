@@ -6,7 +6,9 @@
 #   pwsh scripts/test-launcher.ps1 -Bin target/release -Stream testdata/testsrc_720p.h264
 #
 # Ports 45821 and 45822. Pairing strings stay out of the output: a failure prints
-# the logs with them masked.
+# the logs with them masked. The launcher folders have a space, parentheses, an
+# ampersand, an exclamation mark and a caret in their names (one also a percent
+# sign), so that each run also tests the launcher's quoting.
 param(
     [string]$Bin = 'target/release',
     [string]$Stream = 'testdata/testsrc_720p.h264',
@@ -20,7 +22,6 @@ $clientExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-client.exe')
 $streamPath = (Resolve-Path -LiteralPath $Stream).Path
 $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
-$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
 $mask = 'hs1.<hidden: see pairing.txt>'
 # The launcher runs its PowerShell part with this command; keep the two the same.
 $psRun = '$t=[IO.File]::ReadAllText($env:HS_SELF); & ([ScriptBlock]::Create($t.Substring($t.LastIndexOf(''#''+''HS-PS'', [StringComparison]::Ordinal))))'
@@ -69,10 +70,16 @@ function New-RunFolder([string]$name, [bool]$withHost = $true) {
 # The launcher in this console, stdin from NUL (its closing pause returns at
 # once), everything it writes to the window going to $windowFile.
 # $before: cmd.exe commands run first in the same cmd.exe, ending with an ampersand.
-function Start-Launcher([string]$dir, [string]$arguments, [string]$windowFile, [string]$before = '') {
+# $from: start cmd.exe in that folder and name the launcher relative to it.
+function Start-Launcher([string]$dir, [string]$arguments, [string]$windowFile, [string]$before = '', [string]$from = '') {
     $launcher = Join-Path $dir 'Start hyperspace host.cmd'
+    if ($from) { $launcher = [IO.Path]::GetRelativePath($from, $launcher) }
     $line = '/d /s /c "' + $before + '"' + $launcher + '" ' + $arguments + ' < NUL > "' + $windowFile + '" 2>&1"'
-    $p = Start-Process -FilePath $cmdExe -ArgumentList $line -NoNewWindow -PassThru
+    if ($from) {
+        $p = Start-Process -FilePath $cmdExe -ArgumentList $line -WorkingDirectory $from -NoNewWindow -PassThru
+    } else {
+        $p = Start-Process -FilePath $cmdExe -ArgumentList $line -NoNewWindow -PassThru
+    }
     $null = $p.Handle
     $script:started.Add($p)
     $script:shown.Add($windowFile)
@@ -141,12 +148,19 @@ function Get-Leftovers([string]$dir) {
 }
 
 try {
-    if ($Work -match '\s') { throw "the test folder must have no space in its path: $Work" }
     $null = New-Item -ItemType Directory -Force -Path $Work
 
     # --- 1. A session through the launcher, then a second start in the same folder.
     Write-Host '--- run 1: a session through the launcher (an elevated account: no UAC step)'
-    $run1 = New-RunFolder 'run1'
+    $run1 = New-RunFolder 'run 1 (1) a&b!c^d'
+    # A fltmc.bat and a timeout.bat in the launcher's folder must not run: cmd.exe looks
+    # in the current folder before PATH, and a batch file called without CALL never
+    # returns. fltmc is reached on this run; timeout only after a real elevation, which
+    # this runner never does, so its stray copy proves nothing here.
+    $stray = Join-Path $Work 'stray-ran.txt'
+    foreach ($n in 'fltmc.bat', 'timeout.bat') {
+        [IO.File]::WriteAllText((Join-Path $run1 $n), '@>"' + $stray + '" echo ' + $n + "`r`n" + '@exit /b 0' + "`r`n", [Text.Encoding]::ASCII)
+    }
     $cfg1 = Join-Path $Work ('cfg-' + [char]0xE9)
     $win1 = Join-Path $Work 'run1-window.txt'
     $l1 = Start-Launcher $run1 ('--once --port 45821 --file "' + $streamPath + '" --no-upnp --no-dht --config-dir "' + $cfg1 + '"') $win1
@@ -161,11 +175,16 @@ try {
         Check 'run 1: the client gets 30 frames and exits 0' ($c1.WaitForExit(60000) -and $c1.ExitCode -eq 0)
     }
     Check 'run 1: the launcher ends after the host, its pause reading NUL' ($l1.WaitForExit(60000))
+    Check 'run 1: the launcher exits with the host exit code (0)' ($l1.HasExited -and $l1.ExitCode -eq 0)
+    Check 'run 1: no fltmc.bat in the launcher folder ran' (-not (Test-Path -LiteralPath $stray))
     $log1 = Read-Shared (Join-Path $run1 'host.log')
     $w1 = Read-Shared $win1
     Check 'host.log has the startup line' ($log1 -match 'hyperspace-host \S+ listening on udp')
     Check 'host.log has the session' ($log1 -match 'client \S+ connected')
     Check 'host.log keeps non-ASCII text (UTF-8)' ($log1.Contains($cfg1))
+    # The RemoteException checks are regression guards: cmd.exe merges the host's
+    # stderr into stdout before Windows PowerShell reads it, so they cannot fail
+    # today. They catch a change that lets PowerShell read the host's stderr itself.
     Check 'host.log has no RemoteException line' (-not $log1.Contains('RemoteException'))
     Check 'host.log does not hold the pairing key' ($null -ne $key1 -and -not $log1.Contains($key1))
     Check 'host.log has the masked pairing string' ($log1.Contains($mask))
@@ -175,16 +194,22 @@ try {
 
     $win1b = Join-Path $Work 'run1b-window.txt'
     $l1b = Start-Launcher $run1 '--version' $win1b
-    Check 'run 1, second start: the launcher ends' ($l1b.WaitForExit(30000))
+    Check 'run 1, second start: the launcher ends with exit code 0' ($l1b.WaitForExit(30000) -and $l1b.ExitCode -eq 0)
     $prev = Read-Shared (Join-Path $run1 'host-previous.log')
     $log1b = Read-Shared (Join-Path $run1 'host.log')
     Check 'host-previous.log keeps the first run' ($prev -match 'listening on udp' -and $prev.Contains($mask))
     Check 'host.log has the second run only' ($log1b -match 'hyperspace-host \d' -and $log1b -notmatch 'listening on udp')
     Check 'host.log of the second run has no RemoteException line' (-not $log1b.Contains('RemoteException'))
 
+    $win1c = Join-Path $Work 'run1c-window.txt'
+    $l1c = Start-Launcher $run1 '--no-such-option' $win1c
+    $ended1c = $l1c.WaitForExit(30000)
+    Check 'run 1, third start: the launcher exits with the host exit code (2)' ($ended1c -and $l1c.ExitCode -eq 2)
+    Check 'run 1, third start: the window and host.log have the host error' ((Read-Shared $win1c).Contains("unknown option '--no-such-option'") -and (Read-Shared (Join-Path $run1 'host.log')).Contains("unknown option '--no-such-option'"))
+
     # --- 2. No host next to the launcher.
     Write-Host '--- run 2: the launcher alone in its folder'
-    $run2 = New-RunFolder 'run2' $false
+    $run2 = New-RunFolder 'run 2 (2) a&b!c^d' $false
     $win2 = Join-Path $Work 'run2-window.txt'
     $l2 = Start-Launcher $run2 '' $win2
     $ended2 = $l2.WaitForExit(30000)
@@ -192,9 +217,9 @@ try {
 
     # --- 3. The elevated relaunch: the command line the launcher builds for it.
     Write-Host '--- run 3: the elevated relaunch, in its own console window, closed during a session'
-    $run3 = New-RunFolder 'run3'
+    $run3 = New-RunFolder 'run 3 (3) a&b!c^d'
     $self3 = Join-Path $run3 'Start hyperspace host.cmd'
-    $cfgKept = Join-Path $Work 'cfg-kept'
+    $cfgKept = Join-Path $Work 'cfg kept (3) a&b!c^d'
     $cfgOther = Join-Path $Work 'cfg-other'
     $q = [string][char]34
     $hostArgs = '--port 45822 --file ' + $q + $streamPath + $q + ' --no-upnp --no-dht'
@@ -208,12 +233,9 @@ try {
     $wantNone = '/d /s /c ' + $q + $q + $self3 + $q + ' /hs-elevated --config-dir ' + $q + $cfgKept + $q + $q
     Check 'elevation with no arguments (a double-click)' ($aNone -eq $wantNone)
 
-    # Run cmd.exe with that command line in a classic console window of its own,
-    # as Windows does after Yes; a small batch file carries it past conhost's
-    # own parsing of its command line.
-    $wrap = Join-Path $Work 'elevated.cmd'
-    [IO.File]::WriteAllText($wrap, '@' + $q + $cmdExe + $q + ' ' + $a3 + "`r`n", [Text.Encoding]::ASCII)
-    $con = Start-Process -FilePath $conhost -ArgumentList ($cmdExe + ' /d /c ' + $wrap) -PassThru
+    # Run cmd.exe with that command line in a console window of its own, as Windows
+    # does after Yes: Start-Process hands the one string to cmd.exe as it is.
+    $con = Start-Process -FilePath $cmdExe -ArgumentList $a3 -PassThru
     $script:started.Add($con)
     $ready3 = Wait-For { Test-Path -LiteralPath (Join-Path $cfgKept 'pairing.txt') } 60
     Check 'run 3: the elevated host uses the settings folder passed to it' $ready3
@@ -248,6 +270,7 @@ try {
             } 15)
             $t3 = Read-Shared $log3path
             Check 'run 3: host.log does not hold the pairing key' ($null -ne $key3 -and -not $t3.Contains($key3) -and $t3.Contains($mask))
+            # A regression guard, as in run 1: it cannot fail today.
             Check 'run 3: host.log has no RemoteException line' (-not $t3.Contains('RemoteException'))
             Check 'run 3: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
         }
@@ -255,7 +278,7 @@ try {
 
     # --- 4. host.log held open by another program: one message, the host still runs.
     Write-Host '--- run 4: host.log cannot be written'
-    $run4 = New-RunFolder 'run4'
+    $run4 = New-RunFolder 'run 4 (4) a&b!c^d 100%'
     $log4path = Join-Path $run4 'host.log'
     $win4 = Join-Path $Work 'run4-window.txt'
     $held = [IO.File]::Open($log4path, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -276,7 +299,7 @@ try {
     # SystemRoot is changed for that cmd.exe only, so the launcher looks for
     # powershell.exe under a folder of this test.
     Write-Host '--- run 5: Windows PowerShell missing, then not running'
-    $run5 = New-RunFolder 'run5'
+    $run5 = New-RunFolder 'run 5 (5) a&b!c^d'
     $fakeRoot = Join-Path $Work 'fake-root'
     $null = New-Item -ItemType Directory -Force -Path $fakeRoot
     $setRoot = 'set "SystemRoot=' + $fakeRoot + '" & '
@@ -301,6 +324,24 @@ try {
         Check "run 5, PowerShell $($case.name): the host runs in the window" ($w5 -match 'hyperspace-host \d' -and $w5.Contains('The host has stopped'))
         Check "run 5, PowerShell $($case.name): no host.log" (-not (Test-Path -LiteralPath (Join-Path $run5 'host.log')))
     }
+    # Still with the PowerShell that does not run. A fake SystemRoot is safe here: the
+    # host stops while it reads its arguments, before it opens anything.
+    $win5e = Join-Path $Work 'run5-exit-code-window.txt'
+    $l5e = Start-Launcher $run5 '--no-such-option' $win5e $setRoot
+    $ended5e = $l5e.WaitForExit(30000)
+    Check 'run 5, without host.log: the launcher exits with the host exit code (2)' ($ended5e -and $l5e.ExitCode -eq 2 -and (Read-Shared $win5e).Contains("unknown option '--no-such-option'"))
+
+    # --- 6. The launcher named by a relative path, from the folder that holds it:
+    # it must find itself and the host after it changes to its own folder.
+    Write-Host '--- run 6: the launcher by a relative path'
+    $run6 = New-RunFolder 'run 6 (6) a&b!c^d'
+    $win6 = Join-Path $Work 'run6-window.txt'
+    $l6 = Start-Launcher $run6 '--version' $win6 '' $Work
+    $ended6 = $l6.WaitForExit(30000)
+    $w6 = Read-Shared $win6
+    Check 'run 6: the launcher ends with exit code 0' ($ended6 -and $l6.ExitCode -eq 0)
+    Check 'run 6: the host runs in the window' ($w6 -match 'hyperspace-host \d' -and $w6.Contains('The host has stopped'))
+    Check 'run 6: host.log is written next to the launcher' ((Read-Shared (Join-Path $run6 'host.log')) -match 'hyperspace-host \d')
     Check 'at the end: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
 } catch {
     Write-Host "FAIL the test itself: $($_.Exception.Message)"

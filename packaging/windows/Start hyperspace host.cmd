@@ -9,6 +9,9 @@ rem  - Shows the host's lines in this window and copies them to host.log next to
 rem    file, with the pairing string masked: the full string stays in pairing.txt in
 rem    the host's settings folder. The previous run's log becomes host-previous.log.
 rem  - Closing the window stops the host, which still says goodbye to its client.
+rem  - Ends with the host's exit code; with 1 when that code is lost, which can happen
+rem    after Ctrl+C or when the temporary folder cannot be written; and with 0 once it
+rem    has handed the host to an administrator window.
 rem Arguments go to hyperspace-host.exe, also across the elevation step. Limits:
 rem  - put an argument in double quotes when it holds a space, an ampersand, a pipe,
 rem    an angle bracket or a caret; an argument cannot hold a double quote itself, a
@@ -16,21 +19,28 @@ rem    quoted argument cannot end with a backslash, and percent signs may be rea
 rem    variable names;
 rem  - a relative path is taken from this folder, not from where the command was typed;
 rem  - after elevation the host keeps the settings folder of the account that started
-rem    this file (it is passed as --config-dir), unless the arguments name one.
+rem    this file (it is passed as --config-dir), unless the arguments name one;
+rem  - /hs-elevated and /hs-host are this file's own markers, not host arguments.
 rem The end of this file, from the marker line on, is Windows PowerShell code that
-rem the lines below run; nothing after the marker runs as a batch command.
+rem the lines below run; nothing after the marker runs as a batch command. This file
+rem also runs itself once more, as the host's side of the pipe below (/hs-host), and
+rem keeps the host's exit code in a temporary file.
 
+if "%~1"=="/hs-host" if defined HS_RCFILE goto hostmode
+set "HS_RCFILE="
+set "HS_SELF=%~f0"
+set "HS_DIR=%~dp0"
 set "HS_TITLE=hyperspace host - close this window to stop it"
 title %HS_TITLE%
-cd /d "%~dp0"
-if not exist "%~dp0hyperspace-host.exe" goto noexe
-set "HS_SELF=%~f0"
+cd /d "%HS_DIR%"
+if not exist "%HS_DIR%hyperspace-host.exe" goto noexe
 set "HS_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set HS_PSRUN="%HS_PS%" -NoLogo -NoProfile -NonInteractive -InputFormat None -Command "$t=[IO.File]::ReadAllText($env:HS_SELF); & ([ScriptBlock]::Create($t.Substring($t.LastIndexOf('#'+'HS-PS', [StringComparison]::Ordinal))))"
 set HS_ARGS=%*
 set "HS_CFG="
 if defined APPDATA set "HS_CFG=%APPDATA%\hyperspace"
 set "HS_ELEV="
+set "HS_RC=1"
 if /i "%~1"=="/hs-elevated" goto unmark
 
 :checkps
@@ -39,11 +49,11 @@ if not exist "%HS_PS%" goto plain
 set "HS_WHY=Windows PowerShell does not run here (it may be blocked)"
 %HS_PSRUN% check >nul 2>&1 || goto plain
 if defined HS_ELEV goto run
-fltmc >nul 2>&1 && goto run
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1 && goto run
 echo Asking Windows for administrator rights: someone at this PC clicks Yes.
 %HS_PSRUN% elevate || goto refused
-echo The host now runs in the new administrator window. This window closes.
-timeout /t 3 /nobreak >nul 2>&1
+echo The host now runs in the new administrator window, not in this one.
+"%SystemRoot%\System32\timeout.exe" /t 3 /nobreak >nul 2>&1
 exit /b 0
 
 :unmark
@@ -56,22 +66,32 @@ echo Windows gave no administrator rights: the host starts in this window withou
 
 :run
 title %HS_TITLE%
-"%~dp0hyperspace-host.exe" %HS_ARGS% 2>&1 | %HS_PSRUN% tee | %HS_PSRUN% show
+set "HS_RCFILE=%TEMP%\hyperspace-launcher-%RANDOM%%RANDOM%.txt"
+del "%HS_RCFILE%" >nul 2>&1
+"%HS_SELF%" /hs-host 2>&1 | %HS_PSRUN% tee | %HS_PSRUN% show
+if exist "%HS_RCFILE%" set /p HS_RC=<"%HS_RCFILE%"
+del "%HS_RCFILE%" >nul 2>&1
 goto stopped
 
 :plain
 echo %HS_WHY%, so this launcher writes no host.log and cannot ask Windows for administrator rights. The host starts in this window as it is.
-"%~dp0hyperspace-host.exe" %HS_ARGS%
+"%HS_DIR%hyperspace-host.exe" %HS_ARGS%
+set "HS_RC=%errorlevel%"
 
 :stopped
 echo The host has stopped. Press a key to close this window.
 pause >nul
-exit /b 0
+exit /b %HS_RC%
 
 :noexe
 echo hyperspace-host.exe is not in this folder. Keep this file next to it, as in the zip.
 pause
 exit /b 1
+
+:hostmode
+"%HS_DIR%hyperspace-host.exe" %HS_ARGS%
+2>nul >"%HS_RCFILE%" echo %errorlevel%
+exit /b
 
 #HS-PS
 # Windows PowerShell part of this launcher. The batch lines above run it with one word:
