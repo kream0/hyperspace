@@ -9,18 +9,43 @@
 # the logs with them masked. The launcher folders have a space, parentheses, an
 # ampersand, an exclamation mark and a caret in their names (one also a percent
 # sign), so that each run also tests the launcher's quoting. Every run starts from an
-# empty folder, launcher-test, under -Work (by default the current folder).
+# empty folder, launcher-test, under -Work (by default the current folder). The test
+# stops before it touches anything when -Work is empty, a drive root or not a folder
+# on disk, or when launcher-test there is a link to another folder.
+#Requires -Version 7
 param(
     [string]$Bin = 'target/release',
     [string]$Stream = 'testdata/testsrc_720p.h264',
     # The folder that holds the test's own folder, launcher-test.
-    [string]$Work = (Get-Location).Path
+    [string]$Work = (Get-Location -PSProvider FileSystem).ProviderPath
 )
 $ErrorActionPreference = 'Stop'
+
+function Stop-Setup([string]$why) {
+    Write-Host "launcher test not started: $why"
+    exit 2
+}
+
 # The test works only in launcher-test under -Work, and removes that folder before it
 # starts. The name is written here, not taken from the command line, so nothing else
-# under -Work is touched.
-$Work = Join-Path $Work 'launcher-test'
+# under -Work is touched. A relative -Work is taken from the current folder on disk.
+if ([string]::IsNullOrWhiteSpace($Work)) { Stop-Setup '-Work is empty: name the folder that is to hold launcher-test.' }
+$full = $null
+try { $full = [IO.Path]::GetFullPath($Work, (Get-Location -PSProvider FileSystem).ProviderPath) } catch {}
+# A colon after the drive letter is no folder on disk: a PowerShell location such as
+# HKLM:\ or Env:, or a provider path.
+if ($null -eq $full -or $full.IndexOf(':', 2) -ge 0) { Stop-Setup "-Work '$Work' is not a folder on disk." }
+if ($full.TrimEnd('\', '/') -eq ([string][IO.Path]::GetPathRoot($full)).TrimEnd('\', '/')) {
+    Stop-Setup '-Work is a drive root: name a folder for launcher-test.'
+}
+$Work = [IO.Path]::Combine($full, 'launcher-test')
+# A junction or a symbolic link is refused, even one that points nowhere: removing
+# launcher-test must never reach into another folder.
+$attr = $null
+try { $attr = [IO.File]::GetAttributes($Work) } catch {}
+if ($null -ne $attr -and ($attr -band [IO.FileAttributes]::ReparsePoint)) {
+    Stop-Setup 'launcher-test under -Work is a link to another folder (a junction or a symbolic link). Remove the link, then start the test again.'
+}
 
 $launcherSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\windows\Start hyperspace host.cmd'
 $hostExe = (Resolve-Path -LiteralPath (Join-Path $Bin 'hyperspace-host.exe')).Path
@@ -412,6 +437,21 @@ try {
     Check 'run 6: the launcher ends with exit code 0' ($ended6 -and $l6.ExitCode -eq 0)
     Check 'run 6: the host runs in the window' ($w6 -match 'hyperspace-host \d' -and $w6.Contains('The host has stopped'))
     Check 'run 6: host.log is written next to the launcher' ((Read-Shared (Join-Path $run6 'host.log')) -match 'hyperspace-host \d')
+
+    # --- 7. The test's own guard: a launcher-test that is a junction to another folder
+    # is refused before anything is removed, and that folder keeps its file.
+    Write-Host '--- run 7: the test refuses a launcher-test that is a link'
+    $parent7 = Join-Path $Work 'guard (7)'
+    $target7 = Join-Path $Work 'guard target (7)'
+    $null = New-Item -ItemType Directory -Force -Path $parent7, $target7
+    $kept7 = Join-Path $target7 'kept.txt'
+    [IO.File]::WriteAllText($kept7, "kept`r`n", [Text.Encoding]::ASCII)
+    $link7 = Join-Path $parent7 'launcher-test'
+    $null = New-Item -ItemType Junction -Path $link7 -Target $target7
+    $out7 = (& (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Work $parent7) -join "`n"
+    $rc7 = $LASTEXITCODE
+    Check 'run 7: the test refuses a launcher-test that is a junction, and its target keeps its file' ($rc7 -eq 2 -and $out7.Contains('launcher test not started: launcher-test under -Work is a link') -and (Test-Path -LiteralPath $kept7))
+    [IO.Directory]::Delete($link7)
     Check 'at the end: no host or launcher process is left' (Wait-For { (Get-Leftovers $Work).Count -eq 0 } 15)
 } catch {
     Write-Host "FAIL the test itself: $($_.Exception.Message)"

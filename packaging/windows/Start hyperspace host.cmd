@@ -8,8 +8,8 @@ rem    Windows PowerShell, it starts in this window as it is, and host.log is no
 rem  - Shows the host's lines in this window and copies them to host.log next to this
 rem    file, with the pairing string masked: the full string stays in pairing.txt in
 rem    the host's settings folder. The previous run's log becomes host-previous.log;
-rem    while another program or another launcher holds host.log, both files stay as
-rem    they are and the host's lines show in this window only.
+rem    while another program or another launcher holds host.log or host-previous.log,
+rem    both files stay as they are and this run's lines show in this window only.
 rem  - Closing the window stops the host, which still says goodbye to its client.
 rem  - Ends with the host's exit code when the host runs without host.log. With
 rem    host.log, and once it has handed the host to an administrator window, it ends
@@ -166,12 +166,16 @@ if ($mode -eq 'tee') {
     $logPath = [IO.Path]::Combine($dir, 'host.log')
     $prevPath = [IO.Path]::Combine($dir, 'host-previous.log')
     # The last run's host.log becomes host-previous.log. It moves to a temporary name
-    # first, and host-previous.log is replaced only once that has worked: a host.log
-    # held by another program, or by another launcher in this folder, leaves both
-    # files as they are, and this run writes no host.log.
+    # first, and host-previous.log is replaced only once that has worked: a host.log or
+    # host-previous.log held by another program, or by another launcher in this
+    # folder, leaves both files as they are, and this run writes no host.log. The
+    # temporary name is new each time, so a file a crash left behind never blocks a
+    # later run. Should the move back fail too, the last run's log keeps that name,
+    # and the window says so.
     $why = $null
+    $kept = $null
     if ([IO.File]::Exists($logPath)) {
-        $tmpPath = [IO.Path]::Combine($dir, 'host-rotating-' + $PID + '.log')
+        $tmpPath = [IO.Path]::Combine($dir, 'host-rotating-' + [Guid]::NewGuid().ToString('N') + '.log')
         try {
             [IO.File]::Move($logPath, $tmpPath)
             try {
@@ -179,7 +183,7 @@ if ($mode -eq 'tee') {
                 [IO.File]::Move($tmpPath, $prevPath)
             } catch {
                 $why = Get-HsReason $_
-                try { [IO.File]::Move($tmpPath, $logPath) } catch {}
+                try { [IO.File]::Move($tmpPath, $logPath) } catch { $kept = [IO.Path]::GetFileName($tmpPath) }
             }
         } catch { $why = Get-HsReason $_ }
     }
@@ -192,7 +196,9 @@ if ($mode -eq 'tee') {
         } catch { $why = Get-HsReason $_ }
     }
     if ($null -ne $why) {
-        Write-HsWindow ('(host.log cannot be written here: ' + $why + ' The host keeps running; its lines show in this window only.)')
+        $text = '(host.log cannot be written here: ' + $why
+        if ($kept) { $text = $text + ' The last run''s log is now in ' + $kept + ', next to this launcher.' }
+        Write-HsWindow ($text + ' The host keeps running; its lines show in this window only.)')
     }
 
     $mask = [regex]'\bhs1\.\S+'
