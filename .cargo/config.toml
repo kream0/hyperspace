@@ -1,4 +1,5 @@
 # Link the C runtime statically so the Windows binaries run without the
 # Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# /Brepro: the same source gives the same exe, so a published exe can be checked against the tested one by its sha256.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
