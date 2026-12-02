@@ -34,7 +34,7 @@ remote mouse and keyboard cannot reach that window (seen in use; a Windows
 rule). Started that way, the host no longer reports refused input when an
 administrator window is in front (seen on a test PC); whether that window
 responds from a Mac has not been checked yet. The host says at start which
-way it runs. Started this way under another Windows account,
+way it runs. Started directly under another Windows account,
 `hyperspace-host.exe` makes a new pairing key and every client must pair
 again (from the code; not tried with a second account; see
 [Limitations](#limitations)).
@@ -411,11 +411,10 @@ a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.3.3 should connect to each other, whichever of these
-  versions each one runs, but this has not been tried with older binaries.
-  Updating both brings every fix, and the notice of refused mouse and
-  keyboard needs both at 0.3.2 or later. For any other pair, keep the host
-  and the client on the same version.
+  versions 0.3.0 to 0.3.3 should connect to each other, but this has not
+  been tried with older binaries. Updating both brings every fix, and the
+  notice of refused mouse and keyboard needs both at 0.3.2 or later. For any
+  other pair, keep the host and the client on the same version.
 
 ## Building
 
