@@ -640,6 +640,107 @@ fn reassemblers(chunk: usize, relayed: bool, now: u64) -> (Reassembler, Reassemb
     (video, cursor)
 }
 
+/// An interval that carried fewer bits of video than this (100 kbit in about
+/// a second) gives the bitrate control no mean delay. On a still screen the
+/// host's hardware encoder sends a few near-empty frames a second, and one of
+/// them arrives about 100 ms late, when the host re-sends its last image:
+/// among so few frames that one alone can lift the mean past the queue limit,
+/// with the path idle. Only the mean is left out: the interval's minimum
+/// delay still feeds the base, and its losses and repairs still count.
+const DELAY_GATE_BITS: u64 = 100_000;
+
+/// Whether an interval that carried `bits` of video keeps its mean delay
+/// from the bitrate control.
+fn delay_gated(bits: u64) -> bool {
+    bits < DELAY_GATE_BITS
+}
+
+/// What the receive loop counted over one stats interval, for the bitrate
+/// control.
+#[derive(Clone, Copy, Debug)]
+struct IntervalCounts {
+    frames: u64,
+    /// Bits of the frames delivered: the stats line's Mbit/s before it is
+    /// divided by the interval's length.
+    bits: u64,
+    /// Sum, minimum and number of the raw delays (first fragment's arrival
+    /// less capture, on the local clock) of the frames whose capture stamp
+    /// the clock sync could convert.
+    delay_sum_us: u64,
+    delay_min_us: u64,
+    delay_n: u64,
+    /// Frames lost for good, and repair requests sent, in the interval.
+    dropped: u64,
+    nacks: u64,
+    rtt_us: u64,
+}
+
+/// One interval as the bitrate control gets it, with what the rate trace
+/// prints of it.
+#[derive(Clone, Copy, Debug)]
+struct IntervalSample {
+    sample: Sample,
+    /// The interval carried fewer than `DELAY_GATE_BITS`, so `sample` has no
+    /// mean delay.
+    gated: bool,
+    bits: u64,
+    /// The mean raw delay, gated or not; None if no frame had one.
+    raw_mean_us: Option<u64>,
+}
+
+/// The sample 0.3.2 gave `RateControl::update`, less its mean delay if the
+/// interval is gated.
+fn interval_sample(c: &IntervalCounts) -> IntervalSample {
+    let gated = delay_gated(c.bits);
+    let raw_mean_us = (c.delay_n > 0).then(|| c.delay_sum_us / c.delay_n);
+    IntervalSample {
+        sample: Sample {
+            frames: c.frames,
+            delay_avg_us: if gated { None } else { raw_mean_us },
+            delay_min_us: (c.delay_n > 0).then_some(c.delay_min_us),
+            dropped: c.dropped,
+            nacks: c.nacks,
+            rtt_us: c.rtt_us,
+        },
+        gated,
+        bits: c.bits,
+        raw_mean_us,
+    }
+}
+
+/// The bitrate trace is on when HYPERSPACE_LOG_RATE is exactly "1".
+fn rate_trace_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The trace line of a frame whose raw delay fed the interval's: when its
+/// first fragment arrived (µs since the session began), its id, its size,
+/// the gap from the previous frame's capture stamp on the host clock (None
+/// for the session's first frame, printed `none`), and its raw delay.
+fn rate_frame_line(t_us: u64, id: u32, bytes: usize, dts_us: Option<i64>, raw_us: u64) -> String {
+    let dts = dts_us.map_or_else(|| "none".to_string(), |d| d.to_string());
+    format!("rate f t={t_us} id={id} bytes={bytes} dts={dts} raw={raw_us}")
+}
+
+/// The trace line of an interval's close, `t_us` after the session began.
+/// `mean` and `min` print `none` when no frame had a raw delay; `mean` is
+/// printed whether or not the gate left it out.
+fn rate_interval_line(t_us: u64, iv: &IntervalSample) -> String {
+    let or_none = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
+    let s = &iv.sample;
+    format!(
+        "rate i t={t_us} frames={} kbit={} mean={} min={} dropped={} nacks={} rtt={} gated={}",
+        s.frames,
+        iv.bits / 1000,
+        or_none(iv.raw_mean_us),
+        or_none(s.delay_min_us),
+        s.dropped,
+        s.nacks,
+        s.rtt_us,
+        u8::from(iv.gated)
+    )
+}
+
 /// Run until `stop` is set, the host goes away, or the socket fails. Sends BYE
 /// on the way out when the exit is ours. `keyframe_every_us` periodically asks
 /// the host for a keyframe, and `cut_after` ends the session without a
@@ -663,6 +764,9 @@ fn receive_loop(
     let mut plain_buf = Vec::new();
     let (mut prev_dropped, mut prev_nacks) = (0u64, 0u64);
     let (mut st_delay_sum, mut st_delay_min, mut st_delay_n) = (0u64, u64::MAX, 0u64);
+    let trace_rate = rate_trace_enabled(std::env::var("HYPERSPACE_LOG_RATE").ok().as_deref());
+    // The previous frame's capture stamp, for the trace.
+    let mut prev_ts: Option<u64> = None;
     let start = now_us();
     let (mut video, mut cursor) = reassemblers(chunk, conn.relayed, start);
     let mut cursor_serial = 0u32;
@@ -715,6 +819,8 @@ fn receive_loop(
                             st_frames += 1;
                             st_bytes += frame.data.len() as u64;
                             st_handler_sum += t1 - t0;
+                            let dts = prev_ts.map(|p| frame.ts_us.wrapping_sub(p) as i64);
+                            prev_ts = Some(frame.ts_us);
                             if let Some(cap_local) = clock.peer_to_local(frame.ts_us) {
                                 let lat = t1.saturating_sub(cap_local);
                                 st_lat_sum += lat;
@@ -723,6 +829,10 @@ fn receive_loop(
                                 st_delay_sum += delay;
                                 st_delay_min = st_delay_min.min(delay);
                                 st_delay_n += 1;
+                                if trace_rate {
+                                    let t = frame.first_rx_us.saturating_sub(start);
+                                    log!("{}", rate_frame_line(t, frame.id, frame.data.len(), dts, delay));
+                                }
                             }
                             video.recycle(frame.data);
                             if !ok {
@@ -835,18 +945,23 @@ fn receive_loop(
                 relayed: conn.relayed,
             });
             // Ask the host for less (or more) if the path changed.
-            let sample = Sample {
+            let iv = interval_sample(&IntervalCounts {
                 frames: st_frames,
-                delay_avg_us: (st_delay_n > 0).then(|| st_delay_sum / st_delay_n),
-                delay_min_us: (st_delay_n > 0).then_some(st_delay_min),
+                bits: st_bytes * 8,
+                delay_sum_us: st_delay_sum,
+                delay_min_us: st_delay_min,
+                delay_n: st_delay_n,
                 dropped: video.stats.frames_dropped - prev_dropped,
                 nacks: video.stats.nacks_sent - prev_nacks,
                 rtt_us: clock.rtt_us().unwrap_or(5_000),
-            };
+            });
+            if trace_rate {
+                log!("{}", rate_interval_line(now.saturating_sub(start), &iv));
+            }
             prev_dropped = video.stats.frames_dropped;
             prev_nacks = video.stats.nacks_sent;
             (st_delay_sum, st_delay_min, st_delay_n) = (0, u64::MAX, 0);
-            if let Some(kbps) = rate.update(&sample) {
+            if let Some(kbps) = rate.update(&iv.sample) {
                 log!("network conditions changed: asking the host for {:.1} Mbit/s", kbps as f64 / 1000.0);
                 link.send(&wire::set_bitrate(kbps));
             }
@@ -1101,6 +1216,231 @@ mod tests {
         s.relayed = true;
         let line = s.summary();
         assert!(line.ends_with("  duplicates 7  via relay"), "{line}");
+    }
+
+    /// The ceiling the owner's PC announced in its Welcome, in kbit/s.
+    const PC_CEILING_KBPS: u32 = 17_625;
+
+    /// Interval `k` of a still screen as measured on the owner's PC over
+    /// loopback: 300 to 1,000-byte frames 15 to 23 ms after capture, one of
+    /// them about 100 ms after it, and with `resubmit` the frame the host
+    /// re-sends after the late one, at the base delay again. No loss.
+    fn still_interval(k: u64, resubmit: bool) -> IntervalCounts {
+        let base = |j: u64| 15_000 + (k * 7 + j * 5) % 9 * 1_000;
+        let late = 100_000 + (k * 3) % 5 * 1_000;
+        let mut delays = vec![base(0), base(1), late];
+        if resubmit {
+            delays.push(base(2));
+        }
+        let n = delays.len() as u64;
+        let bytes: u64 = (0..n).map(|j| 300 + (k * 131 + j * 277) % 701).sum();
+        IntervalCounts {
+            frames: n,
+            bits: bytes * 8,
+            delay_sum_us: delays.iter().sum(),
+            delay_min_us: *delays.iter().min().unwrap(),
+            delay_n: n,
+            dropped: 0,
+            nacks: 0,
+            rtt_us: 300,
+        }
+    }
+
+    #[test]
+    fn a_still_screen_keeps_the_ceiling() {
+        for resubmit in [false, true] {
+            let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+            for k in 0..70 {
+                let iv = interval_sample(&still_interval(k, resubmit));
+                assert!(iv.gated && iv.bits < 100_000, "{k}: {iv:?}");
+                assert_eq!(iv.sample.delay_avg_us, None, "{k}");
+                assert!(iv.raw_mean_us.is_some() && iv.sample.delay_min_us.is_some(), "{k}");
+                assert_eq!(rc.update(&iv.sample), None, "resubmit {resubmit}, interval {k}");
+                assert_eq!(rc.current_kbps(), PC_CEILING_KBPS, "resubmit {resubmit}, interval {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_still_screen_cuts_without_the_gate() {
+        // What 0.3.2 fed: the same intervals with their mean delay.
+        let ungated = |c: &IntervalCounts| {
+            let iv = interval_sample(c);
+            Sample { delay_avg_us: iv.raw_mean_us, ..iv.sample }
+        };
+        // Three frames: every interval cuts, down to the 1 Mbit/s floor.
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        assert_eq!(rc.update(&ungated(&still_interval(0, false))), Some(PC_CEILING_KBPS * 3 / 4));
+        for k in 1..70 {
+            rc.update(&ungated(&still_interval(k, false)));
+        }
+        assert_eq!(rc.current_kbps(), 1_000);
+        // With the re-sent frame the mean sits nearer the limit, and it still
+        // cuts.
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        let mut cuts = 0;
+        for k in 0..70 {
+            let before = rc.current_kbps();
+            rc.update(&ungated(&still_interval(k, true)));
+            cuts += u32::from(rc.current_kbps() < before);
+        }
+        assert!(cuts > 0 && rc.current_kbps() < PC_CEILING_KBPS, "{cuts} cuts, {} kbit/s", rc.current_kbps());
+    }
+
+    #[test]
+    fn the_gate_opens_at_100_kbit() {
+        assert!(delay_gated(0));
+        assert!(delay_gated(99_999));
+        assert!(!delay_gated(100_000));
+        assert!(!delay_gated(100_001));
+        // In bytes, as the receive loop counts them: 12,499 bytes are 99,992
+        // bits, 12,500 bytes 100,000.
+        assert!(delay_gated(12_499 * 8));
+        assert!(!delay_gated(12_500 * 8));
+
+        let mut c = still_interval(0, false);
+        c.bits = 99_999;
+        let iv = interval_sample(&c);
+        assert!(iv.gated);
+        assert_eq!(iv.sample.delay_avg_us, None);
+        // The high-delay shape, ungated from 100,000 bits on: it cuts as in
+        // 0.3.2.
+        c.bits = 100_000;
+        let iv = interval_sample(&c);
+        assert!(!iv.gated);
+        assert_eq!(iv.sample.delay_avg_us, Some(45_000));
+        assert_eq!(iv.sample.delay_avg_us, iv.raw_mean_us);
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        assert_eq!(rc.update(&iv.sample), Some(PC_CEILING_KBPS * 3 / 4));
+    }
+
+    #[test]
+    fn the_gate_changes_only_the_mean_delay() {
+        let c = IntervalCounts {
+            frames: 4,
+            bits: 99_999,
+            delay_sum_us: 160_000,
+            delay_min_us: 17_000,
+            delay_n: 4,
+            dropped: 2,
+            nacks: 5,
+            rtt_us: 41_000,
+        };
+        for bits in [99_999, 100_000] {
+            let iv = interval_sample(&IntervalCounts { bits, ..c });
+            let s = iv.sample;
+            assert_eq!(iv.gated, bits == 99_999);
+            assert_eq!(s.delay_avg_us, if iv.gated { None } else { Some(40_000) });
+            assert_eq!(iv.raw_mean_us, Some(40_000));
+            assert_eq!((s.frames, s.delay_min_us, s.dropped, s.nacks, s.rtt_us), (4, Some(17_000), 2, 5, 41_000));
+        }
+        // No delay samples: no mean and no minimum, gated or not, as in 0.3.2.
+        for bits in [0, 100_000] {
+            let iv = interval_sample(&IntervalCounts { bits, delay_sum_us: 0, delay_min_us: u64::MAX, delay_n: 0, ..c });
+            assert_eq!((iv.sample.delay_avg_us, iv.sample.delay_min_us, iv.raw_mean_us), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn loss_still_cuts_in_a_gated_interval() {
+        // A frame lost for good: a quarter less (rate.rs:215-216).
+        let mut c = still_interval(0, false);
+        c.dropped = 1;
+        let iv = interval_sample(&c);
+        assert!(iv.gated);
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        assert_eq!(rc.update(&iv.sample), Some(13_218));
+        // Repairs for more than one frame in five: a tenth less
+        // (rate.rs:218-220). One nack among three frames.
+        let mut c = still_interval(0, false);
+        c.nacks = 1;
+        let iv = interval_sample(&c);
+        assert!(iv.gated && iv.sample.nacks * 5 > iv.sample.frames);
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        assert_eq!(rc.update(&iv.sample), Some(15_862));
+    }
+
+    #[test]
+    fn gated_intervals_climb_back_to_the_ceiling() {
+        let mut rc = RateControl::new(PC_CEILING_KBPS, PC_CEILING_KBPS);
+        let mut lost = still_interval(0, false);
+        lost.dropped = 1;
+        // 17,625 * 3 / 4 = 13,218 (rate.rs:216).
+        assert_eq!(rc.update(&interval_sample(&lost).sample), Some(13_218));
+        // Then clean, gated intervals. rate.rs:223-226: the third clean
+        // interval in a row raises the target by a tenth plus 100 kbit/s,
+        // and so does each one after it, up to the ceiling:
+        // 13,218 * 11 / 10 + 100 = 14,639; 14,639 * 11 / 10 + 100 = 16,202;
+        // 16,202 * 11 / 10 + 100 = 17,922, capped at 17,625. rate.rs:229-232
+        // asks the host for each, as each moves more than 1/25.
+        let expected = [
+            (13_218, None),
+            (13_218, None),
+            (14_639, Some(14_639)),
+            (16_202, Some(16_202)),
+            (17_625, Some(17_625)),
+        ];
+        for (k, (kbps, asked)) in (1..).zip(expected) {
+            let iv = interval_sample(&still_interval(k, false));
+            assert!(iv.gated, "{k}");
+            assert_eq!(rc.update(&iv.sample), asked, "interval {k}");
+            assert_eq!(rc.current_kbps(), kbps, "interval {k}");
+        }
+        for k in 6..70 {
+            assert_eq!(rc.update(&interval_sample(&still_interval(k, true)).sample), None, "interval {k}");
+            assert_eq!(rc.current_kbps(), PC_CEILING_KBPS, "interval {k}");
+        }
+    }
+
+    #[test]
+    fn the_rate_trace_is_on_only_for_exactly_1() {
+        assert!(rate_trace_enabled(Some("1")));
+        for v in [None, Some(""), Some("0"), Some("true"), Some(" 1"), Some("1 "), Some("01")] {
+            assert!(!rate_trace_enabled(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn rate_trace_lines() {
+        assert_eq!(
+            rate_frame_line(2_345_678, 4_123, 873, Some(100_250), 118_400),
+            "rate f t=2345678 id=4123 bytes=873 dts=100250 raw=118400"
+        );
+        assert_eq!(rate_frame_line(12, 0, 300, None, 15_000), "rate f t=12 id=0 bytes=300 dts=none raw=15000");
+        assert_eq!(rate_frame_line(12, 7, 300, Some(-3), 0), "rate f t=12 id=7 bytes=300 dts=-3 raw=0");
+
+        let c = IntervalCounts {
+            frames: 3,
+            bits: 99_999,
+            delay_sum_us: 138_000,
+            delay_min_us: 18_000,
+            delay_n: 3,
+            dropped: 0,
+            nacks: 0,
+            rtt_us: 412,
+        };
+        assert_eq!(
+            rate_interval_line(3_000_125, &interval_sample(&c)),
+            "rate i t=3000125 frames=3 kbit=99 mean=46000 min=18000 dropped=0 nacks=0 rtt=412 gated=1"
+        );
+        assert_eq!(
+            rate_interval_line(3_000_125, &interval_sample(&IntervalCounts { bits: 100_000, dropped: 1, nacks: 4, ..c })),
+            "rate i t=3000125 frames=3 kbit=100 mean=46000 min=18000 dropped=1 nacks=4 rtt=412 gated=0"
+        );
+        let empty = IntervalCounts { frames: 0, bits: 0, delay_sum_us: 0, delay_min_us: u64::MAX, delay_n: 0, ..c };
+        assert_eq!(
+            rate_interval_line(0, &interval_sample(&empty)),
+            "rate i t=0 frames=0 kbit=0 mean=none min=none dropped=0 nacks=0 rtt=412 gated=1"
+        );
+        // kbit is the same interval's bits, truncated: 100 or more exactly
+        // when the gate is open.
+        for bits in [0, 999, 1_000, 99_000, 99_999, 100_000, 100_999, 101_000, 17_625_000] {
+            let line = rate_interval_line(1, &interval_sample(&IntervalCounts { bits, ..c }));
+            let kbit: u64 = line.split(" kbit=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(kbit, bits / 1000, "{line}");
+            assert_eq!(kbit >= 100, line.ends_with(" gated=0"), "{line}");
+            assert!(line.chars().all(|ch| ch.is_ascii_alphanumeric() || " =".contains(ch)), "{line}");
+        }
     }
 
     #[test]
