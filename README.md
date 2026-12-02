@@ -28,15 +28,16 @@ Grab both downloads from the [latest release](https://github.com/kream0/hyperspa
 **If a window that runs as administrator is often in front on the PC** (an
 administrator terminal, an installer), start the host as administrator
 instead: right-click `hyperspace-host.exe` and choose *Run as administrator*,
-or open an administrator terminal, `cd` to the unzipped folder (it may start
-in System32) and run the command above there. Otherwise the remote mouse and
-keyboard cannot reach that window (seen in use; a Windows rule). Started that
-way, the host no longer reports refused input when an administrator window
-is in front (seen on a test PC); whether that window responds from a Mac has
-not been checked yet. The host says at start which way it runs. Started
-directly under another Windows account, `hyperspace-host.exe` makes a new
-pairing key and every client must pair again (from the code; not tried with
-a second account; see [Limitations](#limitations)).
+or open an administrator terminal, `cd` to the unzipped folder (by Windows'
+rules it may start in System32) and run the command above there. Otherwise the
+remote mouse and keyboard cannot reach that window (seen in use; a Windows
+rule). Started that way, the host no longer reports refused input when an
+administrator window is in front (seen on a test PC); whether that window
+responds from a Mac has not been checked yet. The host says at start which way
+it runs. Started directly under another Windows account, `hyperspace-host.exe`
+uses that account's own pairing key (made the first time it starts there) and
+every client must pair again (from the code and by Windows' rules; not tried
+with a second account; see [Limitations](#limitations)).
 
 **Or double-click `Start hyperspace host.cmd`** (in the same zip): it asks
 Windows for administrator rights (if Windows asks, someone at the PC answers
@@ -44,15 +45,16 @@ Yes), keeps its window open, and writes `host.log` next to it with the
 pairing string masked. The full pairing string stays in `pairing.txt`, in
 `%APPDATA%\hyperspace`. If Windows PowerShell is missing or does not run, the
 launcher says so in its window and starts the host there, asking for no
-administrator rights and writing no `host.log` (from the code).
-Double-clicked, the launcher keeps the settings folder of the account that
-double-clicks it, also when another account gives the administrator rights;
-started itself with *Run as administrator* under another account, it uses that
-account's folder, as `hyperspace-host.exe` does (from the code; not tried with
-a second account). Since the launcher asks for those rights for cmd.exe, a
-prompt from Windows should name the program *Windows Command Processor* (from
-the code; not yet seen). For a file from a downloaded zip, Windows may first
-ask whether to run it.
+administrator rights and writing no `host.log` (from the code and a test that
+hides Windows PowerShell). Double-clicked, the launcher keeps the settings
+folder of the account that double-clicks it, also when another account gives
+the administrator rights; started itself with *Run as administrator* under
+another account, it uses that account's folder, as `hyperspace-host.exe` does
+(from the code and by Windows' rules; not tried with a second account). Since
+the launcher asks for those rights for cmd.exe, a prompt from Windows should
+name the program *Windows Command Processor* (from the code and by Windows'
+rules; not yet seen). For a file from a downloaded zip, Windows may first ask
+whether to run it.
 
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
@@ -407,8 +409,8 @@ a client is connected.
   terminal) under another Windows account, the host finds no key, makes a
   new one (its log says "generated a new pairing key") and every client must
   pair again, while the launcher `Start hyperspace host.cmd`, double-clicked,
-  keeps the folder of the account that double-clicks it (both from the code;
-  not tried with a second account).
+  keeps the folder of the account that double-clicks it (both from the code
+  and by Windows' rules; not tried with a second account).
 - Absolute pointer only: games that capture the mouse for camera control will
   not work properly yet.
 - Video is 4:2:0 8-bit SDR.
