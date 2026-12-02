@@ -329,8 +329,8 @@ impl Episodes {
 
 fn refused_line(name: Option<&str>, admin: bool, last: bool) -> String {
     format!(
-        "input refused: a window on this PC that {}{} is getting the remote keyboard or mouse, and Windows drops \
-         it; start hyperspace-host as administrator to control it{}",
+        "input refused: the remote keyboard or mouse is aimed at a window on this PC that {}{}, and by Windows' \
+         rules that input does not reach it; start hyperspace-host as administrator to control it{}",
         if admin { "runs as administrator" } else { "runs with higher rights than hyperspace-host" },
         name.map(|n| format!(" ({n})")).unwrap_or_default(),
         if last { " (not repeated this session)" } else { "" }
@@ -512,11 +512,11 @@ pub fn session_watch(view_only: bool) -> FocusWatch {
 /// The startup line: whether the host runs as administrator.
 pub fn elevation_line(admin: &Result<bool, String>) -> String {
     match admin {
-        Ok(true) => "running as administrator: the remote mouse and keyboard also reach windows that run as \
-                     administrator (UAC prompts and the lock screen still need someone at the PC)"
+        Ok(true) => "running as administrator: by Windows' rules, the remote mouse and keyboard also reach windows \
+                     that run as administrator (UAC prompts and the lock screen still need someone at the PC)"
             .into(),
-        Ok(false) => "running without administrator rights: the remote mouse and keyboard cannot reach a window \
-                      that runs as administrator (an administrator terminal, an installer); start \
+        Ok(false) => "running without administrator rights: by Windows' rules, the remote mouse and keyboard cannot \
+                      reach a window that runs as administrator (an administrator terminal, an installer); start \
                       hyperspace-host as administrator to control those"
             .into(),
         Err(e) => format!("could not tell whether hyperspace-host runs as administrator: {e}"),
@@ -599,9 +599,9 @@ mod tests {
         assert_eq!(
             e.on_event(K, &higher("admin-tool.exe")).as_deref(),
             Some(
-                "input refused: a window on this PC that runs as administrator (admin-tool.exe) is getting the \
-                 remote keyboard or mouse, and Windows drops it; start hyperspace-host as administrator to \
-                 control it"
+                "input refused: the remote keyboard or mouse is aimed at a window on this PC that runs as \
+                 administrator (admin-tool.exe), and by Windows' rules that input does not reach it; start \
+                 hyperspace-host as administrator to control it"
             )
         );
         assert!(e.blocked());
@@ -623,8 +623,9 @@ mod tests {
         assert_eq!(
             e.on_event(K, &Target::Higher { name: None, admin: true }).as_deref(),
             Some(
-                "input refused: a window on this PC that runs as administrator is getting the remote keyboard or \
-                 mouse, and Windows drops it; start hyperspace-host as administrator to control it"
+                "input refused: the remote keyboard or mouse is aimed at a window on this PC that runs as \
+                 administrator, and by Windows' rules that input does not reach it; start hyperspace-host as \
+                 administrator to control it"
             )
         );
     }
@@ -635,9 +636,9 @@ mod tests {
         assert_eq!(
             e.on_event(K, &Target::Higher { name: Some("helper.exe".into()), admin: false }).as_deref(),
             Some(
-                "input refused: a window on this PC that runs with higher rights than hyperspace-host \
-                 (helper.exe) is getting the remote keyboard or mouse, and Windows drops it; start \
-                 hyperspace-host as administrator to control it"
+                "input refused: the remote keyboard or mouse is aimed at a window on this PC that runs with \
+                 higher rights than hyperspace-host (helper.exe), and by Windows' rules that input does not \
+                 reach it; start hyperspace-host as administrator to control it"
             )
         );
     }
@@ -1444,14 +1445,14 @@ mod tests {
     fn the_startup_line_says_whether_the_host_runs_as_administrator() {
         assert_eq!(
             elevation_line(&Ok(true)),
-            "running as administrator: the remote mouse and keyboard also reach windows that run as \
-             administrator (UAC prompts and the lock screen still need someone at the PC)"
+            "running as administrator: by Windows' rules, the remote mouse and keyboard also reach windows that \
+             run as administrator (UAC prompts and the lock screen still need someone at the PC)"
         );
         assert_eq!(
             elevation_line(&Ok(false)),
-            "running without administrator rights: the remote mouse and keyboard cannot reach a window that runs \
-             as administrator (an administrator terminal, an installer); start hyperspace-host as administrator \
-             to control those"
+            "running without administrator rights: by Windows' rules, the remote mouse and keyboard cannot reach \
+             a window that runs as administrator (an administrator terminal, an installer); start \
+             hyperspace-host as administrator to control those"
         );
         assert_eq!(
             elevation_line(&Err("cannot open its access token: x".into())),

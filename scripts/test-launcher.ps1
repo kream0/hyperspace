@@ -407,16 +407,87 @@ try {
             $ended4 = $l4.WaitForExit(30000)
         } finally { $held.Dispose() }
         $w4 = Read-Shared $win4
-        $said = $w4.IndexOf('host.log cannot be written here: ')
+        $said = $w4.IndexOf('(host.log cannot be written here.')
         $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
         $label = "run 4, $($hold.name)"
+        # The whole line goes to the CI log. Its English sentences come first, then the
+        # error's code and its text, which is in the language of Windows and may hold the
+        # folder's path, parentheses included. The match is case-sensitive.
+        $line4 = [regex]::Match($w4, '(?m)^\(host\.log cannot be written[^\r\n]*').Value
+        Write-Host "     window line: $line4"
+        $shape4 = [regex]::Match($line4, '^\(host\.log cannot be written here\. The host keeps running; its lines show in this window only\. Reason: 0x[0-9A-F]{8} \S.*\)$')
         Check "${label}: the launcher ends" ($ended4 -and $l4.ExitCode -eq 0)
         Check "${label}: the window says once that host.log cannot be written" ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
+        Check "${label}: that line has its English sentences first, then 0x and 8 hex digits, then the error's text" ($shape4.Success)
         Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
         Check "${label}: host.log is left as it was" ((Read-Shared $log4path) -eq $seedLog4)
         Check "${label}: host-previous.log keeps the earlier run" ((Read-Shared $prev4path) -eq $seed4)
         Check "${label}: no temporary file is left" (@(Get-ChildItem -LiteralPath $run4 -Filter 'host-rotating-*').Count -eq 0)
     }
+
+    # Then a first run in a folder where no file can be created: an explicit Deny entry
+    # for this account on creating files and folders there. Such an entry binds an
+    # elevated administrator too, as long as nothing uses backup semantics (nothing
+    # here does). The test first tries to create a file there itself: should this
+    # runner not be refused, that check fails, so the case never passes on a folder
+    # that could be written. The entry is removed in a finally, before anything else
+    # runs, so that the folder guards and the removal of launcher-test work as before.
+    $run4d = New-RunFolder 'run 4 no write (4) a&b!c^d 100%'
+    $win4d = Join-Path $Work 'run4-folder-that-cannot-be-written-window.txt'
+    $label = 'run 4, a folder that cannot be written'
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    $sid4d = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $ended4 = $false
+    $l4 = $null
+    $undone4d = $false
+    try {
+        $out4d = & $icacls $run4d /deny ('*' + $sid4d + ':(WD,AD)') 2>&1
+        $denied4d = $LASTEXITCODE -eq 0
+        if (-not $denied4d) { Write-Host "     icacls /deny: $out4d" }
+        Check "${label}: the Deny entry is set" $denied4d
+        $probe4d = Join-Path $run4d 'probe.txt'
+        $refused4d = $false
+        try { [IO.File]::WriteAllText($probe4d, 'x') } catch {
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            $refused4d = $e -is [UnauthorizedAccessException]
+            Write-Host ('     the test''s own file there: 0x{0:X8} {1}' -f $e.HResult, $e.Message)
+        }
+        Check "${label}: this elevated runner cannot create a file there either" $refused4d
+        $l4 = Start-Launcher $run4d '--version' $win4d
+        $ended4 = $l4.WaitForExit(30000)
+    } finally {
+        $out4u = & $icacls $run4d /remove:d ('*' + $sid4d) 2>&1
+        $undone4d = $LASTEXITCODE -eq 0
+        if (-not $undone4d) { Write-Host "     icacls /remove:d: $out4u" }
+    }
+    Check "${label}: the Deny entry is removed again" $undone4d
+    $w4 = Read-Shared $win4d
+    $said = $w4.IndexOf('(host.log cannot be written here.')
+    $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
+    $line4 = [regex]::Match($w4, '(?m)^\(host\.log cannot be written[^\r\n]*').Value
+    Write-Host "     window line: $line4"
+    $shape4 = [regex]::Match($line4, '^\(host\.log cannot be written here\. The host keeps running; its lines show in this window only\. Reason: 0x[0-9A-F]{8} \S.*\)$')
+    Check "${label}: the launcher ends" ($ended4 -and $l4.ExitCode -eq 0)
+    Check "${label}: the window says once that host.log cannot be written" ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
+    Check "${label}: that line has its English sentences first, then 0x and 8 hex digits, then the error's text" ($shape4.Success)
+    Check "${label}: the code on that line is 0x80070005 (access denied)" ($line4.Contains('Reason: 0x80070005 '))
+    Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
+    Check "${label}: no host.log, temporary file or other new file is there" (@(Get-ChildItem -LiteralPath $run4d -Force | Where-Object { $_.Name -notin @('Start hyperspace host.cmd', 'hyperspace-host.exe') }).Count -eq 0)
+    # The removal is measured as the setting was: the test creates a file there again
+    # and deletes it (only that file, never the folder).
+    $probe4u = Join-Path $run4d 'probe after the removal.txt'
+    $writable4d = $false
+    try {
+        [IO.File]::WriteAllText($probe4u, 'x')
+        [IO.File]::Delete($probe4u)
+        $writable4d = -not (Test-Path -LiteralPath $probe4u)
+    } catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        Write-Host ('     the test''s own file there, after the removal: 0x{0:X8} {1}' -f $e.HResult, $e.Message)
+    }
+    Check "${label}: after the removal, the test creates a file there and deletes it again" $writable4d
 
     # --- 5. No Windows PowerShell, then one that does not run: the launcher says
     # which, asks for no administrator rights, and starts the host as it is.

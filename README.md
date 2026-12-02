@@ -2,10 +2,12 @@
 
 A remote desktop built for one thing: the lowest possible latency between a
 Windows machine and the Mac you are sitting at - on the same network or from
-anywhere else. No accounts, no VPN: by default the client talks straight to
+another one. No accounts, no VPN: by default the client talks straight to
 the host over one encrypted UDP flow. For networks that let no UDP through,
 an optional relay that you run yourself carries the same encrypted traffic
-over HTTPS.
+over plain HTTPS. Where a network blocks both UDP and the relay, ask whoever
+manages that network to allow the relay (see
+[what can still stop it](#connecting-from-outside-your-network)).
 
 - **Host**: Windows 10/11 (`hyperspace-host.exe`)
 - **Client**: macOS 12+ on Apple Silicon or Intel (`hyperspace-client`)
@@ -24,20 +26,33 @@ Grab both downloads from the [latest release](https://github.com/kream0/hyperspa
 ```
 
 **If a window that runs as administrator is often in front on the PC** (an
-administrator terminal, an installer), start the host as administrator:
-right-click `hyperspace-host.exe` and choose *Run as administrator*, or open
-an administrator terminal, `cd` to the unzipped folder (such a terminal
-starts in System32) and run the command above there. Otherwise the remote
-mouse and keyboard cannot reach that window. The host says at start which
-way it runs. Use the same Windows account, or the host makes a new pairing
-key (see [Limitations](#limitations)).
+administrator terminal, an installer), start the host as administrator
+instead: right-click `hyperspace-host.exe` and choose *Run as administrator*,
+or open an administrator terminal, `cd` to the unzipped folder (it may start
+in System32) and run the command above there. Otherwise the remote mouse and
+keyboard cannot reach that window (seen in use; a Windows rule). Started that
+way, the host no longer reports refused input when an administrator window
+is in front (seen on a test PC); whether that window responds from a Mac has
+not been checked yet. The host says at start which way it runs. Started
+directly under another Windows account, `hyperspace-host.exe` makes a new
+pairing key and every client must pair again (from the code; not tried with
+a second account; see [Limitations](#limitations)).
 
 **Or double-click `Start hyperspace host.cmd`** (in the same zip): it asks
-Windows for administrator rights (someone at the PC clicks Yes), keeps its
-window open, and writes `host.log` next to it with the pairing string masked.
-The full pairing string stays in `pairing.txt`, in `%APPDATA%\hyperspace`.
-The administrator prompt names the program *Windows Command Processor*, and
-for a file from a downloaded zip Windows may first ask whether to run it.
+Windows for administrator rights (if Windows asks, someone at the PC answers
+Yes), keeps its window open, and writes `host.log` next to it with the
+pairing string masked. The full pairing string stays in `pairing.txt`, in
+`%APPDATA%\hyperspace`. If Windows PowerShell is missing or does not run, the
+launcher says so in its window and starts the host there, asking for no
+administrator rights and writing no `host.log` (from the code).
+Double-clicked, the launcher keeps the settings folder of the account that
+double-clicks it, also when another account gives the administrator rights;
+started itself with *Run as administrator* under another account, it uses that
+account's folder, as `hyperspace-host.exe` does (from the code; not tried with
+a second account). Since the launcher asks for those rights for cmd.exe, a
+prompt from Windows should name the program *Windows Command Processor* (from
+the code; not yet seen). For a file from a downloaded zip, Windows may first
+ask whether to run it.
 
 The binaries are not code-signed, so SmartScreen may show "Windows protected
 your PC" the first time: choose *More info → Run anyway*. Windows then asks
@@ -57,8 +72,9 @@ Gatekeeper quarantine a browser download would get):
 curl -L https://github.com/kream0/hyperspace/releases/latest/download/hyperspace-client-macos-universal.tar.gz | tar -xz
 ```
 
-Paste the pairing command once (prefix it with `./`). From then on, wherever
-you are:
+Paste the pairing command once (prefix it with `./`). From then on, on the
+same network or from another one (see
+[what can still stop it](#connecting-from-outside-your-network)):
 
 ```bash
 ./hyperspace-client
@@ -112,7 +128,7 @@ What can still stop it:
 | Provider uses carrier-grade NAT (no public IPv4) | "its own address is not public" | Connect over IPv6 (both ends need it), use a [relay](#through-a-relay), or ask the provider for a public IPv4 |
 | Windows Firewall blocks public networks | (client gets no answer) | Allow hyperspace-host for public networks |
 | Network you are on blocks UDP | (client gets no answer) | Use a [relay](#through-a-relay) |
-| The Mac runs a VPN or a company security client | client error names the tunnel interface | Those route traffic through a tunnel that usually drops direct UDP. Use a [relay](#through-a-relay); if the relay's domain is blocked too, ask whoever manages the device (the IT department) |
+| The Mac runs a VPN or a company security client | client error names the tunnel interface | Those route traffic through a tunnel that usually drops direct UDP. Use a [relay](#through-a-relay); if the relay is blocked too, ask whoever manages the device (the IT department) |
 
 On start the host also sends a test packet to its own public address. If it
 comes back in, the log says so and you know the router and Windows Firewall
@@ -169,8 +185,7 @@ and it takes precedence over the pairing string's relay:
 `--relay-check wss://relay.example.com/v1` checks from the network it is on
 that the relay answers (DNS, TCP, TLS, WebSocket), then exits.
 
-If a company network blocks the relay's domain, ask the IT department to allow
-it.
+If a company network blocks the relay, ask the IT department to allow it.
 
 ## Running your own relay
 
@@ -370,32 +385,40 @@ a client is connected.
 - UAC prompts and the lock/login screen run on Windows' secure desktop, which
   a normal process can neither capture nor control: the stream pauses until
   it is dismissed locally.
-- Windows drops remote input aimed at a window that runs as administrator
-  (an administrator terminal, an installer) while the picture keeps coming:
-  keys typed while such a window is in front, and clicks and wheel turns on
-  it. Clicking a normal window or the taskbar gives control back. To control
-  such windows too, start `hyperspace-host` as administrator: right-click it
-  and choose *Run as administrator*, or start it from an administrator
-  terminal. The host says at startup whether it runs as administrator, and
-  its log says when such a window refuses the input. The Mac client shows
-  it too: in its window title while it lasts, and in its log.
-  In full screen the title bar is hidden, so the notice is then only in the
-  client log. The notice needs both the host and the client at 0.3.2 or
-  later: an older client shows nothing new, and an older host never sends
-  it. Elevate with the
-  same Windows account: the pairing key and the relay setting are kept per
-  account, in `%APPDATA%\hyperspace`, so under another account the host finds
-  no key, makes a new one (its log says "generated a new pairing key") and
-  every client must pair again.
+- Remote input aimed at a window that runs as administrator (an
+  administrator terminal, an installer) does not reach it, while the picture
+  keeps coming (seen in use; a Windows rule): keys typed while such a window
+  is in front, and clicks and wheel turns on it. Clicking a normal window or
+  the taskbar gives control back (by the same rule). By Windows' rules, a
+  `hyperspace-host` started as administrator should reach such windows too:
+  right-click it and choose *Run as administrator*, or start it from an
+  administrator terminal. Started that way, the host no longer reports
+  refused input when such a window is in front (seen on a test PC); whether
+  that window responds from a Mac has not been checked yet. The host says at
+  startup whether it runs as administrator, and its log says when such a
+  window refuses the input. The Mac client shows it too, in its window title
+  while it lasts and in its log (not yet seen on a Mac). In full screen the
+  title bar is mostly out of view, so look for the notice in the client log
+  (from the code; not yet seen on a Mac). The notice needs both the host and
+  the client at 0.3.2 or later: an older client shows nothing new, and an
+  older host never sends it (from the code and a test that imitates the old
+  client). The pairing key and the relay setting are kept per account, in
+  `%APPDATA%\hyperspace`: started directly (right-click or an administrator
+  terminal) under another Windows account, the host finds no key, makes a
+  new one (its log says "generated a new pairing key") and every client must
+  pair again, while the launcher `Start hyperspace host.cmd`, double-clicked,
+  keeps the folder of the account that double-clicks it (both from the code;
+  not tried with a second account).
 - Absolute pointer only: games that capture the mouse for camera control will
   not work properly yet.
 - Video is 4:2:0 8-bit SDR.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
-- Host and client versions 0.3.0 to 0.3.2 connect to each other, in any
-  combination; updating both brings every fix, and the notice of refused
-  mouse and keyboard needs both at 0.3.2 or later. For any other pair, keep
-  the host and the client on the same version.
+- The protocol version has not changed since 0.3.0: host and client
+  versions 0.3.0 to 0.3.3 should connect to each other, but this has not
+  been tried with older binaries. Updating both brings every fix, and the
+  notice of refused mouse and keyboard needs both at 0.3.2 or later. For any
+  other pair, keep the host and the client on the same version.
 
 ## Building
 
