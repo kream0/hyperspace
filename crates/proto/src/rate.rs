@@ -456,7 +456,8 @@ mod tests {
     /// interval. With a blink every 530 ms, as here, the first cuts come at
     /// about 98 ms (see `a_second_change_late_after_a_blink_cuts_at_most_once`).
     /// A pair of changes seconds away from any other frame has fewer short
-    /// delays beside it, and can cut from about 52 ms, as the raw mean did.
+    /// delays beside it: it cuts in every phase from about 52 ms, and in a
+    /// few phases from about 28 ms. The raw mean cut there at any x.
     const EXTRAS: [(u64, u64); 4] = [(5, 20), (17, 40), (30, 55), (44, 70)];
 
     #[test]
@@ -500,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_second_change_late_after_a_blink_cuts_at_most_once() {
-        // Four of the caret's blinks, 6-7 s apart, each followed by a second
+        // Four of the caret's blinks, 6.4-7.4 s apart, each followed by a second
         // change x ms later: the blink counts x ms raw, beside the short
         // delays of the frames around it, the neighbouring blinks' included.
         // On this trace no phase cuts up to 95 ms; at 100 ms, 22 of the 40
