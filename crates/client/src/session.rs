@@ -827,7 +827,7 @@ fn receive_loop(
             let nacks = video.stats.nacks_sent - prev_nacks;
             prev_dropped = video.stats.frames_dropped;
             prev_nacks = video.stats.nacks_sent;
-            if let Some(kbps) = rate.close_interval(dropped, nacks, clock.rtt_us().unwrap_or(5_000)) {
+            if let Some(kbps) = rate.close_interval(now, dropped, nacks, clock.rtt_us().unwrap_or(5_000)) {
                 log!("network conditions changed: asking the host for {:.1} Mbit/s", kbps as f64 / 1000.0);
                 link.send(&wire::set_bitrate(kbps));
             }

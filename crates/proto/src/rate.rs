@@ -22,7 +22,9 @@ pub struct Sample {
     /// Mean of the delay samples resolved in the interval, None if there was
     /// none. A frame's sample is (arrival - capture) on one clock, less the
     /// time the encoder held it, if it did. It is known once the next frame
-    /// arrives, so the last frame of an interval counts in the next one.
+    /// arrives, so the last frame of an interval counts in the next one, or
+    /// raw in this one if it arrived too long ago to look held (see
+    /// `RateControl::end_interval`).
     pub delay_avg_us: Option<u64>,
     /// Minimum (arrival - capture) of the frames that arrived in the
     /// interval, never corrected.
@@ -47,8 +49,10 @@ const HELD_SLACK_US: u64 = 10_000;
 /// 100 ms; 5 ms below that is margin. Above: up to 4 ms of polling, up to one
 /// frame slot (16.7 ms at 60 fps) if the held frame had to wait for its turn,
 /// and a few ms to convert and submit it, about 121 ms in all, plus margin.
-/// A host with another period, or a frame that waited a slower slot, is
-/// measured raw, as before.
+/// The encoder may also wait for an input slot before the submit
+/// (`take_credit` on the host, up to one frame interval), so the worst case
+/// is about 137 ms. A host with another period, a frame that waited a slower
+/// slot, or one that waited that long, is measured raw, as before.
 const NUDGE_GAP_MIN_US: u64 = 95_000;
 const NUDGE_GAP_MAX_US: u64 = 130_000;
 
@@ -153,10 +157,27 @@ impl RateControl {
         self.held_total
     }
 
-    /// Ends the interval fed by `frame` and returns its sample, with the loss
-    /// counts and round trip measured over it. The last frame's delay is
-    /// still pending: it counts in the next interval.
-    pub fn end_interval(&mut self, dropped: u64, nacks: u64, rtt_us: u64) -> Sample {
+    /// Ends the interval fed by `frame` at `now_us` (the clock of `rx_us`)
+    /// and returns its sample, with the loss counts and round trip measured
+    /// over it.
+    ///
+    /// The last frame's delay is still pending: it counts in the next
+    /// interval, unless the frame arrived more than `NUDGE_GAP_MAX_US` ago.
+    /// It can no longer look held then, as that needs its successor within a
+    /// quarter of the gap, so its raw delay counts in this interval. A
+    /// pending delay thus counts at most once, in the next interval at the
+    /// latest; one that falls in an interval without frames is dropped with
+    /// it (`update` ignores such an interval). A held frame whose successor
+    /// started arriving in time but took more than about 97 ms more to
+    /// repair (130 ms less a quarter gap), with an interval closing
+    /// meanwhile, is measured raw, as in 0.3.2.
+    pub fn end_interval(&mut self, now_us: u64, dropped: u64, nacks: u64, rtt_us: u64) -> Sample {
+        if self.pending.is_some_and(|p| now_us.saturating_sub(p.rx_us) > NUDGE_GAP_MAX_US) {
+            if let Some(p) = self.pending.take() {
+                self.interval.sum_us += p.raw_us;
+                self.interval.samples += 1;
+            }
+        }
         let iv = std::mem::take(&mut self.interval);
         Sample {
             frames: iv.frames,
@@ -169,8 +190,8 @@ impl RateControl {
     }
 
     /// `end_interval`, then `update` with its sample.
-    pub fn close_interval(&mut self, dropped: u64, nacks: u64, rtt_us: u64) -> Option<u32> {
-        let s = self.end_interval(dropped, nacks, rtt_us);
+    pub fn close_interval(&mut self, now_us: u64, dropped: u64, nacks: u64, rtt_us: u64) -> Option<u32> {
+        let s = self.end_interval(now_us, dropped, nacks, rtt_us);
         self.update(&s)
     }
 
@@ -227,9 +248,11 @@ impl RateControl {
 /// still measured raw. A queue that empties four times faster than frames
 /// come, like a burst after a stall, looks held only from a sender at about
 /// 10 fps, whose frames are a nudge apart: each of them counts one gap less.
+/// A frame that arrived after the next one (lost whole, then repaired) is
+/// measured raw: what it waited was the repair.
 fn held_sample(prev: &Pending, ts_us: u64, rx_us: u64, base_us: u64) -> Option<u64> {
     let gap = ts_us.checked_sub(prev.ts_us).filter(|g| (NUDGE_GAP_MIN_US..=NUDGE_GAP_MAX_US).contains(g))?;
-    let apart = rx_us.saturating_sub(prev.rx_us);
+    let apart = rx_us.checked_sub(prev.rx_us)?;
     let excess = prev.raw_us.saturating_sub(base_us);
     (apart.saturating_mul(4) <= gap && excess.saturating_add(HELD_SLACK_US) >= gap)
         .then(|| prev.raw_us.saturating_sub(gap).max(base_us))
@@ -352,8 +375,10 @@ mod tests {
                 sum += raw;
                 min = min.min(raw);
             }
+            // `held` counts this interval only; the total runs on.
             r.held.push(new.held());
-            let s = new.end_interval(dropped, nacks, rtt_us);
+            let s = new.end_interval(end, dropped, nacks, rtt_us);
+            assert_eq!(new.held_total(), r.held.iter().sum::<u64>(), "interval {k}");
             r.samples.push(s);
             r.new_req.push(new.update(&s));
             r.new_kbps.push(new.current_kbps());
@@ -368,7 +393,6 @@ mod tests {
             r.old_req.push(old.update(&o));
             r.old_kbps.push(old.current_kbps());
         }
-        assert_eq!(new.held_total(), r.held.iter().sum::<u64>(), "the session total is every interval's count");
         r
     }
 
@@ -412,8 +436,8 @@ mod tests {
     /// Second changes within 100 ms of a blink, by blink. The one a second
     /// change releases is not recognised as held (the change that releases it
     /// is held in turn, so the two do not arrive together): it counts x ms
-    /// of delay. From about x = 75 ms, an interval holding only that blink's
-    /// three frames may cut once (see
+    /// of delay. Close to the nudge, at x = 100 ms, an interval holding that
+    /// blink may cut once (see
     /// `a_second_change_late_after_a_blink_cuts_at_most_once`).
     const EXTRAS: [(u64, u64); 4] = [(5, 20), (17, 40), (30, 55), (44, 70)];
 
@@ -451,7 +475,7 @@ mod tests {
         rc.frame(1, HOST_AHEAD + 80_000, Some(80_000), 183_000);
         rc.frame(2, HOST_AHEAD + 180_000, Some(180_000), 185_000);
         assert_eq!(rc.held(), 1);
-        let s = rc.end_interval(0, 0, 100);
+        let s = rc.end_interval(185_000, 0, 0, 100);
         // 83 ms for the blink; the change, corrected, at the 5 ms base.
         assert_eq!((s.frames, s.delay_avg_us, s.delay_min_us), (3, Some(44_000), Some(5_000)));
     }
@@ -459,13 +483,16 @@ mod tests {
     #[test]
     fn a_second_change_late_after_a_blink_cuts_at_most_once() {
         // Four blinks, 6-7 s apart, each followed by a second change x ms
-        // later: the blink counts x ms raw. That may cut, once per change,
-        // and the bitrate is back within 5 intervals: two clean ones, then
-        // three raises of 10 % from a cut of 25 %. At 100 ms the second
-        // change still comes before the nudge, which waits at least 0.3 ms
-        // more.
+        // later: the blink counts x ms raw. The nudge's frame that follows
+        // counts in the same interval, unless it arrives in the interval's
+        // last 130 ms (see `end_interval`): up to 95 ms, no phase cuts. At
+        // 100 ms, 22 of the 40 phases cut, 25 times in all. A cut comes where
+        // a blink resolves, once per change at most, and the bitrate is back
+        // within 5 intervals: two clean ones, then three raises of 10 % from
+        // a cut of 25 %. At 100 ms the second change still comes before the
+        // nudge, which waits at least 0.3 ms more.
         let blinks = [5u64, 17, 30, 44];
-        for x in [75, 80, 85, 90, 95, 100] {
+        for (x, cuts) in [(75, 0), (80, 0), (85, 0), (90, 0), (95, 0), (100, 25)] {
             let extras = blinks.map(|b| (b, x));
             let trace = still_screen(30, &extras);
             let mut cuts_seen = 0;
@@ -492,9 +519,7 @@ mod tests {
                 }
                 assert_eq!(r.new_kbps.last(), Some(&17_600), "x {x}, phase {phase}");
             }
-            if x >= 80 {
-                assert!(cuts_seen > 0, "x {x}");
-            }
+            assert_eq!(cuts_seen, cuts, "x {x}");
         }
     }
 
@@ -510,6 +535,9 @@ mod tests {
             rc.frame(2, HOST_AHEAD + 50_000, Some(50_000), 55_000 + gap);
             rc.frame(3, HOST_AHEAD + 50_000 + gap, Some(50_000 + gap), 57_000 + gap);
             assert_eq!(rc.held(), held, "gap {gap}");
+            // Closing the interval starts a new count, not a new total.
+            let _ = rc.close_interval(57_000 + gap, 0, 0, 100);
+            assert_eq!((rc.held(), rc.held_total()), (0, held), "gap {gap}");
         }
     }
 
@@ -533,8 +561,9 @@ mod tests {
         let lan = steady(3_000, 20_000, |i| if i % 5 == 3 { 40_000 } else { 16_667 });
         // Through the relay: 60 ms, frames 37-71 ms apart.
         let relay = steady(3_000, 60_000, |i| 37_000 + i as u64 * 13_337 % 34_000);
-        // 10 fps, frames a nudge apart, on both paths: arriving as far apart
-        // as they were captured, they are not held.
+        // 10 fps, frames a nudge apart, on both paths: none waits anywhere
+        // near a capture gap beyond the base (0-2 ms, against 90 ms), so none
+        // is held, whatever their spacing.
         let ten_lan = steady(400, 20_000, |_| 100_000);
         let ten_relay = steady(400, 60_000, |_| 100_000);
         for (trace, rtt) in [(lan, 2_000), (relay, 40_000), (ten_lan, 2_000), (ten_relay, 40_000)] {
@@ -561,6 +590,24 @@ mod tests {
             assert_eq!(first_cut(&r.new_kbps, 17_600), Some(cut), "rtt {rtt}: {:?}", r.samples);
             assert_eq!(r.held.iter().sum::<u64>(), 0, "rtt {rtt}");
         }
+    }
+
+    #[test]
+    fn a_standing_queue_at_10_fps_cuts_as_before() {
+        // 10 fps at 20 ms; from 3 s on, every frame waits 150 ms. Each then
+        // waits more than a capture gap beyond the base, but a standing queue
+        // lets them out a capture gap apart, never with the next one.
+        let trace: Vec<F> = (0..120)
+            .map(|i: u32| {
+                let cap = i as u64 * 100_000;
+                let latency = if cap < 3_000_000 { 20_000 } else { 150_000 };
+                F { id: i, cap, rx: cap + latency + (i as u64 * 7 % 3) * 1_000 }
+            })
+            .collect();
+        let r = run(&trace, &ends(12, 0), 40_000, 17_600, 17_600, &[]);
+        assert_eq!(r.held.iter().sum::<u64>(), 0, "{:?}", r.held);
+        assert_eq!(first_cut(&r.old_kbps, 17_600), Some(3));
+        assert_eq!(first_cut(&r.new_kbps, 17_600), Some(3), "{:?}", r.samples);
     }
 
     #[test]
@@ -612,9 +659,20 @@ mod tests {
             rc.frame(2, HOST_AHEAD + 50_000, Some(50_000), 154_000);
             rc.frame(next, HOST_AHEAD + 150_000, Some(150_000), 156_000);
             assert_eq!(rc.held(), held, "next {next}");
-            let s = rc.end_interval(0, 0, 100);
+            let s = rc.end_interval(156_000, 0, 0, 100);
             assert_eq!((s.frames, s.delay_avg_us, s.delay_min_us), (3, Some(avg), Some(5_000)), "next {next}");
         }
+    }
+
+    #[test]
+    fn a_frame_repaired_after_the_next_one_is_not_held() {
+        // 10 fps at 20 ms. Frame 25 is lost whole and repaired: its first
+        // fragment arrives a round trip and 10 ms after frame 26's. It waited
+        // more than a gap, for the repair, and arrived after the next frame.
+        let mut trace = steady(60, 20_000, |_| 100_000);
+        trace[25].rx = trace[26].rx + 2_000 + 10_000;
+        let r = run(&trace, &ends(6, 0), 2_000, 17_600, 17_600, &[]);
+        assert_eq!(r.held.iter().sum::<u64>(), 0, "{:?}", r.samples);
     }
 
     #[test]
@@ -649,11 +707,36 @@ mod tests {
     }
 
     #[test]
+    fn a_late_last_frame_counts_in_its_own_interval() {
+        // 60 fps at 5 ms until 9.5 s, the last frame at 40 ms; then the
+        // screen stays still until one change at 20.3 s.
+        let mut trace: Vec<F> = (0..)
+            .map(|i: u32| {
+                let cap = i as u64 * 16_667;
+                F { id: i, cap, rx: cap + 5_000 }
+            })
+            .take_while(|f| f.cap <= 9_500_000)
+            .collect();
+        let last = trace.last_mut().unwrap();
+        last.rx = last.cap + 40_000;
+        let id = last.id + 1;
+        trace.push(F { id, cap: 20_300_000, rx: 20_305_000 });
+        let r = run(&trace, &ends(25, 0), 2_000, 17_600, 17_600, &[]);
+        // The 40 ms count in their own interval, beside 30 samples at 5 ms
+        // (one carried from the interval before).
+        assert_eq!(r.samples[9].delay_avg_us, Some((30 * 5_000 + 40_000) / 31), "{:?}", r.samples[9]);
+        // Not 10 s later, alone in the change's interval.
+        assert_eq!(r.samples[20].delay_avg_us, Some(5_000), "{:?}", r.samples[20]);
+        assert_eq!(first_cut(&r.old_kbps, 17_600), None);
+        assert_eq!(first_cut(&r.new_kbps, 17_600), None, "{:?}", r.samples);
+    }
+
+    #[test]
     fn an_interval_without_a_resolved_sample_does_not_cut() {
         // The first frame of a session, 150 ms late, and nothing after it yet.
         let mut rc = RateControl::new(17_600, 17_600);
         rc.frame(0, HOST_AHEAD, Some(0), 150_000);
-        let s = rc.end_interval(0, 0, 100);
+        let s = rc.end_interval(150_000, 0, 0, 100);
         assert_eq!((s.frames, s.delay_avg_us, s.delay_min_us), (1, None, Some(150_000)));
         assert_eq!(rc.update(&s), None);
         assert_eq!(rc.current_kbps(), 17_600);
@@ -662,7 +745,7 @@ mod tests {
         rc.frame(0, HOST_AHEAD, None, 10_000);
         rc.frame(1, HOST_AHEAD + 50_000, None, 60_000);
         assert_eq!(rc.held(), 0);
-        assert_eq!(rc.close_interval(0, 0, 100), None);
+        assert_eq!(rc.close_interval(60_000, 0, 0, 100), None);
         assert_eq!(rc.current_kbps(), 17_600);
     }
 
@@ -712,14 +795,14 @@ mod tests {
     #[test]
     fn a_relay_stall_at_10_fps_cuts_later() {
         // At 10 fps a burst's frames are a nudge apart, look held and count
-        // 100 ms less each: from 450 ms to 600 ms of stall, some phases no
-        // longer cut; from 650 ms on, all cut as before; never earlier.
+        // 100 ms less each: from 450 to 500 ms of stall, some phases no longer
+        // cut; from 600 ms on, all cut as before; never earlier.
         let table: [(u64, [Option<usize>; 3], [Option<usize>; 3]); 7] = [
             (300_000, [None, None, None], [None, None, None]),
             (400_000, [None, None, None], [None, None, None]),
             (450_000, [Some(2), Some(2), Some(1)], [None, None, None]),
             (500_000, [Some(2), Some(2), Some(1)], [Some(2), None, Some(1)]),
-            (600_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), None]),
+            (600_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
             (650_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
             (800_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
         ];
