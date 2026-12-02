@@ -293,7 +293,7 @@ if grep -qF "generated a new pairing key" "$LOGS/damaged-key.kept.log"; then key
 KEYLOGS=$(set -- "$LOGS"/damaged-key.*.log; echo $#)
 [ "$KEYLOGS" = 7 ] || key_failed "expected 7 logs, found $KEYLOGS"
 HS1=$(cat "$LOGS"/damaged-key.*.log | grep -c 'hs1\.' || true)
-echo "lines with hs1. in the $KEYLOGS damaged-key logs: $HS1"
+echo "lines with a pairing string in the $KEYLOGS damaged-key logs: $HS1"
 if [ "$HS1" != 0 ]; then
   echo "FAILED: damaged key: a log holds a pairing string"
   grep -c 'hs1\.' "$LOGS"/damaged-key.*.log | sed "s|^$LOGS/||"
