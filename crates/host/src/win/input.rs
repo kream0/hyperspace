@@ -1,5 +1,5 @@
 //! Input injection through SendInput, and the look at the window input goes
-//! to that tells when Windows drops it (see `focus`).
+//! to that tells when, by Windows' rules, the input does not reach it (see `focus`).
 
 use super::hr_str;
 use crate::focus::{self, Aim, FocusWatch, Judge, Probe, Target};
