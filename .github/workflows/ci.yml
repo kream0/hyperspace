@@ -33,6 +33,7 @@ jobs:
         # pipefail: the script's exit status, not sed's, is the step's.
         # sed -u passes each line on at once, so the log keeps its timing.
         shell: bash
+        timeout-minutes: 15
         run: bash scripts/e2e.sh target/release 2>&1 | LC_ALL=C sed -u -E "$PAIRING_MASK"
       - name: Relay as a static musl binary
         # bash with pipefail: a failed command in a pipe fails the step.
