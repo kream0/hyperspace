@@ -407,11 +407,18 @@ try {
             $ended4 = $l4.WaitForExit(30000)
         } finally { $held.Dispose() }
         $w4 = Read-Shared $win4
-        $said = $w4.IndexOf('host.log cannot be written here: ')
+        $said = $w4.IndexOf('(host.log cannot be written here.')
         $shownVersion = [regex]::Match($w4, 'hyperspace-host \d')
         $label = "run 4, $($hold.name)"
+        # The whole line goes to the CI log. Its English sentences come first, then the
+        # error's code and its text, which is in the language of Windows and may hold the
+        # folder's path, parentheses included. The match is case-sensitive.
+        $line4 = [regex]::Match($w4, '(?m)^\(host\.log cannot be written[^\r\n]*').Value
+        Write-Host "     window line: $line4"
+        $shape4 = [regex]::Match($line4, '^\(host\.log cannot be written here\. The host keeps running; its lines show in this window only\. Reason: 0x[0-9A-F]{8} \S.*\)$')
         Check "${label}: the launcher ends" ($ended4 -and $l4.ExitCode -eq 0)
         Check "${label}: the window says once that host.log cannot be written" ([regex]::Matches($w4, 'host\.log cannot be written').Count -eq 1)
+        Check "${label}: that line has its English sentences first, then 0x and 8 hex digits, then the error's text" ($shape4.Success)
         Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
         Check "${label}: host.log is left as it was" ((Read-Shared $log4path) -eq $seedLog4)
         Check "${label}: host-previous.log keeps the earlier run" ((Read-Shared $prev4path) -eq $seed4)

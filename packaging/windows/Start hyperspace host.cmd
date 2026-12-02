@@ -1,10 +1,11 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 rem Start hyperspace host.cmd: starts hyperspace-host.exe from this folder.
-rem  - Asks Windows for administrator rights (someone at the PC clicks Yes), so that
-rem    the remote mouse and keyboard also reach windows that run as administrator.
-rem    If that is refused, the host starts in this window without them. Without
-rem    Windows PowerShell, it starts in this window as it is, and host.log is not written.
+rem  - Asks Windows for administrator rights (if Windows asks, someone at the PC
+rem    answers Yes), so that, by Windows' rules, the remote mouse and keyboard also
+rem    reach windows that run as administrator. If that is refused, the host starts
+rem    in this window without them. Without Windows PowerShell, it starts in this
+rem    window as it is, and host.log is not written.
 rem  - Shows the host's lines in this window and copies them to host.log next to this
 rem    file, with the pairing string masked: the full string stays in pairing.txt in
 rem    the host's settings folder. The previous run's log becomes host-previous.log;
@@ -53,7 +54,7 @@ set "HS_WHY=Windows PowerShell does not run here (it may be blocked)"
 %HS_PSRUN% check >nul 2>&1 || goto plain
 if defined HS_ELEV goto run
 "%SystemRoot%\System32\fltmc.exe" >nul 2>&1 && goto run
-echo Asking Windows for administrator rights: someone at this PC clicks Yes.
+echo Asking Windows for administrator rights: if Windows asks, someone at this PC answers Yes.
 %HS_PSRUN% elevate || goto refused
 echo The host now runs in the new administrator window, not in this one.
 "%SystemRoot%\System32\timeout.exe" /t 3 /nobreak >nul 2>&1
@@ -106,7 +107,7 @@ $st = @{ out = $null; log = $null }
 function Get-HsElevateArgs {
     $q = [string][char]34
     $a = '/d /s /c ' + $q + $q + $env:HS_SELF + $q + ' /hs-elevated'
-    # The account that clicks Yes may not be the one that started this file: the
+    # The account that answers Yes may not be the one that started this file: the
     # elevated host keeps the latter's settings, unless the arguments name a folder.
     if ($env:HS_CFG -and ($env:HS_ARGS -notmatch '(^|[\s"])--config-dir([\s"]|$)')) {
         $a = $a + ' --config-dir ' + $q + $env:HS_CFG + $q
@@ -115,13 +116,16 @@ function Get-HsElevateArgs {
     $a + $q
 }
 
+# Why an error happened, for the end of a window line: the code, then the text, both
+# from the innermost exception, such as 0x80070020 The process cannot access the file
+# because it is being used by another process. The text is in the language of Windows,
+# so the line's English sentences all come before it: it never splits one in two.
 function Get-HsReason($err) {
     $e = $err.Exception
     while ($e.InnerException) { $e = $e.InnerException }
-    $m = [string]$e.Message
-    $m = $m.Trim()
-    if (-not $m.EndsWith('.')) { $m = $m + '.' }
-    $m
+    $m = ([string]$e.Message -replace '[\r\n]+', ' ').Trim()
+    if ($m -and -not $m.EndsWith('.')) { $m = $m + '.' }
+    (('0x{0:X8}' -f $e.HResult) + ' ' + $m).TrimEnd()
 }
 
 # One line to the window (through the show process); stops trying once that fails.
@@ -199,9 +203,9 @@ if ($mode -eq 'tee') {
         } catch { $why = Get-HsReason $_ }
     }
     if ($null -ne $why) {
-        $text = '(host.log cannot be written here: ' + $why
+        $text = '(host.log cannot be written here.'
         if ($kept) { $text = $text + ' The last run''s log is now in ' + $kept + ', next to this launcher.' }
-        Write-HsWindow ($text + ' The host keeps running; its lines show in this window only.)')
+        Write-HsWindow ($text + ' The host keeps running; its lines show in this window only. Reason: ' + $why + ')')
     }
 
     $mask = [regex]'\bhs1\.\S+'
@@ -215,7 +219,7 @@ if ($mode -eq 'tee') {
                     $st.log.WriteLine($mask.Replace($line, 'hs1.<hidden: see pairing.txt>'))
                 } catch {
                     $st.log = $null
-                    Write-HsWindow ('(host.log cannot be written any more: ' + (Get-HsReason $_) + ' The host keeps running; its lines show in this window only.)')
+                    Write-HsWindow ('(host.log cannot be written any more. The host keeps running; its lines show in this window only. Reason: ' + (Get-HsReason $_) + ')')
                 }
             }
             Write-HsWindow $line

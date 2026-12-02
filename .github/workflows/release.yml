@@ -201,11 +201,11 @@ jobs:
           curl -L https://github.com/${{ github.repository }}/releases/download/$TAG/hyperspace-client-macos-universal.tar.gz | tar -xz
           \`\`\`
 
-          Paste the pairing command the host printed (once), then connect from anywhere with \`./hyperspace-client\`.
+          Paste the pairing command the host printed (once), then connect with \`./hyperspace-client\`, on the same network or from another one; the README lists what can still stop a connection.
 
           **Relay** (optional, only for networks that block UDP): \`hyperspace-relay-linux-x64.tar.gz\` is a static Linux x64 binary to run behind a TLS reverse proxy.
 
-          The README says which host and client versions connect to each other (keeping both on the same version always works), and covers options, shortcuts and limitations. \`SHA256SUMS.txt\` lists the checksum of every file.
+          The README says which host and client versions should connect to each other (keeping both on the same version always works), and covers options, shortcuts and limitations. \`SHA256SUMS.txt\` lists the checksum of every file.
           NOTES
           echo "----- release page text for $TAG (from $src) -----"
           cat notes.md
