@@ -221,8 +221,8 @@ struct App {
 pub fn run(args: &Args) -> i32 {
     // Ctrl+C, a stop signal or a hangup in the terminal that started the
     // window: the network thread says goodbye to the host, then reports the
-    // end as it does after a quit. The handler only sets two flags (STOP and
-    // SIGNALLED): it never touches the window or AppKit.
+    // end as it does after a quit. The handler only stores atomics (and may
+    // _exit on a late repeat): it never touches the window or AppKit.
     crate::headless::stop_on_signal::install();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // No default menu: its Cmd+Q / Cmd+H / Cmd+W shortcuts belong to the remote machine.

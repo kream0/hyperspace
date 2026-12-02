@@ -182,6 +182,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release --workspace
       - name: Window + VideoToolbox + Metal over loopback
+        timeout-minutes: 5
         run: |
           for codec in h264 h265; do
             target/release/hyperspace-host --file testdata/testsrc_720p.$codec --once --port 45812 --no-upnp --no-dht --config-dir hostcfg > host-$codec.log 2>&1 &
