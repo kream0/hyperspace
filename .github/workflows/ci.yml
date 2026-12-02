@@ -11,6 +11,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The hosts these jobs start write their pairing string to their logs. Every
+  # log shown by a step that starts a host goes through this one sed
+  # expression: it replaces the key with a fixed mark and keeps the addresses
+  # after it. The files themselves stay as they are (steps read the key from
+  # them). LC_ALL=C on each use: macOS sed stops at a byte that is not UTF-8
+  # in a UTF-8 locale.
+  PAIRING_MASK: 's/hs1\.[A-Za-z0-9_-]+/hs1.<masked>/g'
 
 jobs:
   linux:
@@ -21,7 +28,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --release --workspace
-      - run: bash scripts/e2e.sh target/release
+      - name: Real-binary end-to-end test
+        # The script prints a host's log when a case fails. bash with
+        # pipefail: the script's exit status, not sed's, is the step's.
+        # sed -u passes each line on at once, so the log keeps its timing.
+        shell: bash
+        run: bash scripts/e2e.sh target/release 2>&1 | LC_ALL=C sed -u -E "$PAIRING_MASK"
       - name: Relay as a static musl binary
         # bash with pipefail: a failed command in a pipe fails the step.
         shell: bash
@@ -79,7 +91,7 @@ jobs:
           D=$(mktemp -d)
           target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45990 --no-upnp --config-dir $D/host > host.log 2>&1 &
           for i in $(seq 90); do grep -q "address published" host.log && break; sleep 1; done
-          cat host.log
+          LC_ALL=C sed -E "$PAIRING_MASK" host.log
           grep -q "address published" host.log
           # The client knows only the key - no address at all.
           KEY=$(cut -d. -f2 $D/host/pairing.txt)
@@ -108,7 +120,7 @@ jobs:
           status=0
           target/release/hyperspace-client.exe 127.0.0.1:45811 --config-dir clientcfg --headless --frames 30 --test-input --test-keyframes --stats || status=$?
           sleep 2
-          echo "--- host log"; cat host.log
+          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" host.log
           exit $status
       - name: Launcher (Start hyperspace host.cmd)
         shell: pwsh
@@ -133,9 +145,9 @@ jobs:
           status=0
           target/release/hyperspace-client.exe --config-dir relayclientcfg --headless --no-lookup --frames 30 --test-input --stats > relay-client.log 2>&1 || status=$?
           sleep 2
-          cat relay-client.log
-          echo "--- host log"; cat relay-host.log
-          echo "--- relay log"; cat relay.log
+          LC_ALL=C sed -E "$PAIRING_MASK" relay-client.log
+          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" relay-host.log
+          echo "--- relay log"; LC_ALL=C sed -E "$PAIRING_MASK" relay.log
           grep -q "CLIENT OK" relay-client.log || status=1
           grep -q "authenticated with the host through the relay" relay-client.log || status=1
           grep -q "connected through the relay" relay-host.log || status=1
@@ -148,7 +160,7 @@ jobs:
         run: |
           target/release/hyperspace-host.exe --file testdata/testsrc_720p.h264 --once --port 45990 --no-upnp --config-dir lookup-host > lookup-host.log 2>&1 &
           for i in $(seq 90); do grep -q "address published" lookup-host.log && break; sleep 1; done
-          cat lookup-host.log
+          LC_ALL=C sed -E "$PAIRING_MASK" lookup-host.log
           grep -q "address published" lookup-host.log
           KEY=$(cut -d. -f2 lookup-host/pairing.txt)
           target/release/hyperspace-client.exe pair "hs1.$KEY." --config-dir lookup-client
@@ -191,8 +203,8 @@ jobs:
             (sleep 3; screencapture -x shot-$codec.png || true) &
             status=0
             target/release/hyperspace-client 127.0.0.1:45812 --config-dir clientcfg --frames 360 --stats > client-$codec.log 2>&1 || status=$?
-            cat client-$codec.log
-            echo "--- host log"; cat host-$codec.log
+            LC_ALL=C sed -E "$PAIRING_MASK" client-$codec.log
+            echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" host-$codec.log
             grep -q "CLIENT OK" client-$codec.log || status=1
             wait
             if [ $status -ne 0 ]; then exit $status; fi
@@ -216,9 +228,9 @@ jobs:
           status=0
           target/release/hyperspace-client --config-dir relayclientcfg --no-lookup --frames 360 --stats > client-relay.log 2>&1 || status=$?
           for i in $(seq 25); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.2; done
-          cat client-relay.log
-          echo "--- host log"; cat relay-host.log
-          echo "--- relay log"; cat relay.log
+          LC_ALL=C sed -E "$PAIRING_MASK" client-relay.log
+          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" relay-host.log
+          echo "--- relay log"; LC_ALL=C sed -E "$PAIRING_MASK" relay.log
           grep -q "CLIENT OK" client-relay.log || status=1
           grep -q "authenticated with the host through the relay" client-relay.log || status=1
           grep -q "connected through the relay" relay-host.log || status=1
