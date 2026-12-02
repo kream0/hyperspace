@@ -289,7 +289,8 @@ RC=0
 cmp -s "$LOGS/damaged-key.id1.log" "$LOGS/damaged-key.id2.log" || key_failed "the start after: another relay id"
 if grep -qF "generated a new pairing key" "$LOGS/damaged-key.kept.log"; then key_failed "the start after: made a key again"; fi
 # No log of this block may hold a pairing string, the new key's included.
-# On a failure, only the counts are shown, never the logs.
+# On a hit, only the counts are shown, never the logs. (A log count other than 7
+# goes to key_failed, which prints every log: they hold only keys this run made.)
 KEYLOGS=$(set -- "$LOGS"/damaged-key.*.log; echo $#)
 [ "$KEYLOGS" = 7 ] || key_failed "expected 7 logs, found $KEYLOGS"
 HS1=$(cat "$LOGS"/damaged-key.*.log | grep -c 'hs1\.' || true)
