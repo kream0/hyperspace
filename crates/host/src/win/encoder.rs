@@ -151,6 +151,18 @@ fn media_type(sub: GUID, p: &EncoderParams, output: bool, codec: Codec, color: b
     }
 }
 
+/// The line for an encoder option the encoder refused. The code only: the
+/// system's text for it is in the PC's language, and this line is English.
+fn option_refused(api: &GUID, what: &str, code: u32) -> String {
+    if *api == CODECAPI_AVEncMPVDefaultBPictureCount {
+        // Some encoders refuse the setting and make no B-frames anyway: not
+        // an alarm.
+        format!("encoder keeps its default B-frame setting (setting refused: 0x{code:08X})")
+    } else {
+        format!("encoder option {what} not applied (0x{code:08X})")
+    }
+}
+
 impl Encoder {
     /// Open the best available encoder. `device` enables zero-copy hardware
     /// encoding; without it only software encoders are considered.
@@ -298,7 +310,7 @@ impl Encoder {
                 Ok(()) => true,
                 Err(e) => {
                     if verbose {
-                        log!("  encoder option {what} not applied: {}", hr_str(&e));
+                        log!("  {}", option_refused(api, what, e.code().0 as u32));
                     }
                     false
                 }
@@ -639,5 +651,26 @@ impl Drop for Encoder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_option_is_logged_with_its_code_only() {
+        assert_eq!(
+            option_refused(&CODECAPI_AVEncMPVDefaultBPictureCount, "no B-frames", 0x8007_0057),
+            "encoder keeps its default B-frame setting (setting refused: 0x80070057)"
+        );
+        assert_eq!(
+            option_refused(&CODECAPI_AVEncMPVGOPSize, "long GOP", 0x8007_0057),
+            "encoder option long GOP not applied (0x80070057)"
+        );
+        assert_eq!(
+            option_refused(&CODECAPI_AVLowLatencyMode, "low latency mode", 0x8000_4001),
+            "encoder option low latency mode not applied (0x80004001)"
+        );
     }
 }
