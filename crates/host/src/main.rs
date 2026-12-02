@@ -254,10 +254,18 @@ fn load_key(extra: &Extra) -> Result<Key, String> {
 fn unusable_key(path: &std::path::Path, e: &std::io::Error) -> String {
     const WAY_BACK: &str =
         "To make a new key, move or delete that file and start the host again; every paired client must then pair again.";
+    // A file the host could not read may hold a good key (a lock that
+    // passes, rights that can be fixed): say so before the way that costs
+    // every client a new pairing.
+    const MAY_BE_FINE: &str = "The key itself may be fine: try starting the host again first.";
     if e.kind() == std::io::ErrorKind::InvalidData {
         format!("the pairing key in {} is damaged. {WAY_BACK}", path.display())
     } else {
-        format!("cannot read the pairing key in {}. {WAY_BACK} Reason: {}", path.display(), plain_error(e))
+        format!(
+            "cannot read the pairing key in {}. {MAY_BE_FINE} {WAY_BACK} Reason: {}",
+            path.display(),
+            plain_error(e)
+        )
     }
 }
 
@@ -761,7 +769,10 @@ mod tests {
         let path = dir.join("host.key");
         std::fs::create_dir_all(&path).unwrap();
         let e = load_key(&key_extra(&dir, false)).unwrap_err();
-        let start = format!("cannot read the pairing key in {}. {WAY_BACK} Reason: ", path.display());
+        let start = format!(
+            "cannot read the pairing key in {}. The key itself may be fine: try starting the host again first. {WAY_BACK} Reason: ",
+            path.display()
+        );
         assert!(e.starts_with(&start) && e.len() > start.len(), "{e}");
         assert!(!e.contains("os error"), "{e}");
         assert!(path.is_dir());

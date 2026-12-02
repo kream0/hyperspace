@@ -333,8 +333,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each file starts like a pairing string, so an error that quoted it
-    /// would show "hs1.".
+    /// The hs1 cases start like a pairing string, so an error that quoted
+    /// them would show it.
     #[test]
     fn a_file_with_no_pairing_in_it_is_invalid_data_and_never_quoted() {
         let dir = temp_dir("invalid");

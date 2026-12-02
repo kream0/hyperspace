@@ -238,6 +238,7 @@ mkdir -p "$KEYCFG"
 printf 'hs1.left-of-a-key\377\376\n' >"$KEYCFG/host.key"
 cp "$KEYCFG/host.key" "$LOGS/damaged-key.copy"
 WAY_BACK="To make a new key, move or delete that file and start the host again; every paired client must then pair again."
+MAY_BE_FINE="The key itself may be fine: try starting the host again first."
 key_failed() {
   echo "FAILED: damaged key: $1"
   for f in "$LOGS"/damaged-key.*.log; do echo "--- $(basename "$f")"; cat "$f"; done
@@ -268,7 +269,7 @@ mkdir -p "$LOGS/folder-key/host.key"
 RC=0
 "$BIN/hyperspace-host" --relay-id --config-dir "$LOGS/folder-key" >"$LOGS/damaged-key.folder.log" 2>&1 || RC=$?
 [ "$RC" = 1 ] || key_failed "a folder named host.key: exit $RC, expected 1"
-grep -qF "error: cannot read the pairing key in $LOGS/folder-key/host.key. $WAY_BACK Reason: " "$LOGS/damaged-key.folder.log" \
+grep -qF "error: cannot read the pairing key in $LOGS/folder-key/host.key. $MAY_BE_FINE $WAY_BACK Reason: " "$LOGS/damaged-key.folder.log" \
   || key_failed "a folder named host.key: no read error line"
 [ "$(ls -A "$LOGS/folder-key")" = host.key ] && [ -d "$LOGS/folder-key/host.key" ] && [ -z "$(ls -A "$LOGS/folder-key/host.key")" ] \
   || key_failed "a folder named host.key: something was written"
@@ -287,6 +288,17 @@ RC=0
 [ "$RC" = 0 ] || key_failed "the start after: exit $RC"
 cmp -s "$LOGS/damaged-key.id1.log" "$LOGS/damaged-key.id2.log" || key_failed "the start after: another relay id"
 if grep -qF "generated a new pairing key" "$LOGS/damaged-key.kept.log"; then key_failed "the start after: made a key again"; fi
+# No log of this block may hold a pairing string, the new key's included.
+# On a failure, only the counts are shown, never the logs.
+KEYLOGS=$(set -- "$LOGS"/damaged-key.*.log; echo $#)
+[ "$KEYLOGS" = 7 ] || key_failed "expected 7 logs, found $KEYLOGS"
+HS1=$(cat "$LOGS"/damaged-key.*.log | grep -c 'hs1\.' || true)
+echo "lines with hs1. in the $KEYLOGS damaged-key logs: $HS1"
+if [ "$HS1" != 0 ]; then
+  echo "FAILED: damaged key: a log holds a pairing string"
+  grep -c 'hs1\.' "$LOGS"/damaged-key.*.log | sed "s|^$LOGS/||"
+  exit 1
+fi
 echo "stopped with host.key untouched; a new key once it was moved away, kept on the next start"
 
 echo "=== damaged saved host (the client: a host.txt it cannot use means no paired host, and pair writes over it)"
