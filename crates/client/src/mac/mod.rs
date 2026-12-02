@@ -106,7 +106,7 @@ struct NetHandler {
     renderer: Renderer,
     shared: Arc<UiShared>,
     proxy: EventLoopProxy<UserEvent>,
-    stop: Arc<AtomicBool>,
+    stop: &'static AtomicBool,
     max_frames: Option<u64>,
     decoded: u64,
     print_stats: bool,
@@ -184,7 +184,8 @@ fn caps_lock_on() -> bool {
 struct Running {
     window: Window,
     input: Arc<InputTx>,
-    stop: Arc<AtomicBool>,
+    /// The headless client's STOP, which Ctrl+C and the like set too.
+    stop: &'static AtomicBool,
     shared: Arc<UiShared>,
     net: Option<JoinHandle<()>>,
     mods: ModifiersState,
@@ -214,6 +215,11 @@ struct App {
 }
 
 pub fn run(args: &Args) -> i32 {
+    // Ctrl+C, a stop signal or a hangup in the terminal that started the
+    // window: the network thread says goodbye to the host, then reports the
+    // end as it does after a quit. The handler only sets STOP: it never
+    // touches the window or AppKit.
+    crate::headless::stop_on_signal::install();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // No default menu: its Cmd+Q / Cmd+H / Cmd+W shortcuts belong to the remote machine.
     builder.with_default_menu(false);
@@ -246,8 +252,8 @@ impl App {
         };
         let opts = self.args.session_options(fps);
         let mut relay = self.args.relay_link();
-        let stop = Arc::new(AtomicBool::new(false));
-        let conn = session::connect(&opts, relay.as_mut(), &stop)?;
+        let stop: &'static AtomicBool = &crate::headless::STOP;
+        let conn = session::connect(&opts, relay.as_mut(), stop)?;
         self.args.remember(&conn);
         log_connected(&conn);
         let w = conn.welcome;
@@ -287,7 +293,7 @@ impl App {
 
         let input = Arc::new(InputTx::new(conn.link.clone()));
         let net = {
-            let (input, stop, shared, proxy) = (input.clone(), stop.clone(), shared.clone(), self.proxy.clone());
+            let (input, shared, proxy) = (input.clone(), shared.clone(), self.proxy.clone());
             let args = self.args.clone();
             let (max_frames, print_stats, codec) = (self.args.frames, self.args.stats, w.codec);
             std::thread::Builder::new()
@@ -301,7 +307,7 @@ impl App {
                         renderer,
                         shared,
                         proxy: proxy.clone(),
-                        stop: stop.clone(),
+                        stop,
                         max_frames,
                         decoded: 0,
                         print_stats,
@@ -311,7 +317,7 @@ impl App {
                         args.remember(c);
                         log_connected(c);
                     };
-                    let exit = session::run_sessions(&opts, conn, &input, &stop, &mut h, None, relay.as_mut(), &mut on_connect);
+                    let exit = session::run_sessions(&opts, conn, &input, stop, &mut h, None, relay.as_mut(), &mut on_connect);
                     // The relay link's last counters go to the log before the window closes.
                     drop(relay);
                     let _ = proxy.send_event(UserEvent::Ended { exit, decoded: h.decoded, presented: h.renderer.presented });
@@ -570,6 +576,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match self.start(el) {
             Ok(r) => self.running = Some(r),
+            // Ctrl+C (or the like) while connecting.
+            Err(e) if e == session::STOPPED => {
+                self.exit_code = crate::headless::stopped_before_session(self.args.frames);
+                el.exit();
+            }
             Err(e) => {
                 eprintln!("error: {e}");
                 self.exit_code = 1;

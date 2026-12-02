@@ -32,6 +32,8 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 const RETRY_ATTEMPTS: u32 = 3;
 /// A session that lasted this long resets the wait between attempts.
 const STABLE_SESSION: Duration = Duration::from_secs(10);
+/// The error of a connect that ended because the client was asked to stop.
+pub const STOPPED: &str = "stopped";
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -249,7 +251,9 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
     let mut buf = [0u8; 2048];
     let (session, via) = 'handshake: loop {
         if stop.load(Ordering::Relaxed) {
-            return Err("stopped".into());
+            // Nothing to say goodbye to yet: an unfinished handshake just
+            // expires at the host.
+            return Err(STOPPED.into());
         }
         if !relay_joined && relay_sock.is_some() && (socks.is_empty() || start.elapsed() >= RELAY_JOIN_AFTER) {
             relay_joined = true;
@@ -380,7 +384,20 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
     let mut last_req: Option<Instant> = None;
     while start.elapsed() < opts.timeout {
         if stop.load(Ordering::Relaxed) {
-            return Err("stopped".into());
+            // Once a request has gone out, the host has most likely made us
+            // its session: end it, as a stop mid-session does. Before that,
+            // the host holds only a handshake, which expires by itself, and a
+            // goodbye would start a session only to end it.
+            if last_req.is_some() {
+                for _ in 0..3 {
+                    link.send(&wire::bye(bye::QUIT));
+                }
+                if relayed {
+                    // Queued on the relay link: give it a moment to carry them.
+                    std::thread::sleep(hyperspace_bridge::GOODBYE_PAUSE);
+                }
+            }
+            return Err(STOPPED.into());
         }
         // On a timer, not once per datagram: stray ones (the last session's,
         // on the relay link) must not set off a burst. Shorter than the

@@ -11,9 +11,18 @@ use hyperspace_proto::{annexb, log, Codec};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Ends the session: the client says goodbye to the host, then exits. Set
-/// by Ctrl+C (or a stop signal, or closing the console window) and once the
-/// frames asked for have arrived.
-static STOP: AtomicBool = AtomicBool::new(false);
+/// by Ctrl+C (or a stop signal, a hangup, closing the console window, a
+/// logoff or a shutdown) and once the frames asked for have arrived. The Mac
+/// window client stops on it too.
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Asked to stop before the session started: a calm line, not an error, and
+/// the exit code of a stop mid-session with no frame received (1 only when
+/// frames were asked for).
+pub(crate) fn stopped_before_session(frames: Option<u64>) -> i32 {
+    log!("disconnected before the session started");
+    i32::from(frames.is_some_and(|m| m > 0))
+}
 
 struct Headless {
     codec: Codec,
@@ -112,6 +121,7 @@ fn run_client(args: &Args) -> i32 {
     let stop = &STOP;
     let conn = match session::connect(&opts, relay.as_mut(), stop) {
         Ok(c) => c,
+        Err(e) if e == session::STOPPED => return stopped_before_session(args.frames),
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
@@ -173,11 +183,13 @@ fn run_client(args: &Args) -> i32 {
 /// Ctrl+C and the like set STOP instead of killing the process, so the host
 /// hears a goodbye and ends the session at once rather than after its timeout.
 #[cfg(unix)]
-mod stop_on_signal {
+pub(crate) mod stop_on_signal {
     use super::STOP;
     use std::os::raw::{c_int, c_long};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    // The same numbers on Linux and macOS.
+    const SIGHUP: c_int = 1;
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
     /// A repeat this soon after the first signal is the same Ctrl+C passed on
@@ -242,10 +254,14 @@ mod stop_on_signal {
         }
     }
 
-    /// signal() also replaces an inherited "ignore" (a background job's SIGINT).
+    /// signal() also replaces an inherited "ignore": a background job's
+    /// SIGINT, and nohup's SIGHUP (a hangup then ends the session with a
+    /// goodbye too). A closing terminal can send SIGHUP twice, from the
+    /// kernel and from the shell: the repeat window covers that as well.
     pub fn install() {
         let handler = on_signal as extern "C" fn(c_int) as usize;
         unsafe {
+            signal(SIGHUP, handler);
             signal(SIGINT, handler);
             signal(SIGTERM, handler);
         }
@@ -301,21 +317,46 @@ mod stop_on_signal {
     }
 }
 
-/// Ctrl+C, Ctrl+Break and closing the console window set STOP instead of
-/// ending the process at once, so the host hears a goodbye.
+/// Ctrl+C, Ctrl+Break, closing the console window, a logoff and a shutdown
+/// set STOP instead of ending the process at once, so the host hears a
+/// goodbye.
 #[cfg(windows)]
-mod stop_on_signal {
+pub(crate) mod stop_on_signal {
     use super::STOP;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    // <wincon.h>
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
     const CTRL_CLOSE_EVENT: u32 = 2;
-    /// How long closing the console waits for the goodbye: the relay link's
-    /// goodbye pause and close fit in it. Windows ends the process 5 s after
-    /// a close event in any case.
-    const CLOSE_WAIT: Duration = Duration::from_millis(1500);
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    /// How long a closing console, a logoff or a shutdown waits for the
+    /// goodbye: the relay link's goodbye pause (300 ms) and its close (a
+    /// second at most) fit in it. Windows ends the process 5 s after a close
+    /// event in any case.
+    const CLOSE_WAIT: Duration = Duration::from_millis(3000);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Action {
+        /// Stop and say goodbye. A second one is declined, so that Windows'
+        /// own handler ends the process at once.
+        Stop,
+        /// The process ends as soon as the handler returns: stop, and wait
+        /// (a little) for the goodbye.
+        StopAndWait,
+        /// Not ours: left to the next handler.
+        Ignore,
+    }
+
+    fn action(ctrl_type: u32) -> Action {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => Action::Stop,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => Action::StopAndWait,
+            _ => Action::Ignore,
+        }
+    }
 
     /// The client has said goodbye and closed its links (or never connected).
     pub static FINISHED: AtomicBool = AtomicBool::new(false);
@@ -326,13 +367,9 @@ mod stop_on_signal {
     }
 
     unsafe extern "system" fn on_console_event(ctrl_type: u32) -> i32 {
-        match ctrl_type {
-            // A second Ctrl+C ends the client at once: Windows' own handler
-            // runs when this one declines.
-            CTRL_C_EVENT | CTRL_BREAK_EVENT => (!STOP.swap(true, Ordering::Relaxed)) as i32,
-            // The process ends as soon as this returns: wait (a little) for
-            // the goodbye.
-            CTRL_CLOSE_EVENT => {
+        match action(ctrl_type) {
+            Action::Stop => (!STOP.swap(true, Ordering::Relaxed)) as i32,
+            Action::StopAndWait => {
                 STOP.store(true, Ordering::Relaxed);
                 let until = Instant::now() + CLOSE_WAIT;
                 while !FINISHED.load(Ordering::Relaxed) && Instant::now() < until {
@@ -340,7 +377,7 @@ mod stop_on_signal {
                 }
                 1
             }
-            _ => 0,
+            Action::Ignore => 0,
         }
     }
 
@@ -348,5 +385,44 @@ mod stop_on_signal {
         unsafe {
             SetConsoleCtrlHandler(Some(on_console_event), 1);
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The numbers are <wincon.h>'s; no console is needed to check them.
+        #[test]
+        fn each_console_event_gets_its_action() {
+            assert_eq!(action(0), Action::Stop, "Ctrl+C");
+            assert_eq!(action(1), Action::Stop, "Ctrl+Break");
+            assert_eq!(action(2), Action::StopAndWait, "console closed");
+            assert_eq!(action(5), Action::StopAndWait, "logoff");
+            assert_eq!(action(6), Action::StopAndWait, "shutdown");
+            for other in [3, 4, 7, 8, u32::MAX] {
+                assert_eq!(action(other), Action::Ignore, "event {other}");
+            }
+        }
+
+        /// The wait ends before Windows ends the process after a close.
+        #[test]
+        fn the_goodbye_wait_ends_before_windows_ends_the_process() {
+            assert!(CLOSE_WAIT >= Duration::from_millis(1300) && CLOSE_WAIT < Duration::from_secs(5));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As a stop mid-session with no frame received: fine unless frames were
+    /// asked for.
+    #[test]
+    fn a_stop_before_the_session_exits_as_one_mid_session_would() {
+        assert_eq!(stopped_before_session(None), 0);
+        assert_eq!(stopped_before_session(Some(0)), 0);
+        assert_eq!(stopped_before_session(Some(1)), 1);
+        assert_eq!(stopped_before_session(Some(180)), 1);
     }
 }

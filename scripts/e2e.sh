@@ -106,6 +106,40 @@ if grep -qE "client .* timed out" "$LOGS/interrupted.host.log"; then interrupted
 grep -h -E "connected directly|frames \(|CLIENT OK" "$LOGS/interrupted.client.log"
 grep -h "disconnected: " "$LOGS/interrupted.host.log"
 
+echo "=== hangup (the client's terminal goes away: it says goodbye to the host before it exits)"
+start_host hangup testdata/testsrc_720p.h264 45908
+"$BIN/hyperspace-client" pair "$(cat "$HOSTCFG/pairing.txt")" --config-dir "$LOGS/hangup" >/dev/null
+hangup_failed() {
+  echo "FAILED: hangup: $1"
+  echo "--- client log"; cat "$LOGS/hangup.client.log"
+  echo "--- host log"; cat "$LOGS/hangup.host.log"
+  exit 1
+}
+# One SIGHUP, straight to the client: as above, timeout only bounds the run.
+timeout --preserve-status 60 "$BIN/hyperspace-client" 127.0.0.1:45908 --headless --config-dir "$LOGS/hangup" \
+  >"$LOGS/hangup.client.log" 2>&1 &
+CLIENT_PID=$!
+for _ in $(seq 100); do
+  grep -q "connected directly at 127.0.0.1:45908" "$LOGS/hangup.client.log" && break
+  kill -0 $CLIENT_PID 2>/dev/null || break
+  sleep 0.1
+done
+grep -q "connected directly at 127.0.0.1:45908" "$LOGS/hangup.client.log" || hangup_failed "the client did not connect"
+CHILD=$(pgrep -P $CLIENT_PID || true)
+[ -n "$CHILD" ] || hangup_failed "no client process under timeout"
+kill -HUP "$CHILD" || hangup_failed "could not send the hangup"
+RC=0
+wait $CLIENT_PID || RC=$?
+for _ in $(seq 100); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.1; done
+kill $HOST_PID 2>/dev/null || true
+wait $HOST_PID 2>/dev/null || true
+[ $RC = 0 ] || hangup_failed "the client exited with $RC"
+grep -q "CLIENT OK" "$LOGS/hangup.client.log" || hangup_failed "no CLIENT OK"
+grep -qE "client 127\.0\.0\.1:[0-9]+ disconnected: peer quit" "$LOGS/hangup.host.log" || hangup_failed "no goodbye at the host"
+if grep -qE "client .* timed out" "$LOGS/hangup.host.log"; then hangup_failed "the host timed the client out"; fi
+grep -h -E "connected directly|frames \(|CLIENT OK" "$LOGS/hangup.client.log"
+grep -h "disconnected: " "$LOGS/hangup.host.log"
+
 echo "=== wrong-key (a client without the pairing key must get no answer at all)"
 start_host wrong-key testdata/testsrc_720p.h264 45905
 mkdir -p "$LOGS/stranger"
