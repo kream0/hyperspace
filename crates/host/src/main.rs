@@ -227,12 +227,17 @@ fn main() {
     }
 }
 
-/// Load the pairing key, creating it on first run.
+/// Load the pairing key, creating it on first run: only when host.key is not
+/// there (nor its folder). A key file the host cannot read, or that holds no
+/// key, stops it and is left as it is: a new key written over it would leave
+/// every paired client unable to connect, with no word why.
 fn load_key(extra: &Extra) -> Result<Key, String> {
     let path = extra.config_dir.join("host.key");
     if !extra.new_key {
-        if let Some(p) = Pairing::load(&path) {
-            return Ok(p.key);
+        match Pairing::load(&path) {
+            Ok(p) => return Ok(p.key),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unusable_key(&path, &e)),
         }
     }
     let key = Key::generate();
@@ -241,6 +246,19 @@ fn load_key(extra: &Extra) -> Result<Key, String> {
         .map_err(|e| format!("cannot store the pairing key in {}: {}", path.display(), plain_error(&e)))?;
     log!("generated a new pairing key ({})", path.display());
     Ok(key)
+}
+
+/// Why the host stops on a key file it cannot use, and the one way back that
+/// works however the host was started. It names the kind of problem only and
+/// never quotes the file: a damaged key file can still hold most of the key.
+fn unusable_key(path: &std::path::Path, e: &std::io::Error) -> String {
+    const WAY_BACK: &str =
+        "To make a new key, move or delete that file and start the host again; every paired client must then pair again.";
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        format!("the pairing key in {} is damaged. {WAY_BACK}", path.display())
+    } else {
+        format!("cannot read the pairing key in {}. {WAY_BACK} Reason: {}", path.display(), plain_error(e))
+    }
 }
 
 /// `--relay-check`: needs no key and touches no file.
@@ -683,6 +701,83 @@ mod tests {
         assert_eq!(setting(RelayArg::Unset), None);
         std::fs::write(&file, "\n").unwrap();
         assert_eq!(setting(RelayArg::Unset), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn key_extra(dir: &std::path::Path, new_key: bool) -> Extra {
+        Extra { new_key, ..extra(dir, RelayArg::Unset) }
+    }
+
+    const WAY_BACK: &str =
+        "To make a new key, move or delete that file and start the host again; every paired client must then pair again.";
+
+    #[test]
+    fn a_key_is_made_only_when_there_is_none() {
+        // No folder yet (a first run), then a folder without the file.
+        for make_folder in [false, true] {
+            let dir = temp_dir("key-missing");
+            if make_folder {
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+            let path = dir.join("host.key");
+            let key = load_key(&key_extra(&dir, false)).unwrap();
+            assert_eq!(Pairing::load(&path).unwrap().key, key, "folder made first: {make_folder}");
+            assert!(!dir.join("host.tmp").exists());
+            // The next start uses it.
+            assert_eq!(load_key(&key_extra(&dir, false)).unwrap(), key, "folder made first: {make_folder}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_damaged_key_file_stops_the_host_and_is_left_as_it_was() {
+        let dir = temp_dir("key-damaged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.key");
+        // What is left of a key, then bytes that are not UTF-8.
+        let damaged: &[u8] = b"hs1.left-of-a-key\xff\xfe\n";
+        std::fs::write(&path, damaged).unwrap();
+        let e = load_key(&key_extra(&dir, false)).unwrap_err();
+        assert_eq!(e, format!("the pairing key in {} is damaged. {WAY_BACK}", path.display()));
+        assert!(!e.contains("hs1") && !e.contains("left-of-a-key"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "something besides host.key was written");
+        // Text that is not a key: the same.
+        std::fs::write(&path, "hs1.left-of-a-key\n").unwrap();
+        assert_eq!(load_key(&key_extra(&dir, false)).unwrap_err(), e);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hs1.left-of-a-key\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "something besides host.key was written");
+        // --new-key still replaces it, as asked.
+        let key = load_key(&key_extra(&dir, true)).unwrap();
+        assert_eq!(Pairing::load(&path).unwrap().key, key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other read errors, the same way on every OS: permission tests
+    /// prove nothing on an elevated Windows runner.
+    #[test]
+    fn a_folder_in_place_of_the_key_file_stops_the_host() {
+        let dir = temp_dir("key-folder");
+        let path = dir.join("host.key");
+        std::fs::create_dir_all(&path).unwrap();
+        let e = load_key(&key_extra(&dir, false)).unwrap_err();
+        let start = format!("cannot read the pairing key in {}. {WAY_BACK} Reason: ", path.display());
+        assert!(e.starts_with(&start) && e.len() > start.len(), "{e}");
+        assert!(!e.contains("os error"), "{e}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "something besides host.key was written");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "something was written in the folder named host.key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_key_replaces_a_good_key() {
+        let dir = temp_dir("key-new");
+        let old = load_key(&key_extra(&dir, false)).unwrap();
+        let new = load_key(&key_extra(&dir, true)).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(Pairing::load(&dir.join("host.key")).unwrap().key, new);
+        assert_eq!(load_key(&key_extra(&dir, false)).unwrap(), new);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

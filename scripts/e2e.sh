@@ -230,6 +230,89 @@ else
   echo "skipped: no address besides loopback in the pairing string"
 fi
 
+echo "=== damaged key (a host.key the host cannot use stops it and stays as it was; moving it away makes a new key)"
+# What is left of a key, then bytes that are not UTF-8. The host must not
+# take it for a missing key, write over it, or quote it.
+KEYCFG="$LOGS/damaged-key"
+mkdir -p "$KEYCFG"
+printf 'hs1.left-of-a-key\377\376\n' >"$KEYCFG/host.key"
+cp "$KEYCFG/host.key" "$LOGS/damaged-key.copy"
+WAY_BACK="To make a new key, move or delete that file and start the host again; every paired client must then pair again."
+key_failed() {
+  echo "FAILED: damaged key: $1"
+  for f in "$LOGS"/damaged-key.*.log; do echo "--- $(basename "$f")"; cat "$f"; done
+  exit 1
+}
+untouched() { # log what: rc 1, nothing written, and the file never quoted
+  [ "$RC" = 1 ] || key_failed "$2 exited with $RC, expected 1"
+  cmp -s "$KEYCFG/host.key" "$LOGS/damaged-key.copy" || key_failed "$2 changed host.key"
+  [ "$(ls -A "$KEYCFG")" = host.key ] || key_failed "$2 left more than host.key in its folder: $(ls -A "$KEYCFG" | tr '\n' ' ')"
+  if grep -qF "hs1." "$1"; then key_failed "$2 quoted the file"; fi
+  if grep -qF "generated a new pairing key" "$1"; then key_failed "$2 made a new key"; fi
+}
+# A host that took it for a missing key would serve: timeout ends that.
+RC=0
+timeout 20 "$BIN/hyperspace-host" --file testdata/testsrc_720p.h264 --once --port 45910 --no-upnp --no-dht \
+  --config-dir "$KEYCFG" >"$LOGS/damaged-key.serve.log" 2>&1 || RC=$?
+untouched "$LOGS/damaged-key.serve.log" "the host"
+grep -qxF "error: the pairing key in $KEYCFG/host.key is damaged. $WAY_BACK" "$LOGS/damaged-key.serve.log" \
+  || key_failed "the host did not say the key is damaged"
+RC=0
+"$BIN/hyperspace-host" --relay-id --config-dir "$KEYCFG" >"$LOGS/damaged-key.relay-id.log" 2>&1 || RC=$?
+untouched "$LOGS/damaged-key.relay-id.log" "--relay-id"
+[ "$(cat "$LOGS/damaged-key.relay-id.log")" = "error: the pairing key in $KEYCFG/host.key is damaged. $WAY_BACK" ] \
+  || key_failed "--relay-id printed more or other than its error line"
+cat "$LOGS/damaged-key.relay-id.log"
+# A folder where the file should be: any other read error, the same way.
+mkdir -p "$LOGS/folder-key/host.key"
+RC=0
+"$BIN/hyperspace-host" --relay-id --config-dir "$LOGS/folder-key" >"$LOGS/damaged-key.folder.log" 2>&1 || RC=$?
+[ "$RC" = 1 ] || key_failed "a folder named host.key: exit $RC, expected 1"
+grep -qF "error: cannot read the pairing key in $LOGS/folder-key/host.key. $WAY_BACK Reason: " "$LOGS/damaged-key.folder.log" \
+  || key_failed "a folder named host.key: no read error line"
+[ "$(ls -A "$LOGS/folder-key")" = host.key ] && [ -d "$LOGS/folder-key/host.key" ] && [ -z "$(ls -A "$LOGS/folder-key/host.key")" ] \
+  || key_failed "a folder named host.key: something was written"
+cat "$LOGS/damaged-key.folder.log"
+# The way back the line gives: move the file away, start again.
+mv "$KEYCFG/host.key" "$LOGS/damaged-key.moved"
+RC=0
+"$BIN/hyperspace-host" --relay-id --config-dir "$KEYCFG" >"$LOGS/damaged-key.id1.log" 2>"$LOGS/damaged-key.new.log" || RC=$?
+[ "$RC" = 0 ] || key_failed "after the move: exit $RC"
+grep -qF "generated a new pairing key ($KEYCFG/host.key)" "$LOGS/damaged-key.new.log" || key_failed "after the move: no new key"
+grep -q '^hs1\.[A-Za-z0-9_-]\{43\}\.$' "$KEYCFG/host.key" || key_failed "after the move: host.key holds no key"
+[ -s "$LOGS/damaged-key.id1.log" ] || key_failed "after the move: no relay id"
+# The next start keeps that key.
+RC=0
+"$BIN/hyperspace-host" --relay-id --config-dir "$KEYCFG" >"$LOGS/damaged-key.id2.log" 2>"$LOGS/damaged-key.kept.log" || RC=$?
+[ "$RC" = 0 ] || key_failed "the start after: exit $RC"
+cmp -s "$LOGS/damaged-key.id1.log" "$LOGS/damaged-key.id2.log" || key_failed "the start after: another relay id"
+if grep -qF "generated a new pairing key" "$LOGS/damaged-key.kept.log"; then key_failed "the start after: made a key again"; fi
+echo "stopped with host.key untouched; a new key once it was moved away, kept on the next start"
+
+echo "=== damaged saved host (the client: a host.txt it cannot use means no paired host, and pair writes over it)"
+HTXT="$LOGS/damaged-host"
+mkdir -p "$HTXT"
+printf 'hs1.left-of-a-pairing\377\376\n' >"$HTXT/host.txt"
+host_txt_failed() {
+  echo "FAILED: damaged saved host: $1"
+  for f in "$LOGS"/damaged-host.*.log; do echo "--- $(basename "$f")"; cat "$f"; done
+  exit 1
+}
+RC=0
+"$BIN/hyperspace-client" --headless --no-lookup --config-dir "$HTXT" >"$LOGS/damaged-host.none.log" 2>&1 || RC=$?
+[ "$RC" = 2 ] || host_txt_failed "connecting: exit $RC, expected 2"
+[ "$(head -1 "$LOGS/damaged-host.none.log")" = "error: no host is paired yet." ] || host_txt_failed "connecting: not the no-host line"
+if grep -qF "hs1." "$LOGS/damaged-host.none.log"; then host_txt_failed "connecting: quoted the file"; fi
+# A made-up key, generated here; the string is never printed.
+FRESH="hs1.$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n').192.0.2.1/45910"
+RC=0
+"$BIN/hyperspace-client" pair "$FRESH" --config-dir "$HTXT" >"$LOGS/damaged-host.pair.log" 2>&1 || RC=$?
+[ "$RC" = 0 ] || host_txt_failed "pair: exit $RC"
+[ "$(cat "$HTXT/host.txt")" = "$FRESH" ] || host_txt_failed "pair: host.txt does not hold the new pairing"
+[ ! -e "$HTXT/host.tmp" ] || host_txt_failed "pair: host.tmp left"
+head -1 "$LOGS/damaged-host.none.log"
+cat "$LOGS/damaged-host.pair.log"
+
 if command -v python3 >/dev/null; then
   echo "=== port-forwarding (the host asks a stand-in UPnP router to forward its port)"
   python3 scripts/fake_router.py 45960 45961 203.0.113.7 "$LOGS/router.log" &

@@ -129,8 +129,13 @@ impl Pairing {
         s.trim().starts_with("hs1.")
     }
 
-    pub fn load(path: &Path) -> Option<Pairing> {
-        Pairing::parse(&std::fs::read_to_string(path).ok()?)
+    /// Read a saved pairing. A missing file, or a missing folder above it,
+    /// is `NotFound`. A file that is not UTF-8 text, or holds no pairing, is
+    /// `InvalidData`. Any other failure keeps its own kind. The error never
+    /// quotes the file.
+    pub fn load(path: &Path) -> std::io::Result<Pairing> {
+        let text = std::fs::read_to_string(path)?;
+        Pairing::parse(&text).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a pairing key"))
     }
 
     /// Write atomically, readable by the owner only where the OS supports it.
@@ -280,6 +285,75 @@ mod tests {
         let p = Pairing::parse(&s).unwrap();
         let resolved: Vec<SocketAddr> = p.addrs.iter().flat_map(|a| resolve_addr(a, d)).collect();
         assert_eq!(resolved, vec!["192.0.2.10:45800".parse::<SocketAddr>().unwrap()]);
+    }
+
+    /// A folder of this test's own, not created yet.
+    fn temp_dir(test: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("hyperspace-proto-{test}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn a_saved_pairing_loads_back() {
+        let dir = temp_dir("roundtrip");
+        // save makes the folder.
+        let path = dir.join("sub").join("host.txt");
+        let p = Pairing { key: Key::generate(), addrs: vec!["192.0.2.10/45800".into(), "relay=wss://relay.example/v1".into()] };
+        p.save(&path).unwrap();
+        assert_eq!(Pairing::load(&path).unwrap(), p);
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key file as the host writes it today, with a key made up for this
+    /// test (the bytes 0 to 31): it must keep loading.
+    #[test]
+    fn a_key_file_in_the_format_on_disk_loads() {
+        let dir = temp_dir("on-disk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.key");
+        let made_up = Key::from_bytes(std::array::from_fn(|i| i as u8));
+        for text in ["hs1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.\n", "hs1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.\r\n"] {
+            std::fs::write(&path, text).unwrap();
+            let p = Pairing::load(&path).unwrap();
+            assert_eq!(p.key, made_up, "{text:?}");
+            assert!(p.addrs.is_empty(), "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_key_file_or_folder_is_not_found() {
+        let dir = temp_dir("missing");
+        // No folder yet: a first run.
+        assert_eq!(Pairing::load(&dir.join("host.key")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The folder, but no file.
+        assert_eq!(Pairing::load(&dir.join("host.key")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each file starts like a pairing string, so an error that quoted it
+    /// would show "hs1.".
+    #[test]
+    fn a_file_with_no_pairing_in_it_is_invalid_data_and_never_quoted() {
+        let dir = temp_dir("invalid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.key");
+        let cases: [(&str, &[u8]); 4] = [
+            ("not UTF-8", b"hs1.left-of-a-key\xff\xfe\n"),
+            ("empty", b""),
+            ("other text", b"hs1.left-of-a-key\n"),
+            ("not a pairing at all", b"some notes\n"),
+        ];
+        for (what, bytes) in cases {
+            std::fs::write(&path, bytes).unwrap();
+            let e = Pairing::load(&path).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{what}: {e}");
+            assert!(!e.to_string().contains("hs1"), "{what}: {e}");
+            assert!(!e.to_string().contains("left-of-a-key"), "{what}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

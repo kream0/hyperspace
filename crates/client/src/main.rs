@@ -162,7 +162,9 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     let relay_path = dir.join("relay.txt");
     a.saved_path = dir.join("host.txt");
-    let saved = Pairing::load(&a.saved_path);
+    // Whatever is wrong with host.txt, there is no paired host, as before:
+    // pairing again writes over it.
+    let saved = Pairing::load(&a.saved_path).ok();
     let save = |p: &Pairing| p.save(&a.saved_path).map_err(|e| format!("cannot save to {}: {e}", a.saved_path.display()));
 
     let pos: Vec<&str> = positional.iter().map(String::as_str).collect();
@@ -325,6 +327,24 @@ mod tests {
         assert_eq!(a.session_options(60).cut_first_session, Some(std::time::Duration::from_secs(2)));
         a.test_reconnect = false;
         assert_eq!(a.session_options(60).cut_first_session, None);
+    }
+
+    /// What `pair` does with a host.txt it cannot use: the load finds no
+    /// host, and the save writes over the file. The pair command itself
+    /// reads the process arguments, so scripts/e2e.sh runs it for real.
+    #[test]
+    fn pairing_again_replaces_a_damaged_saved_host() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("hyperspace-client-damaged-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.txt");
+        std::fs::write(&path, b"hs1.left-of-a-pairing\xff\xfe\n").unwrap();
+        assert!(Pairing::load(&path).ok().is_none());
+        let p = Pairing { key: Key::from_bytes([5; 32]), addrs: vec!["192.0.2.7/45800".into()] };
+        p.save(&path).unwrap();
+        assert_eq!(Pairing::load(&path).unwrap(), p);
+        assert!(!dir.join("host.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
