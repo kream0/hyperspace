@@ -474,6 +474,20 @@ try {
     Check "${label}: the code on that line is 0x80070005 (access denied)" ($line4.Contains('Reason: 0x80070005 '))
     Check "${label}: the host still runs, its lines shown after that message" ($said -ge 0 -and $shownVersion.Success -and $shownVersion.Index -gt $said -and $w4.Contains('The host has stopped'))
     Check "${label}: no host.log, temporary file or other new file is there" (@(Get-ChildItem -LiteralPath $run4d -Force | Where-Object { $_.Name -notin @('Start hyperspace host.cmd', 'hyperspace-host.exe') }).Count -eq 0)
+    # The removal is measured as the setting was: the test creates a file there again
+    # and deletes it (only that file, never the folder).
+    $probe4u = Join-Path $run4d 'probe after the removal.txt'
+    $writable4d = $false
+    try {
+        [IO.File]::WriteAllText($probe4u, 'x')
+        [IO.File]::Delete($probe4u)
+        $writable4d = -not (Test-Path -LiteralPath $probe4u)
+    } catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        Write-Host ('     the test''s own file there, after the removal: 0x{0:X8} {1}' -f $e.HResult, $e.Message)
+    }
+    Check "${label}: after the removal, the test creates a file there and deletes it again" $writable4d
 
     # --- 5. No Windows PowerShell, then one that does not run: the launcher says
     # which, asks for no administrator rights, and starts the host as it is.
