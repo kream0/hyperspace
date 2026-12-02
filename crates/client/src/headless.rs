@@ -314,6 +314,56 @@ pub(crate) mod stop_on_signal {
             assert!(!ends_now(&first, None));
             assert!(ends_now(&first, Some(7_000_000_000)));
         }
+
+        extern "C" {
+            /// Sends the signal to the calling thread: the handler has run
+            /// when it returns, whatever the harness's other threads do.
+            fn raise(sig: c_int) -> c_int;
+        }
+
+        /// Set in the copy of this test binary that the test below starts.
+        const SIGNAL_CHILD: &str = "HYPERSPACE_SIGNAL_TEST_CHILD";
+
+        /// The installed handler with real signals. It runs in a child copy
+        /// of this test binary that runs only this test, so the handler never
+        /// replaces Ctrl+C in the test process itself.
+        #[test]
+        fn real_signals_stop_the_client_and_only_a_late_repeat_ends_it() {
+            if std::env::var_os(SIGNAL_CHILD).is_none() {
+                // The harness names a test by its path without the crate.
+                let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+                let name = format!("{module}::real_signals_stop_the_client_and_only_a_late_repeat_ends_it");
+                let exe = std::env::current_exe().expect("this test binary's path cannot be read");
+                let out = std::process::Command::new(exe)
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(SIGNAL_CHILD, "1")
+                    .output()
+                    .expect("the child test could not be started");
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    text.contains("the repeat was ignored"),
+                    "the child did not get past the first two signals:\n{text}"
+                );
+                assert!(!text.contains("STILL ALIVE"), "the late repeat did not end the child:\n{text}");
+                assert_eq!(out.status.code(), Some(130), "the child's exit:\n{text}");
+                return;
+            }
+            install();
+            // The first: STOP is set and the process goes on.
+            assert_eq!(unsafe { raise(SIGINT) }, 0);
+            assert!(STOP.load(Ordering::Relaxed), "SIGINT did not set STOP");
+            // A repeat at once, as a wrapper passes it on: ignored.
+            assert_eq!(unsafe { raise(SIGTERM) }, 0);
+            eprintln!("the repeat was ignored");
+            // A repeat after the window: _exit(128 + SIGINT), raise never returns.
+            std::thread::sleep(Duration::from_millis(700));
+            unsafe { raise(SIGINT) };
+            println!("STILL ALIVE");
+        }
     }
 }
 
@@ -361,6 +411,20 @@ pub(crate) mod stop_on_signal {
     /// The client has said goodbye and closed its links (or never connected).
     pub static FINISHED: AtomicBool = AtomicBool::new(false);
 
+    /// A Ctrl+C or Ctrl+Break has already come. Kept apart from STOP, which
+    /// the client also sets itself once the frames asked for have arrived:
+    /// a first press then must still wait for the goodbye.
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+
+    /// A Ctrl+C or Ctrl+Break: the first one stops the client and is handled
+    /// (1); a later one is declined (0), so that Windows' own handler ends
+    /// the process at once. No repeat window as on Unix: a console sends
+    /// each event to a process once.
+    fn on_key(stop: &AtomicBool, pressed: &AtomicBool) -> i32 {
+        stop.store(true, Ordering::Relaxed);
+        (!pressed.swap(true, Ordering::Relaxed)) as i32
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
@@ -368,7 +432,7 @@ pub(crate) mod stop_on_signal {
 
     unsafe extern "system" fn on_console_event(ctrl_type: u32) -> i32 {
         match action(ctrl_type) {
-            Action::Stop => (!STOP.swap(true, Ordering::Relaxed)) as i32,
+            Action::Stop => on_key(&STOP, &PRESSED),
             Action::StopAndWait => {
                 STOP.store(true, Ordering::Relaxed);
                 let until = Instant::now() + CLOSE_WAIT;
@@ -408,6 +472,25 @@ pub(crate) mod stop_on_signal {
         #[test]
         fn the_goodbye_wait_ends_before_windows_ends_the_process() {
             assert!(CLOSE_WAIT >= Duration::from_millis(1300) && CLOSE_WAIT < Duration::from_secs(5));
+        }
+
+        /// The frames asked for have arrived and set STOP: the first Ctrl+C
+        /// is still handled, so the goodbye goes out. Only a second one is
+        /// declined.
+        #[test]
+        fn a_first_ctrl_c_is_handled_even_once_the_client_has_set_stop() {
+            let stop = AtomicBool::new(true);
+            let pressed = AtomicBool::new(false);
+            assert_eq!(on_key(&stop, &pressed), 1, "first press, STOP already set");
+            assert_eq!(on_key(&stop, &pressed), 0, "second press");
+            assert_eq!(on_key(&stop, &pressed), 0, "third press");
+            assert!(stop.load(Ordering::Relaxed));
+
+            let stop = AtomicBool::new(false);
+            let pressed = AtomicBool::new(false);
+            assert_eq!(on_key(&stop, &pressed), 1, "first press");
+            assert!(stop.load(Ordering::Relaxed), "the first press sets STOP");
+            assert_eq!(on_key(&stop, &pressed), 0, "second press");
         }
     }
 }

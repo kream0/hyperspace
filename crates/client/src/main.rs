@@ -19,7 +19,7 @@ hyperspace-client - low-latency remote desktop client
 
 USAGE:
     hyperspace-client pair <PAIRING-STRING>   Remember a host (once; the host prints the string)
-    hyperspace-client [OPTIONS]               Connect to the remembered host, wherever you are
+    hyperspace-client [OPTIONS]               Connect to the remembered host (same network or another one)
     hyperspace-client <HOST[:PORT]> [OPTIONS] Connect to the remembered host at this address
 
 OPTIONS:
