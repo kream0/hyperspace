@@ -9,7 +9,7 @@ use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::{Action, Frame, Reassembler};
 use hyperspace_proto::input::{InputEvent, InputQueue};
 use hyperspace_proto::pairing::{is_local, resolve_addr};
-use hyperspace_proto::rate::{RateControl, Sample};
+use hyperspace_proto::rate::RateControl;
 use hyperspace_proto::secure::{self, Initiator, Key, DATA_OVERHEAD};
 use hyperspace_proto::wire::{self, bye, pt, Hello, Packet, Welcome, FRAG_HEADER_LEN};
 use hyperspace_proto::{log, rendezvous, DEFAULT_PORT};
@@ -497,6 +497,9 @@ pub struct Stats {
     pub rtt_ms: Option<f64>,
     pub frames_dropped: u64,
     pub nacks: u64,
+    /// Frames this interval that the host's encoder held back, whose delay
+    /// the bitrate control discounted.
+    pub held: u64,
     pub keyframe_requests: u64,
     /// Video fragments that arrived twice, or after their frame was
     /// delivered or given up on: each one is bandwidth spent for nothing.
@@ -517,6 +520,9 @@ impl Stats {
         s += &format!("  decode+present {:.1} ms", self.handler_ms);
         if self.frames_dropped != 0 || self.nacks != 0 {
             s += &format!("  dropped {}  nacks {}", self.frames_dropped, self.nacks);
+        }
+        if self.held != 0 {
+            s += &format!("  held {}", self.held);
         }
         if self.duplicate_frags != 0 {
             s += &format!("  duplicates {}", self.duplicate_frags);
@@ -645,7 +651,6 @@ fn receive_loop(
     let mut rate = RateControl::new(conn.welcome.bitrate_kbps, conn.welcome.max_bitrate_kbps);
     let mut plain_buf = Vec::new();
     let (mut prev_dropped, mut prev_nacks) = (0u64, 0u64);
-    let (mut st_delay_sum, mut st_delay_min, mut st_delay_n) = (0u64, u64::MAX, 0u64);
     let start = now_us();
     let (mut video, mut cursor) = reassemblers(chunk, conn.relayed, start);
     let mut cursor_serial = 0u32;
@@ -698,14 +703,12 @@ fn receive_loop(
                             st_frames += 1;
                             st_bytes += frame.data.len() as u64;
                             st_handler_sum += t1 - t0;
-                            if let Some(cap_local) = clock.peer_to_local(frame.ts_us) {
+                            let cap_local = clock.peer_to_local(frame.ts_us);
+                            rate.frame(frame.id, frame.ts_us, cap_local, frame.first_rx_us);
+                            if let Some(cap_local) = cap_local {
                                 let lat = t1.saturating_sub(cap_local);
                                 st_lat_sum += lat;
                                 st_lat_n += 1;
-                                let delay = frame.first_rx_us.saturating_sub(cap_local);
-                                st_delay_sum += delay;
-                                st_delay_min = st_delay_min.min(delay);
-                                st_delay_n += 1;
                             }
                             video.recycle(frame.data);
                             if !ok {
@@ -813,23 +816,17 @@ fn receive_loop(
                 rtt_ms: clock.rtt_us().map(|r| r as f64 / 1000.0),
                 frames_dropped: video.stats.frames_dropped,
                 nacks: video.stats.nacks_sent,
+                held: rate.held(),
                 keyframe_requests: video.stats.keyframe_requests,
                 duplicate_frags: video.stats.duplicate_frags,
                 relayed: conn.relayed,
             });
             // Ask the host for less (or more) if the path changed.
-            let sample = Sample {
-                frames: st_frames,
-                delay_avg_us: (st_delay_n > 0).then(|| st_delay_sum / st_delay_n),
-                delay_min_us: (st_delay_n > 0).then_some(st_delay_min),
-                dropped: video.stats.frames_dropped - prev_dropped,
-                nacks: video.stats.nacks_sent - prev_nacks,
-                rtt_us: clock.rtt_us().unwrap_or(5_000),
-            };
+            let dropped = video.stats.frames_dropped - prev_dropped;
+            let nacks = video.stats.nacks_sent - prev_nacks;
             prev_dropped = video.stats.frames_dropped;
             prev_nacks = video.stats.nacks_sent;
-            (st_delay_sum, st_delay_min, st_delay_n) = (0, u64::MAX, 0);
-            if let Some(kbps) = rate.update(&sample) {
+            if let Some(kbps) = rate.close_interval(dropped, nacks, clock.rtt_us().unwrap_or(5_000)) {
                 log!("network conditions changed: asking the host for {:.1} Mbit/s", kbps as f64 / 1000.0);
                 link.send(&wire::set_bitrate(kbps));
             }
@@ -1074,6 +1071,16 @@ mod tests {
         assert!(!s.summary().contains("relay"));
         s.relayed = true;
         assert!(s.summary().ends_with("  via relay"));
+    }
+
+    #[test]
+    fn stats_line_counts_held_frames() {
+        let mut s = Stats::default();
+        assert!(!s.summary().contains("held"));
+        s.held = 2;
+        s.duplicate_frags = 7;
+        let line = s.summary();
+        assert!(line.ends_with("  held 2  duplicates 7"), "{line}");
     }
 
     #[test]
