@@ -71,6 +71,9 @@ enum UserEvent {
     /// A new session replaced the last (after a reconnect).
     Session { relayed: bool },
     Ended { exit: Exit, decoded: u64, presented: u64 },
+    /// STOP is set (Ctrl+C or the like, or the frames asked for are in):
+    /// stop as a closed window does.
+    Stop,
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
@@ -228,13 +231,23 @@ pub fn run(args: &Args) -> i32 {
     let event_loop = match builder.build() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("error: cannot start the UI: {e}");
+            crate::headless::err_line(&format!("error: cannot start the UI: {e}"));
             return 1;
         }
     };
+    // A signal then stops the window as closing it does: the same deadline
+    // closes it even if the network thread never reports back. Not joined:
+    // main ends the process with exit() once the event loop returns.
+    let proxy = event_loop.create_proxy();
+    let _ = std::thread::Builder::new().name("stop-watch".into()).spawn(move || {
+        while !crate::headless::STOP.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = proxy.send_event(UserEvent::Stop);
+    });
     let mut app = App { args: args.clone(), proxy: event_loop.create_proxy(), running: None, exit_code: 0 };
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("error: {e}");
+        crate::headless::err_line(&format!("error: {e}"));
         return 1;
     }
     app.exit_code
@@ -582,7 +595,7 @@ impl ApplicationHandler<UserEvent> for App {
                 el.exit();
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                crate::headless::err_line(&format!("error: {e}"));
                 self.exit_code = 1;
                 el.exit();
             }
@@ -632,10 +645,13 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => 1,
                 };
                 if self.exit_code == 0 && wanted.is_some() {
-                    println!("CLIENT OK decoded={decoded} presented={presented}");
+                    crate::headless::out_line(&format!("CLIENT OK decoded={decoded} presented={presented}"));
                 }
                 el.exit();
             }
+            // Runs in full even though STOP is already set: begin_stop
+            // checks only whether a stop is under way.
+            UserEvent::Stop => r.begin_stop(el),
         }
     }
 

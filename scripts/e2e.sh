@@ -127,6 +127,10 @@ done
 grep -q "connected directly at 127.0.0.1:45908" "$LOGS/hangup.client.log" || hangup_failed "the client did not connect"
 CHILD=$(pgrep -P $CLIENT_PID || true)
 [ -n "$CHILD" ] || hangup_failed "no client process under timeout"
+# A client started with hangups ignored keeps them ignored, as nohup asks:
+# under a shell that ignores SIGHUP this case could not pass.
+SIGIGN=$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$CHILD/status")
+[ $(( 0x$SIGIGN & 1 )) = 0 ] || hangup_failed "the client was started with hangups ignored, as under nohup"
 kill -HUP "$CHILD" || hangup_failed "could not send the hangup"
 RC=0
 wait $CLIENT_PID || RC=$?
@@ -139,6 +143,58 @@ grep -qE "client 127\.0\.0\.1:[0-9]+ disconnected: peer quit" "$LOGS/hangup.host
 if grep -qE "client .* timed out" "$LOGS/hangup.host.log"; then hangup_failed "the host timed the client out"; fi
 grep -h -E "connected directly|frames \(|CLIENT OK" "$LOGS/hangup.client.log"
 grep -h "disconnected: " "$LOGS/hangup.host.log"
+
+echo "=== closed output (the client's output goes nowhere any more: Ctrl+C still says goodbye, exit 0)"
+start_host closed-output testdata/testsrc_720p.h264 45909
+"$BIN/hyperspace-client" pair "$(cat "$HOSTCFG/pairing.txt")" --config-dir "$LOGS/closed-output" >/dev/null
+closed_failed() {
+  echo "FAILED: closed output: $1"
+  echo "--- client output, until its reader went"; cat "$LOGS/closed-output.client.log"
+  echo "--- timeout's output"; cat "$LOGS/closed-output.timeout.log"
+  echo "--- host log"; cat "$LOGS/closed-output.host.log"
+  exit 1
+}
+# A terminal that closed, or a pipe whose reader quit: every line the client
+# writes after that fails. Here its stdout and stderr are a pipe, and the
+# reader quits once the session is up. The client's own output is gone, so
+# the host's log tells when it connected. timeout keeps a file of its own:
+# a message of its on the dead pipe would end timeout itself.
+FIFO="$LOGS/closed-output.fifo"
+mkfifo "$FIFO"
+cat "$FIFO" >"$LOGS/closed-output.client.log" &
+READER_PID=$!
+timeout --preserve-status 60 sh -c 'exec "$@" >"$0" 2>&1' "$FIFO" \
+  "$BIN/hyperspace-client" 127.0.0.1:45909 --headless --config-dir "$LOGS/closed-output" \
+  >"$LOGS/closed-output.timeout.log" 2>&1 &
+CLIENT_PID=$!
+for _ in $(seq 100); do
+  grep -qE "client 127\.0\.0\.1:[0-9]+ connected" "$LOGS/closed-output.host.log" && break
+  kill -0 $CLIENT_PID 2>/dev/null || break
+  sleep 0.1
+done
+if ! grep -qE "client 127\.0\.0\.1:[0-9]+ connected" "$LOGS/closed-output.host.log"; then
+  kill $CLIENT_PID 2>/dev/null || true
+  RC=0
+  wait $CLIENT_PID || RC=$?
+  closed_failed "the client did not connect (exit $RC)"
+fi
+# The session starts a moment after the host's line; then the reader quits.
+sleep 0.5
+kill $READER_PID
+wait $READER_PID 2>/dev/null || true
+CHILD=$(pgrep -P $CLIENT_PID || true)
+[ -n "$CHILD" ] || closed_failed "no client process under timeout"
+kill -INT "$CHILD" || closed_failed "the client was gone before Ctrl+C"
+RC=0
+wait $CLIENT_PID || RC=$?
+for _ in $(seq 100); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.1; done
+kill $HOST_PID 2>/dev/null || true
+wait $HOST_PID 2>/dev/null || true
+[ $RC = 0 ] || closed_failed "the client exited with $RC"
+grep -qE "client 127\.0\.0\.1:[0-9]+ disconnected: peer quit" "$LOGS/closed-output.host.log" || closed_failed "no goodbye at the host"
+if grep -qE "client .* timed out" "$LOGS/closed-output.host.log"; then closed_failed "the host timed the client out"; fi
+echo "client exit 0 with no reader for its output"
+grep -h "disconnected: " "$LOGS/closed-output.host.log"
 
 echo "=== wrong-key (a client without the pairing key must get no answer at all)"
 start_host wrong-key testdata/testsrc_720p.h264 45905

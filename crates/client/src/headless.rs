@@ -24,6 +24,20 @@ pub(crate) fn stopped_before_session(frames: Option<u64>) -> i32 {
     i32::from(frames.is_some_and(|m| m > 0))
 }
 
+/// A line on stdout. A closed terminal or a pipe with no reader loses it and
+/// nothing else, as log! does on stderr: println! would panic there, and a
+/// release build aborts on a panic.
+pub(crate) fn out_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// The same on stderr, for the lines that have no timestamp.
+pub(crate) fn err_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 struct Headless {
     codec: Codec,
     frames: u64,
@@ -123,7 +137,7 @@ fn run_client(args: &Args) -> i32 {
         Ok(c) => c,
         Err(e) if e == session::STOPPED => return stopped_before_session(args.frames),
         Err(e) => {
-            eprintln!("error: {e}");
+            err_line(&format!("error: {e}"));
             return 1;
         }
     };
@@ -173,7 +187,7 @@ fn run_client(args: &Args) -> i32 {
     let reached = args.frames.is_none_or(|m| h.frames >= m);
     let clean = matches!(exit, Exit::Local) || (args.frames.is_none() && matches!(exit, Exit::Host(_)));
     if clean && reached && h.bad == 0 && (!args.test_input || !input.has_unacked()) {
-        println!("CLIENT OK");
+        out_line("CLIENT OK");
         0
     } else {
         1
@@ -192,6 +206,8 @@ pub(crate) mod stop_on_signal {
     const SIGHUP: c_int = 1;
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
+    /// The "ignore" disposition, as signal() takes and returns it.
+    const SIG_IGN: usize = 1;
     /// A repeat this soon after the first signal is the same Ctrl+C passed on
     /// twice: `timeout`, for one, sends it to its child and then to its whole
     /// process group. Only a later one ends the client at once.
@@ -254,14 +270,18 @@ pub(crate) mod stop_on_signal {
         }
     }
 
-    /// signal() also replaces an inherited "ignore": a background job's
-    /// SIGINT, and nohup's SIGHUP (a hangup then ends the session with a
-    /// goodbye too). A closing terminal can send SIGHUP twice, from the
-    /// kernel and from the shell: the repeat window covers that as well.
+    /// A hangup ignored on the way in stays ignored: nohup asked for that.
+    /// SIGINT and SIGTERM are handled whatever came in, a background job's
+    /// ignored SIGINT included. A closing terminal can send SIGHUP twice,
+    /// from the kernel and from the shell: the repeat window covers that.
     pub fn install() {
         let handler = on_signal as extern "C" fn(c_int) as usize;
         unsafe {
-            signal(SIGHUP, handler);
+            // Ignore first, then look at what was there: a hangup in that
+            // instant is lost, but one that nohup ignores is never handled.
+            if signal(SIGHUP, SIG_IGN) != SIG_IGN {
+                signal(SIGHUP, handler);
+            }
             signal(SIGINT, handler);
             signal(SIGTERM, handler);
         }
@@ -321,35 +341,49 @@ pub(crate) mod stop_on_signal {
             fn raise(sig: c_int) -> c_int;
         }
 
-        /// Set in the copy of this test binary that the test below starts.
+        /// Set in the copies of this test binary that the tests below start.
         const SIGNAL_CHILD: &str = "HYPERSPACE_SIGNAL_TEST_CHILD";
+        /// The default disposition, as signal() takes it.
+        const SIG_DFL: usize = 0;
 
-        /// The installed handler with real signals. It runs in a child copy
-        /// of this test binary that runs only this test, so the handler never
-        /// replaces Ctrl+C in the test process itself.
+        /// Runs one test of this binary in a child copy of it, with
+        /// SIGNAL_CHILD set to `mode` and SIGHUP's disposition set to `hangup`
+        /// before exec, as a shell or nohup leaves it. Returns the exit code
+        /// and everything the child wrote. The handler is installed in the
+        /// child only: it never replaces Ctrl+C in the test process itself.
+        fn run_as_child(test: &str, mode: &str, hangup: usize) -> (Option<i32>, String) {
+            use std::os::unix::process::CommandExt;
+            // The harness names a test by its path without the crate.
+            let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+            let name = format!("{module}::{test}");
+            let exe = std::env::current_exe().expect("this test binary's path cannot be read");
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["--exact", &name, "--nocapture"]).env(SIGNAL_CHILD, mode);
+            // signal() is async-signal-safe, as pre_exec asks.
+            unsafe {
+                cmd.pre_exec(move || {
+                    signal(SIGHUP, hangup);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().expect("the child test could not be started");
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            (out.status.code(), text)
+        }
+
+        /// The installed handler with real signals, in a child copy of this
+        /// test binary that runs only this test.
         #[test]
         fn real_signals_stop_the_client_and_only_a_late_repeat_ends_it() {
             if std::env::var_os(SIGNAL_CHILD).is_none() {
-                // The harness names a test by its path without the crate.
-                let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
-                let name = format!("{module}::real_signals_stop_the_client_and_only_a_late_repeat_ends_it");
-                let exe = std::env::current_exe().expect("this test binary's path cannot be read");
-                let out = std::process::Command::new(exe)
-                    .args(["--exact", &name, "--nocapture"])
-                    .env(SIGNAL_CHILD, "1")
-                    .output()
-                    .expect("the child test could not be started");
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let test = "real_signals_stop_the_client_and_only_a_late_repeat_ends_it";
+                let (code, text) = run_as_child(test, "1", SIG_DFL);
                 assert!(
                     text.contains("the repeat was ignored"),
                     "the child did not get past the first two signals:\n{text}"
                 );
                 assert!(!text.contains("STILL ALIVE"), "the late repeat did not end the child:\n{text}");
-                assert_eq!(out.status.code(), Some(130), "the child's exit:\n{text}");
+                assert_eq!(code, Some(130), "the child's exit:\n{text}");
                 return;
             }
             install();
@@ -363,6 +397,38 @@ pub(crate) mod stop_on_signal {
             std::thread::sleep(Duration::from_millis(700));
             unsafe { raise(SIGINT) };
             println!("STILL ALIVE");
+        }
+
+        /// A hangup stops the client as Ctrl+C does, unless it came in
+        /// ignored (nohup): then it stays ignored, and Ctrl+C still works.
+        #[test]
+        fn a_hangup_stops_the_client_unless_nohup_ignored_it() {
+            const NAME: &str = "a_hangup_stops_the_client_unless_nohup_ignored_it";
+            match std::env::var(SIGNAL_CHILD).as_deref() {
+                Err(_) => {
+                    let (code, text) = run_as_child(NAME, "default", SIG_DFL);
+                    assert!(text.contains("the hangup set STOP"), "a default SIGHUP:\n{text}");
+                    assert_eq!(code, Some(0), "a default SIGHUP:\n{text}");
+                    let (code, text) = run_as_child(NAME, "ignored", SIG_IGN);
+                    assert!(text.contains("the hangup stayed ignored"), "an ignored SIGHUP:\n{text}");
+                    assert_eq!(code, Some(0), "an ignored SIGHUP:\n{text}");
+                }
+                Ok("default") => {
+                    install();
+                    assert_eq!(unsafe { raise(SIGHUP) }, 0);
+                    assert!(STOP.load(Ordering::Relaxed), "SIGHUP did not set STOP");
+                    eprintln!("the hangup set STOP");
+                }
+                Ok("ignored") => {
+                    install();
+                    assert_eq!(unsafe { raise(SIGHUP) }, 0);
+                    assert!(!STOP.load(Ordering::Relaxed), "an ignored SIGHUP set STOP");
+                    assert_eq!(unsafe { raise(SIGINT) }, 0);
+                    assert!(STOP.load(Ordering::Relaxed), "SIGINT did not set STOP");
+                    eprintln!("the hangup stayed ignored");
+                }
+                Ok(other) => panic!("unknown child mode {other}"),
+            }
         }
     }
 }
