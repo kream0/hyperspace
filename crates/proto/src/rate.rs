@@ -10,7 +10,9 @@
 //! the held frame with its old capture stamp, and the re-sent one follows a
 //! few ms behind. The held frame looks 100 ms late, as if it had queued,
 //! although the path is idle: its delay sample is corrected (see
-//! `held_sample`) so that a few frames a second do not cut the bitrate.
+//! `held_sample`) so that a few frames a second do not cut the bitrate. Only
+//! frames captured about one nudge apart can be corrected, so a burst after a
+//! stall, or a queue, is measured as before at any other frame rate.
 
 /// What the receiver observed during one interval (about a second).
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,6 +37,20 @@ pub struct Sample {
 /// How much shorter than the gap to the next capture a frame's excess delay
 /// may be, for the frame to count as held.
 const HELD_SLACK_US: u64 = 10_000;
+
+/// The capture gaps, on the host clock, between a held frame and the nudge
+/// that released it. They mirror the host's fixed nudge period, which no
+/// message carries: 100 ms since v0.1.0 (the same at v0.3.0 and v0.3.1). The
+/// host re-sends its last image once more than 100 ms have passed since it
+/// last submitted one, checking at least every 4 ms. The held frame was
+/// stamped when it was captured, before that submit, so the gap is above
+/// 100 ms; 5 ms below that is margin. Above: up to 4 ms of polling, up to one
+/// frame slot (16.7 ms at 60 fps) if the held frame had to wait for its turn,
+/// and a few ms to convert and submit it, about 121 ms in all, plus margin.
+/// A host with another period, or a frame that waited a slower slot, is
+/// measured raw, as before.
+const NUDGE_GAP_MIN_US: u64 = 95_000;
+const NUDGE_GAP_MAX_US: u64 = 130_000;
 
 /// One interval's delay samples, fed frame by frame.
 #[derive(Debug, Default)]
@@ -194,15 +210,16 @@ impl RateControl {
 /// (its capture stamp on the host clock and its arrival): None if `prev`
 /// does not look held.
 ///
-/// Held: the two frames arrived within a quarter of the time between their
-/// captures, and `prev` waited, beyond the base, at least about that long.
-/// Its sample is then one capture gap shorter, never below the base. A queue
-/// that grows or stands lets frames out no closer together than they were
-/// captured, so it is still measured raw. A queue that empties four times
-/// faster than frames come, like a burst after a stall, does look held, and
-/// each of its frames counts one gap less.
+/// Held: the two were captured about one nudge apart (`NUDGE_GAP_MIN_US`
+/// to `NUDGE_GAP_MAX_US`), they arrived within a quarter of that, and `prev`
+/// waited, beyond the base, at least about that long. Its sample is then one
+/// capture gap shorter, never below the base. A queue that grows or stands
+/// lets frames out no closer together than they were captured, so it is
+/// still measured raw. A queue that empties four times faster than frames
+/// come, like a burst after a stall, looks held only from a sender at about
+/// 10 fps, whose frames are a nudge apart: each of them counts one gap less.
 fn held_sample(prev: &Pending, ts_us: u64, rx_us: u64, base_us: u64) -> Option<u64> {
-    let gap = ts_us.checked_sub(prev.ts_us).filter(|&g| g > 0)?;
+    let gap = ts_us.checked_sub(prev.ts_us).filter(|g| (NUDGE_GAP_MIN_US..=NUDGE_GAP_MAX_US).contains(g))?;
     let apart = rx_us.saturating_sub(prev.rx_us);
     let excess = prev.raw_us.saturating_sub(base_us);
     (apart.saturating_mul(4) <= gap && excess.saturating_add(HELD_SLACK_US) >= gap)
@@ -357,9 +374,9 @@ mod tests {
 
     /// A still screen whose only change is a caret blinking every 530 ms, on
     /// an encoder that holds each frame until its next input: a second change
-    /// `x` ms after the blink (`extras`: blink, x), or else the host's nudge
-    /// 100 ms after the last submit, whose frame follows the released one by
-    /// 1.5-3.5 ms. Encoding takes 2-4.5 ms.
+    /// `x` ms after the blink (`extras`: blink, x), or else the host's nudge,
+    /// stamped 100 ms after the last submit plus 0.3-4 ms of polling, whose
+    /// frame follows the released one by 1.5-3.5 ms. Encoding takes 2-4.5 ms.
     fn still_screen(seconds: u64, extras: &[(u64, u64)]) -> Vec<F> {
         let mut sends = Vec::new(); // (capture, on the wire)
         let (mut blink, mut t) = (0u64, 50_000u64);
@@ -371,7 +388,7 @@ mod tests {
                 held = t + x * 1_000;
                 sends.push((t, held + enc));
             }
-            let nudge = held + 100_000;
+            let nudge = held + 100_000 + 300 + blink * 1_723 % 3_700;
             sends.push((held, nudge + enc));
             sends.push((nudge, nudge + enc + 1_500 + blink * 31 % 2_000));
             blink += 1;
@@ -383,8 +400,9 @@ mod tests {
     /// Second changes within 100 ms of a blink, by blink. The one a second
     /// change releases is not recognised as held (the change that releases it
     /// is held in turn, so the two do not arrive together): it counts x ms
-    /// of delay. From x = 80 ms, an interval holding only that blink's three
-    /// frames cuts once.
+    /// of delay. From about x = 75 ms, an interval holding only that blink's
+    /// three frames may cut once (see
+    /// `a_second_change_late_after_a_blink_cuts_at_most_once`).
     const EXTRAS: [(u64, u64); 4] = [(5, 20), (17, 40), (30, 55), (44, 70)];
 
     #[test]
@@ -397,7 +415,7 @@ mod tests {
             let mean = c2w.iter().sum::<u64>() as f64 / c2w.len() as f64 / 1_000.0;
             let max = *c2w.iter().max().unwrap() as f64 / 1_000.0;
             assert!(
-                (2.6..=4.8).contains(&fps) && (25.0..=75.0).contains(&mean) && (100.0..=105.0).contains(&max),
+                (2.6..=4.8).contains(&fps) && (25.0..=75.0).contains(&mean) && (100.0..=110.0).contains(&max),
                 "{w}: {fps} fps, capture to wire {mean} ms on average, {max} ms at most"
             );
         }
@@ -426,6 +444,61 @@ mod tests {
         assert_eq!((s.frames, s.delay_avg_us, s.delay_min_us), (3, Some(44_000), Some(5_000)));
     }
 
+    #[test]
+    fn a_second_change_late_after_a_blink_cuts_at_most_once() {
+        // Four blinks, 6-7 s apart, each followed by a second change x ms
+        // later: the blink counts x ms raw. That may cut, once per change,
+        // and the bitrate is back within 5 intervals: two clean ones, then
+        // three raises of 10 % from a cut of 25 %.
+        let blinks = [5u64, 17, 30, 44];
+        for x in [75, 80, 85, 90, 95] {
+            let extras = blinks.map(|b| (b, x));
+            let trace = still_screen(30, &extras);
+            let mut cuts_seen = 0;
+            for phase in (0..1_000_000).step_by(25_000) {
+                let ends = ends(30, phase);
+                // The interval where each blink's sample resolves: when the
+                // second change arrives.
+                let resolves: Vec<usize> = blinks
+                    .iter()
+                    .map(|b| {
+                        let i = trace.iter().position(|f| f.cap == 50_000 + b * 530_000).unwrap();
+                        ends.iter().position(|&e| trace[i + 1].rx < e).unwrap()
+                    })
+                    .collect();
+                let r = run(&trace, &ends, 100, 17_600, 17_600, &[]);
+                let mut prev = 17_600;
+                for (k, &kbps) in r.new_kbps.iter().enumerate() {
+                    if kbps < prev {
+                        cuts_seen += 1;
+                        assert!(resolves.contains(&k), "x {x}, phase {phase}: cut at {k}, blinks resolve at {resolves:?}");
+                        assert!(r.new_kbps[k + 5] >= prev, "x {x}, phase {phase}: {:?}", r.new_kbps);
+                    }
+                    prev = kbps;
+                }
+                assert_eq!(r.new_kbps.last(), Some(&17_600), "x {x}, phase {phase}");
+            }
+            if x >= 80 {
+                assert!(cuts_seen > 0, "x {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_capture_gap_near_the_nudge_counts_as_held() {
+        // A 5 ms path. Frame 2 waits exactly one gap more, and the next one
+        // arrives 2 ms after it. 121 ms: a frame that waited a 60 fps slot,
+        // and 4 ms of polling.
+        let cases = [(50_000, 0), (94_999, 0), (95_000, 1), (100_000, 1), (121_000, 1), (130_000, 1), (130_001, 0), (200_000, 0)];
+        for (gap, held) in cases {
+            let mut rc = RateControl::new(17_600, 17_600);
+            rc.frame(1, HOST_AHEAD, Some(0), 5_000);
+            rc.frame(2, HOST_AHEAD + 50_000, Some(50_000), 55_000 + gap);
+            rc.frame(3, HOST_AHEAD + 50_000 + gap, Some(50_000 + gap), 57_000 + gap);
+            assert_eq!(rc.held(), held, "gap {gap}");
+        }
+    }
+
     /// Frames `latency` (+ 0-2 ms) after their capture, `gap(i)` apart.
     fn steady(n: u32, latency: u64, gap: impl Fn(u32) -> u64) -> Vec<F> {
         let mut cap = 0;
@@ -446,7 +519,11 @@ mod tests {
         let lan = steady(3_000, 20_000, |i| if i % 5 == 3 { 40_000 } else { 16_667 });
         // Through the relay: 60 ms, frames 37-71 ms apart.
         let relay = steady(3_000, 60_000, |i| 37_000 + i as u64 * 13_337 % 34_000);
-        for (trace, rtt) in [(lan, 2_000), (relay, 40_000)] {
+        // 10 fps, frames a nudge apart, on both paths: arriving as far apart
+        // as they were captured, they are not held.
+        let ten_lan = steady(400, 20_000, |_| 100_000);
+        let ten_relay = steady(400, 60_000, |_| 100_000);
+        for (trace, rtt) in [(lan, 2_000), (relay, 40_000), (ten_lan, 2_000), (ten_relay, 40_000)] {
             let r = run(&trace, &ends(30, 0), rtt, 8_000, 30_000, &loss);
             assert_eq!(r.new_req, r.old_req, "rtt {rtt}");
             assert_eq!(r.new_kbps, r.old_kbps, "rtt {rtt}");
@@ -575,27 +652,68 @@ mod tests {
         assert_eq!(rc.current_kbps(), 17_600);
     }
 
+    /// Frames `gap` apart, 60 ms after their capture, through a relay that
+    /// holds everything from 2.1 s for `stall`, then delivers it 1 ms apart.
+    fn stalled(gap: u64, stall: u64, n: u32) -> Vec<F> {
+        (0..n)
+            .map(|i| {
+                let cap = i as u64 * gap;
+                let mut wire = cap + 60_000;
+                if (2_100_000..2_100_000 + stall).contains(&wire) {
+                    wire = 2_100_000 + stall + (wire - 2_100_000) / gap * 1_000;
+                }
+                F { id: i, cap, rx: wire }
+            })
+            .collect()
+    }
+
+    /// For each phase, the first cut through the raw mean and through the
+    /// per-frame feed, rtt 40 ms (an 80 ms limit).
+    fn stall_cuts(gap: u64, stall: u64, n: u32) -> Vec<(Option<usize>, Option<usize>, u64)> {
+        [0, 333_000, 666_000]
+            .iter()
+            .map(|&phase| {
+                let r = run(&stalled(gap, stall, n), &ends(12, phase), 40_000, 17_600, 17_600, &[]);
+                (first_cut(&r.old_kbps, 17_600), first_cut(&r.new_kbps, 17_600), r.held.iter().sum())
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_relay_stall_cuts_from_one_gap_longer_than_before() {
-        // 20 fps at 60 ms through the relay, rtt 40 ms (an 80 ms limit). From
-        // 2.1 s the relay holds everything for `stall`, then delivers it 1 ms
-        // apart. Burst frames look held, so each counts 50 ms less: a stall
-        // must last about one gap longer to cut. 300 ms never cut.
-        let cases = [(300_000, None, None), (400_000, Some(2), None), (450_000, Some(2), Some(2)), (600_000, Some(2), Some(2))];
-        for (stall, old, new) in cases {
-            let trace: Vec<F> = (0..400)
-                .map(|i: u32| {
-                    let cap = i as u64 * 50_000;
-                    let mut wire = cap + 60_000;
-                    if (2_100_000..2_100_000 + stall).contains(&wire) {
-                        wire = 2_100_000 + stall + (wire - 2_100_000) / 50_000 * 1_000;
-                    }
-                    F { id: i, cap, rx: wire }
-                })
-                .collect();
-            let r = run(&trace, &ends(12, 0), 40_000, 17_600, 17_600, &[]);
-            assert_eq!(first_cut(&r.old_kbps, 17_600), old, "stall {stall}");
-            assert_eq!(first_cut(&r.new_kbps, 17_600), new, "stall {stall}: {:?}", r.samples);
+    fn a_relay_stall_cuts_as_before() {
+        // 20 fps: the burst's frames are captured 50 ms apart, not a nudge
+        // apart, so none counts as held and every decision is the old one.
+        for stall in [300_000, 400_000, 450_000, 500_000, 600_000] {
+            for (k, (old, new, held)) in stall_cuts(50_000, stall, 400).into_iter().enumerate() {
+                assert_eq!((new, held), (old, 0), "stall {stall}, phase {k}");
+                match stall {
+                    300_000 => assert_eq!(old, None, "phase {k}"),
+                    600_000 => assert_eq!(old, Some(2), "phase {k}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_relay_stall_at_10_fps_cuts_later() {
+        // At 10 fps a burst's frames are a nudge apart, look held and count
+        // 100 ms less each: from 450 ms to 600 ms of stall, some phases no
+        // longer cut; from 650 ms on, all cut as before; never earlier.
+        let table: [(u64, [Option<usize>; 3], [Option<usize>; 3]); 7] = [
+            (300_000, [None, None, None], [None, None, None]),
+            (400_000, [None, None, None], [None, None, None]),
+            (450_000, [Some(2), Some(2), Some(1)], [None, None, None]),
+            (500_000, [Some(2), Some(2), Some(1)], [Some(2), None, Some(1)]),
+            (600_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), None]),
+            (650_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
+            (800_000, [Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
+        ];
+        for (stall, old, new) in table {
+            let got = stall_cuts(100_000, stall, 200);
+            assert_eq!(got.iter().map(|c| c.0).collect::<Vec<_>>(), old, "stall {stall}: {got:?}");
+            assert_eq!(got.iter().map(|c| c.1).collect::<Vec<_>>(), new, "stall {stall}: {got:?}");
+            assert!(got.iter().all(|c| c.2 > 0), "stall {stall}: {got:?}");
         }
     }
 }
