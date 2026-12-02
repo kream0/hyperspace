@@ -175,30 +175,128 @@ fn run_client(args: &Args) -> i32 {
 #[cfg(unix)]
 mod stop_on_signal {
     use super::STOP;
-    use std::sync::atomic::Ordering;
+    use std::os::raw::{c_int, c_long};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    /// A repeat this soon after the first signal is the same Ctrl+C passed on
+    /// twice: `timeout`, for one, sends it to its child and then to its whole
+    /// process group. Only a later one ends the client at once.
+    const REPEAT_WINDOW_NS: u64 = 500_000_000;
+    /// FIRST_SIGNAL before any signal.
+    const NONE: u64 = u64::MAX;
 
-    extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-        fn _exit(status: i32) -> !;
+    // <linux/time.h>: the same on every architecture.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CLOCK_MONOTONIC: c_int = 1;
+    // <_time.h> in Apple's Libc: an int-sized enum.
+    #[cfg(target_vendor = "apple")]
+    const CLOCK_MONOTONIC: c_int = 6;
+
+    /// struct timespec on 64-bit Linux and on macOS: two longs.
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: c_long,
+        tv_nsec: c_long,
     }
 
-    /// Only async-signal-safe work here: one atomic swap, or _exit.
-    extern "C" fn on_signal(sig: i32) {
-        // A second Ctrl+C ends the client at once, goodbye or not.
-        if STOP.swap(true, Ordering::Relaxed) {
+    extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn _exit(status: c_int) -> !;
+        fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
+    }
+
+    /// When the first stop signal came, on the monotonic clock (NONE before).
+    static FIRST_SIGNAL: AtomicU64 = AtomicU64::new(NONE);
+
+    /// The monotonic clock in nanoseconds, or None if it cannot be read.
+    /// clock_gettime is async-signal-safe.
+    fn monotonic_ns() -> Option<u64> {
+        let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+        if rc != 0 || ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+            return None;
+        }
+        Some((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64))
+    }
+
+    /// Whether a stop signal that came at `now` ends the process at once.
+    /// The first one records its time and does not; a repeat does from
+    /// REPEAT_WINDOW_NS after the first one on. A clock that cannot be read
+    /// counts as long ago, so a repeat then ends it, as before.
+    fn ends_now(first: &AtomicU64, now: Option<u64>) -> bool {
+        match first.compare_exchange(NONE, now.unwrap_or(0), Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => false,
+            Err(at) => now.is_none_or(|now| now.saturating_sub(at) >= REPEAT_WINDOW_NS),
+        }
+    }
+
+    /// Only async-signal-safe work here: atomics, the clock, or _exit.
+    extern "C" fn on_signal(sig: c_int) {
+        STOP.store(true, Ordering::Relaxed);
+        // A second Ctrl+C, at least REPEAT_WINDOW_NS after the first, ends
+        // the client at once, goodbye or not.
+        if ends_now(&FIRST_SIGNAL, monotonic_ns()) {
             unsafe { _exit(128 + sig) }
         }
     }
 
     /// signal() also replaces an inherited "ignore" (a background job's SIGINT).
     pub fn install() {
-        let handler = on_signal as extern "C" fn(i32) as usize;
+        let handler = on_signal as extern "C" fn(c_int) as usize;
         unsafe {
             signal(SIGINT, handler);
             signal(SIGTERM, handler);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        /// The clock id and the timespec layout are right for this OS: the
+        /// call succeeds and moves as Instant does.
+        #[test]
+        fn the_monotonic_clock_reads_and_moves_with_instant() {
+            let start = Instant::now();
+            let a = monotonic_ns().expect("the monotonic clock cannot be read");
+            std::thread::sleep(Duration::from_millis(50));
+            let b = monotonic_ns().expect("the monotonic clock cannot be read");
+            let outer = start.elapsed().as_nanos() as u64;
+            let moved = b.saturating_sub(a);
+            assert!(
+                (40_000_000..=outer + 50_000_000).contains(&moved),
+                "{moved} ns on the clock, {outer} ns by Instant"
+            );
+        }
+
+        #[test]
+        fn a_repeat_within_half_a_second_of_the_first_signal_is_ignored() {
+            const T: u64 = 7_000_000_000;
+            let first = AtomicU64::new(NONE);
+            // The first: stop and say goodbye.
+            assert!(!ends_now(&first, Some(T)));
+            assert_eq!(first.load(Ordering::Relaxed), T);
+            // timeout's second copy, microseconds later, and anything up to 500 ms.
+            assert!(!ends_now(&first, Some(T + 20_000)));
+            assert!(!ends_now(&first, Some(T + 499_999_999)));
+            // A clock that went back.
+            assert!(!ends_now(&first, Some(T - 1)));
+            // A second Ctrl+C, counted from the first signal, not the last.
+            assert!(ends_now(&first, Some(T + 500_000_000)));
+            assert!(ends_now(&first, Some(T + 3_000_000_000)));
+            assert_eq!(first.load(Ordering::Relaxed), T);
+            // A repeat with no clock ends the client, as before.
+            assert!(ends_now(&first, None));
+        }
+
+        #[test]
+        fn without_a_clock_at_the_first_signal_a_repeat_ends_the_client() {
+            let first = AtomicU64::new(NONE);
+            assert!(!ends_now(&first, None));
+            assert!(ends_now(&first, Some(7_000_000_000)));
         }
     }
 }

@@ -68,9 +68,11 @@ interrupted_failed() {
   echo "--- host log"; cat "$LOGS/interrupted.host.log"
   exit 1
 }
-# timeout only bounds the run; the signal goes to the client itself, once.
-# (timeout passes a signal on twice, to its child and to its process group,
-# and a second Ctrl+C ends the client at once, without a goodbye.)
+# The signal goes to timeout, as a terminal's Ctrl+C reaches a wrapper.
+# timeout passes it on twice, to its child and then to its process group,
+# so the client can get the same Ctrl+C twice, under a millisecond apart
+# (or once, when the two copies merge): it must take the second for the
+# first, and still say goodbye.
 timeout --preserve-status 60 "$BIN/hyperspace-client" 127.0.0.1:45907 --headless --config-dir "$LOGS/interrupted" \
   >"$LOGS/interrupted.client.log" 2>&1 &
 CLIENT_PID=$!
@@ -80,9 +82,7 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 grep -q "connected directly at 127.0.0.1:45907" "$LOGS/interrupted.client.log" || interrupted_failed "the client did not connect"
-CHILD=$(pgrep -P $CLIENT_PID || true)
-[ -n "$CHILD" ] || interrupted_failed "no client process under timeout"
-kill -INT "$CHILD" || interrupted_failed "the client was gone before Ctrl+C"
+kill -INT $CLIENT_PID || interrupted_failed "the client was gone before Ctrl+C"
 RC=0
 wait $CLIENT_PID || RC=$?
 # The host (--once) ends with the session: at once after a goodbye, after
