@@ -243,13 +243,29 @@ impl RateControl {
 /// Held: the two were captured about one nudge apart (`NUDGE_GAP_MIN_US`
 /// to `NUDGE_GAP_MAX_US`), they arrived within a quarter of that, and `prev`
 /// waited, beyond the base, at least about that long. Its sample is then one
-/// capture gap shorter, never below the base. A queue that grows or stands
-/// lets frames out no closer together than they were captured, so it is
-/// still measured raw. A queue that empties four times faster than frames
-/// come, like a burst after a stall, looks held only from a sender at about
-/// 10 fps, whose frames are a nudge apart: each of them counts one gap less.
-/// A frame that arrived after the next one (lost whole, then repaired) is
-/// measured raw: what it waited was the repair.
+/// capture gap shorter, never below the base. A frame that arrived after the
+/// next one (lost whole, then repaired) is measured raw: what it waited was
+/// the repair. A queue that grows or stands lets frames out no closer
+/// together than they were captured, so it is still measured raw. A queue
+/// that empties four times faster than frames come, like a burst after a
+/// stall, looks held only from a sender at about 10 fps, whose frames are a
+/// nudge apart: each of them counts one gap less.
+///
+/// Two other cases cut where the old mean did not, both because a frame's
+/// sample counts when its successor arrives. Modelled only, at a round trip
+/// of 0.1 ms (a queue limit of 25 ms), one cut to 3/4 each:
+/// - A busy interval whose last frame is D ms later than the others and
+///   arrives in the last 130 ms before the close, with little motion after
+///   it. That frame counts in the next interval, beside few others, where
+///   the old mean spread D over the whole interval. It cuts once D exceeds
+///   the limit times that interval's samples: above 50 ms with one frame
+///   after it, above 75 ms with two.
+/// - A sparse interval whose only resolved sample is a high early one,
+///   because its low last frame is still pending at the close. It cuts once
+///   that sample is more than 25 ms beyond the base; the old mean, which
+///   counted the low frame too, cut only beyond 50 ms.
+///
+/// No cheap rule found removes either without creating another case.
 fn held_sample(prev: &Pending, ts_us: u64, rx_us: u64, base_us: u64) -> Option<u64> {
     let gap = ts_us.checked_sub(prev.ts_us).filter(|g| (NUDGE_GAP_MIN_US..=NUDGE_GAP_MAX_US).contains(g))?;
     let apart = rx_us.checked_sub(prev.rx_us)?;
@@ -436,9 +452,11 @@ mod tests {
     /// Second changes within 100 ms of a blink, by blink. The one a second
     /// change releases is not recognised as held (the change that releases it
     /// is held in turn, so the two do not arrive together): it counts x ms
-    /// of delay. Close to the nudge, at x = 100 ms, an interval holding that
-    /// blink may cut once (see
-    /// `a_second_change_late_after_a_blink_cuts_at_most_once`).
+    /// of delay. Whether that cuts depends on how many short delays share its
+    /// interval. With a blink every 530 ms, as here, the first cuts come at
+    /// about 98 ms (see `a_second_change_late_after_a_blink_cuts_at_most_once`).
+    /// A pair of changes seconds away from any other frame has fewer short
+    /// delays beside it, and can cut from about 52 ms, as the raw mean did.
     const EXTRAS: [(u64, u64); 4] = [(5, 20), (17, 40), (30, 55), (44, 70)];
 
     #[test]
@@ -482,15 +500,17 @@ mod tests {
 
     #[test]
     fn a_second_change_late_after_a_blink_cuts_at_most_once() {
-        // Four blinks, 6-7 s apart, each followed by a second change x ms
-        // later: the blink counts x ms raw. The nudge's frame that follows
-        // counts in the same interval, unless it arrives in the interval's
-        // last 130 ms (see `end_interval`): up to 95 ms, no phase cuts. At
-        // 100 ms, 22 of the 40 phases cut, 25 times in all. A cut comes where
-        // a blink resolves, once per change at most, and the bitrate is back
-        // within 5 intervals: two clean ones, then three raises of 10 % from
-        // a cut of 25 %. At 100 ms the second change still comes before the
-        // nudge, which waits at least 0.3 ms more.
+        // Four of the caret's blinks, 6-7 s apart, each followed by a second
+        // change x ms later: the blink counts x ms raw, beside the short
+        // delays of the frames around it, the neighbouring blinks' included.
+        // On this trace no phase cuts up to 95 ms; at 100 ms, 22 of the 40
+        // phases cut, 25 times in all. Those counts are this trace's only: a
+        // pair of changes far from any other frame has fewer short delays
+        // beside it (see `EXTRAS`). A cut comes where a blink resolves, once
+        // per change at most, and the bitrate is back within 5 intervals: two
+        // clean ones, then three raises of 10 % from a cut of 25 %. At 100 ms
+        // the second change still comes before the nudge, which waits at
+        // least 0.3 ms more.
         let blinks = [5u64, 17, 30, 44];
         for (x, cuts) in [(75, 0), (80, 0), (85, 0), (90, 0), (95, 0), (100, 25)] {
             let extras = blinks.map(|b| (b, x));
