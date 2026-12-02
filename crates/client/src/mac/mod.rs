@@ -71,14 +71,15 @@ enum UserEvent {
     /// A new session replaced the last (after a reconnect).
     Session { relayed: bool },
     Ended { exit: Exit, decoded: u64, presented: u64 },
-    /// STOP is set (Ctrl+C or the like, or the frames asked for are in):
-    /// stop as a closed window does.
+    /// A stop signal came (Ctrl+C, a stop signal or a hangup): stop as a
+    /// closed window does. The frames asked for arriving does not send it:
+    /// that session ends on its own.
     Stop,
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
-/// Not seen in full screen, where the title bar is hidden: the client log
-/// says it there.
+/// Not seen in full screen, where the title bar is mostly out of view: the
+/// client log says it there.
 const INPUT_BLOCKED_NOTICE: &str = " - the PC is refusing the mouse and keyboard (a window there runs as administrator)";
 
 /// The window title, before any statistics: they follow it, so a notice
@@ -220,8 +221,8 @@ struct App {
 pub fn run(args: &Args) -> i32 {
     // Ctrl+C, a stop signal or a hangup in the terminal that started the
     // window: the network thread says goodbye to the host, then reports the
-    // end as it does after a quit. The handler only sets STOP: it never
-    // touches the window or AppKit.
+    // end as it does after a quit. The handler only sets two flags (STOP and
+    // SIGNALLED): it never touches the window or AppKit.
     crate::headless::stop_on_signal::install();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // No default menu: its Cmd+Q / Cmd+H / Cmd+W shortcuts belong to the remote machine.
@@ -236,11 +237,13 @@ pub fn run(args: &Args) -> i32 {
         }
     };
     // A signal then stops the window as closing it does: the same deadline
-    // closes it even if the network thread never reports back. Not joined:
+    // closes it even if the network thread never reports back. It waits for
+    // SIGNALLED, not STOP: the frames asked for set STOP too, and that run
+    // ends when the session reports its end, with no deadline. Not joined:
     // main ends the process with exit() once the event loop returns.
     let proxy = event_loop.create_proxy();
     let _ = std::thread::Builder::new().name("stop-watch".into()).spawn(move || {
-        while !crate::headless::STOP.load(Ordering::Relaxed) {
+        while !crate::headless::stop_on_signal::SIGNALLED.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(25));
         }
         let _ = proxy.send_event(UserEvent::Stop);

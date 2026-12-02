@@ -200,7 +200,7 @@ fn run_client(args: &Args) -> i32 {
 pub(crate) mod stop_on_signal {
     use super::STOP;
     use std::os::raw::{c_int, c_long};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     // The same numbers on Linux and macOS.
     const SIGHUP: c_int = 1;
@@ -238,6 +238,12 @@ pub(crate) mod stop_on_signal {
     /// When the first stop signal came, on the monotonic clock (NONE before).
     static FIRST_SIGNAL: AtomicU64 = AtomicU64::new(NONE);
 
+    /// Set by a stop signal only, just before STOP. The Mac window waits on
+    /// it to close as a closed window does, deadline included. The frames
+    /// asked for set STOP alone: that run ends when the session reports its
+    /// end, with no deadline.
+    pub static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
     /// The monotonic clock in nanoseconds, or None if it cannot be read.
     /// clock_gettime is async-signal-safe.
     fn monotonic_ns() -> Option<u64> {
@@ -262,6 +268,7 @@ pub(crate) mod stop_on_signal {
 
     /// Only async-signal-safe work here: atomics, the clock, or _exit.
     extern "C" fn on_signal(sig: c_int) {
+        SIGNALLED.store(true, Ordering::Relaxed);
         STOP.store(true, Ordering::Relaxed);
         // A second Ctrl+C, at least REPEAT_WINDOW_NS after the first, ends
         // the client at once, goodbye or not.
@@ -417,18 +424,43 @@ pub(crate) mod stop_on_signal {
                     install();
                     assert_eq!(unsafe { raise(SIGHUP) }, 0);
                     assert!(STOP.load(Ordering::Relaxed), "SIGHUP did not set STOP");
+                    assert!(SIGNALLED.load(Ordering::Relaxed), "SIGHUP did not set SIGNALLED");
                     eprintln!("the hangup set STOP");
                 }
                 Ok("ignored") => {
                     install();
                     assert_eq!(unsafe { raise(SIGHUP) }, 0);
                     assert!(!STOP.load(Ordering::Relaxed), "an ignored SIGHUP set STOP");
+                    assert!(!SIGNALLED.load(Ordering::Relaxed), "an ignored SIGHUP set SIGNALLED");
                     assert_eq!(unsafe { raise(SIGINT) }, 0);
                     assert!(STOP.load(Ordering::Relaxed), "SIGINT did not set STOP");
+                    assert!(SIGNALLED.load(Ordering::Relaxed), "SIGINT did not set SIGNALLED");
                     eprintln!("the hangup stayed ignored");
                 }
                 Ok(other) => panic!("unknown child mode {other}"),
             }
+        }
+
+        /// The frames asked for set STOP alone, so the Mac window lets that
+        /// session end on its own; a signal sets SIGNALLED as well, so the
+        /// window closes as a closed window does.
+        #[test]
+        fn only_a_signal_marks_the_stop_as_signalled() {
+            const NAME: &str = "only_a_signal_marks_the_stop_as_signalled";
+            if std::env::var_os(SIGNAL_CHILD).is_none() {
+                let (code, text) = run_as_child(NAME, "1", SIG_DFL);
+                assert!(text.contains("only the signal set SIGNALLED"), "the child:\n{text}");
+                assert_eq!(code, Some(0), "the child's exit:\n{text}");
+                return;
+            }
+            install();
+            assert!(!SIGNALLED.load(Ordering::Relaxed), "SIGNALLED set before any signal");
+            // As the client does once the frames asked for are in.
+            STOP.store(true, Ordering::Relaxed);
+            assert!(!SIGNALLED.load(Ordering::Relaxed), "STOP alone set SIGNALLED");
+            assert_eq!(unsafe { raise(SIGINT) }, 0);
+            assert!(SIGNALLED.load(Ordering::Relaxed), "SIGINT did not set SIGNALLED");
+            eprintln!("only the signal set SIGNALLED");
         }
     }
 }

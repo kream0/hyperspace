@@ -129,7 +129,8 @@ CHILD=$(pgrep -P $CLIENT_PID || true)
 [ -n "$CHILD" ] || hangup_failed "no client process under timeout"
 # A client started with hangups ignored keeps them ignored, as nohup asks:
 # under a shell that ignores SIGHUP this case could not pass.
-SIGIGN=$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$CHILD/status")
+SIGIGN=$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$CHILD/status" 2>/dev/null || true)
+[ -n "$SIGIGN" ] || hangup_failed "the client was gone before the hangup"
 [ $(( 0x$SIGIGN & 1 )) = 0 ] || hangup_failed "the client was started with hangups ignored, as under nohup"
 kill -HUP "$CHILD" || hangup_failed "could not send the hangup"
 RC=0
@@ -180,7 +181,7 @@ if ! grep -qE "client 127\.0\.0\.1:[0-9]+ connected" "$LOGS/closed-output.host.l
 fi
 # The session starts a moment after the host's line; then the reader quits.
 sleep 0.5
-kill $READER_PID
+kill $READER_PID 2>/dev/null || true
 wait $READER_PID 2>/dev/null || true
 CHILD=$(pgrep -P $CLIENT_PID || true)
 [ -n "$CHILD" ] || closed_failed "no client process under timeout"
