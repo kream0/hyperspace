@@ -68,11 +68,15 @@ interrupted_failed() {
   echo "--- host log"; cat "$LOGS/interrupted.host.log"
   exit 1
 }
-# The signal goes to timeout, as a terminal's Ctrl+C reaches a wrapper.
-# timeout passes it on twice, to its child and then to its process group,
-# so the client can get the same Ctrl+C twice, under a millisecond apart
-# (or once, when the two copies merge): it must take the second for the
-# first, and still say goodbye.
+# A wrapper such as timeout passes a Ctrl+C on twice, to its child and then
+# to its process group, so the client can get it twice, under a millisecond
+# apart: it must take the second for the first, and still say goodbye.
+# Here timeout only bounds the run. The client itself gets SIGINT and SIGTERM
+# while it is stopped, so both arrive together when it goes on: two different
+# signals never merge, and a stopped client cannot quit between the two.
+# Neither goes to timeout: some builds of it then exit 128+signal, whatever
+# the client's own exit status was.
+timeout --version | sed -n 1p
 timeout --preserve-status 60 "$BIN/hyperspace-client" 127.0.0.1:45907 --headless --config-dir "$LOGS/interrupted" \
   >"$LOGS/interrupted.client.log" 2>&1 &
 CLIENT_PID=$!
@@ -82,7 +86,12 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 grep -q "connected directly at 127.0.0.1:45907" "$LOGS/interrupted.client.log" || interrupted_failed "the client did not connect"
-kill -INT $CLIENT_PID || interrupted_failed "the client was gone before Ctrl+C"
+CHILD=$(pgrep -P $CLIENT_PID || true)
+[ -n "$CHILD" ] || interrupted_failed "no client process under timeout"
+kill -STOP "$CHILD" || interrupted_failed "the client was gone before Ctrl+C"
+kill -INT "$CHILD" || interrupted_failed "could not send Ctrl+C"
+kill -TERM "$CHILD" || interrupted_failed "could not send the repeat signal"
+kill -CONT "$CHILD" || interrupted_failed "could not wake the client"
 RC=0
 wait $CLIENT_PID || RC=$?
 # The host (--once) ends with the session: at once after a goodbye, after
