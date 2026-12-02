@@ -497,8 +497,9 @@ pub struct Stats {
     pub rtt_ms: Option<f64>,
     pub frames_dropped: u64,
     pub nacks: u64,
-    /// Frames this interval that the host's encoder held back, whose delay
-    /// the bitrate control discounted.
+    /// Frames the host's encoder held back since the session began, whose
+    /// delay the bitrate control discounted: a session total, like
+    /// `frames_dropped` and `nacks`.
     pub held: u64,
     pub keyframe_requests: u64,
     /// Video fragments that arrived twice, or after their frame was
@@ -816,7 +817,7 @@ fn receive_loop(
                 rtt_ms: clock.rtt_us().map(|r| r as f64 / 1000.0),
                 frames_dropped: video.stats.frames_dropped,
                 nacks: video.stats.nacks_sent,
-                held: rate.held(),
+                held: rate.held_total(),
                 keyframe_requests: video.stats.keyframe_requests,
                 duplicate_frags: video.stats.duplicate_frags,
                 relayed: conn.relayed,
@@ -1077,10 +1078,16 @@ mod tests {
     fn stats_line_counts_held_frames() {
         let mut s = Stats::default();
         assert!(!s.summary().contains("held"));
+        // Session totals, side by side: held shows without drops or repairs.
         s.held = 2;
         s.duplicate_frags = 7;
         let line = s.summary();
-        assert!(line.ends_with("  held 2  duplicates 7"), "{line}");
+        assert!(line.ends_with("decode+present 0.0 ms  held 2  duplicates 7"), "{line}");
+        s.frames_dropped = 1;
+        s.nacks = 3;
+        s.held = 41;
+        let line = s.summary();
+        assert!(line.ends_with("  dropped 1  nacks 3  held 41  duplicates 7"), "{line}");
     }
 
     #[test]

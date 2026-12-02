@@ -85,6 +85,8 @@ pub struct RateControl {
     clean_intervals: u32,
     interval: Interval,
     pending: Option<Pending>,
+    /// Held frames since the session began.
+    held_total: u64,
 }
 
 impl RateControl {
@@ -100,6 +102,7 @@ impl RateControl {
             clean_intervals: 0,
             interval: Interval::default(),
             pending: None,
+            held_total: 0,
         }
     }
 
@@ -131,6 +134,7 @@ impl RateControl {
             };
             if held.is_some() {
                 self.interval.held += 1;
+                self.held_total += 1;
             }
             self.interval.sum_us += held.unwrap_or(prev.raw_us);
             self.interval.samples += 1;
@@ -142,6 +146,11 @@ impl RateControl {
     /// because the encoder held them.
     pub fn held(&self) -> u64 {
         self.interval.held
+    }
+
+    /// The same count since the session began, across every interval.
+    pub fn held_total(&self) -> u64 {
+        self.held_total
     }
 
     /// Ends the interval fed by `frame` and returns its sample, with the loss
@@ -359,6 +368,7 @@ mod tests {
             r.old_req.push(old.update(&o));
             r.old_kbps.push(old.current_kbps());
         }
+        assert_eq!(new.held_total(), r.held.iter().sum::<u64>(), "the session total is every interval's count");
         r
     }
 
@@ -384,7 +394,9 @@ mod tests {
             let enc = 2_000 + blink * 7_919 % 2_500;
             let mut held = t;
             if let Some(&(_, x)) = extras.iter().find(|e| e.0 == blink) {
-                // The second change releases the first, and is held in turn.
+                // The second change releases the first, and is held in turn:
+                // this holds only while it comes before the nudge.
+                assert!(x * 1_000 < 100_300, "x {x}: the nudge would release the blink first");
                 held = t + x * 1_000;
                 sends.push((t, held + enc));
             }
@@ -449,9 +461,11 @@ mod tests {
         // Four blinks, 6-7 s apart, each followed by a second change x ms
         // later: the blink counts x ms raw. That may cut, once per change,
         // and the bitrate is back within 5 intervals: two clean ones, then
-        // three raises of 10 % from a cut of 25 %.
+        // three raises of 10 % from a cut of 25 %. At 100 ms the second
+        // change still comes before the nudge, which waits at least 0.3 ms
+        // more.
         let blinks = [5u64, 17, 30, 44];
-        for x in [75, 80, 85, 90, 95] {
+        for x in [75, 80, 85, 90, 95, 100] {
             let extras = blinks.map(|b| (b, x));
             let trace = still_screen(30, &extras);
             let mut cuts_seen = 0;
