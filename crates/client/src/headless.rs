@@ -9,7 +9,11 @@ use hyperspace_proto::input::InputEvent;
 use hyperspace_proto::wire::Welcome;
 use hyperspace_proto::{annexb, log, Codec};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+
+/// Ends the session: the client says goodbye to the host, then exits. Set
+/// by Ctrl+C (or a stop signal, or closing the console window) and once the
+/// frames asked for have arrived.
+static STOP: AtomicBool = AtomicBool::new(false);
 
 struct Headless {
     codec: Codec,
@@ -17,7 +21,6 @@ struct Headless {
     bad: u64,
     cursors: u64,
     max_frames: Option<u64>,
-    stop: Arc<AtomicBool>,
     scratch: Vec<u8>,
     have_params: bool,
     last_id: Option<u32>,
@@ -43,7 +46,7 @@ impl Handler for Headless {
         self.last_id = Some(frame.id);
         self.frames += 1;
         if self.max_frames.is_some_and(|m| self.frames >= m) {
-            self.stop.store(true, Ordering::Relaxed);
+            STOP.store(true, Ordering::Relaxed);
         }
         true
     }
@@ -94,10 +97,20 @@ fn log_connected(conn: &session::Connection) {
 }
 
 pub fn run(args: &Args) -> i32 {
+    stop_on_signal::install();
+    let code = run_client(args);
+    // Goodbye said and the relay link closed: a closing console may end the
+    // process now.
+    #[cfg(windows)]
+    stop_on_signal::FINISHED.store(true, Ordering::Relaxed);
+    code
+}
+
+fn run_client(args: &Args) -> i32 {
     let opts = args.session_options(if args.fps == 0 { 60 } else { args.fps });
     let mut relay = args.relay_link();
-    let stop = Arc::new(AtomicBool::new(false));
-    let conn = match session::connect(&opts, relay.as_mut(), &stop) {
+    let stop = &STOP;
+    let conn = match session::connect(&opts, relay.as_mut(), stop) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
@@ -124,7 +137,6 @@ pub fn run(args: &Args) -> i32 {
         bad: 0,
         cursors: 0,
         max_frames: args.frames,
-        stop: stop.clone(),
         scratch: Vec::new(),
         have_params: false,
         last_id: None,
@@ -136,7 +148,7 @@ pub fn run(args: &Args) -> i32 {
         log_connected(c);
     };
     let keyframes = args.test_keyframes.then_some(150_000);
-    let exit = session::run_sessions(&opts, conn, &input, &stop, &mut h, keyframes, relay.as_mut(), &mut on_connect);
+    let exit = session::run_sessions(&opts, conn, &input, stop, &mut h, keyframes, relay.as_mut(), &mut on_connect);
     log!(
         "{}: {} frames ({} invalid), {} dropped, {} nacks, {} keyframe requests, {} cursor shapes, input acked: {}",
         hyperspace_bridge::clause(&exit.describe()),
@@ -155,5 +167,88 @@ pub fn run(args: &Args) -> i32 {
         0
     } else {
         1
+    }
+}
+
+/// Ctrl+C and the like set STOP instead of killing the process, so the host
+/// hears a goodbye and ends the session at once rather than after its timeout.
+#[cfg(unix)]
+mod stop_on_signal {
+    use super::STOP;
+    use std::sync::atomic::Ordering;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+        fn _exit(status: i32) -> !;
+    }
+
+    /// Only async-signal-safe work here: one atomic swap, or _exit.
+    extern "C" fn on_signal(sig: i32) {
+        // A second Ctrl+C ends the client at once, goodbye or not.
+        if STOP.swap(true, Ordering::Relaxed) {
+            unsafe { _exit(128 + sig) }
+        }
+    }
+
+    /// signal() also replaces an inherited "ignore" (a background job's SIGINT).
+    pub fn install() {
+        let handler = on_signal as extern "C" fn(i32) as usize;
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        }
+    }
+}
+
+/// Ctrl+C, Ctrl+Break and closing the console window set STOP instead of
+/// ending the process at once, so the host hears a goodbye.
+#[cfg(windows)]
+mod stop_on_signal {
+    use super::STOP;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    /// How long closing the console waits for the goodbye: the relay link's
+    /// goodbye pause and close fit in it. Windows ends the process 5 s after
+    /// a close event in any case.
+    const CLOSE_WAIT: Duration = Duration::from_millis(1500);
+
+    /// The client has said goodbye and closed its links (or never connected).
+    pub static FINISHED: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    unsafe extern "system" fn on_console_event(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            // A second Ctrl+C ends the client at once: Windows' own handler
+            // runs when this one declines.
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => (!STOP.swap(true, Ordering::Relaxed)) as i32,
+            // The process ends as soon as this returns: wait (a little) for
+            // the goodbye.
+            CTRL_CLOSE_EVENT => {
+                STOP.store(true, Ordering::Relaxed);
+                let until = Instant::now() + CLOSE_WAIT;
+                while !FINISHED.load(Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_console_event), 1);
+        }
     }
 }

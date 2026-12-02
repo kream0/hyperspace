@@ -635,6 +635,32 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
     }
+
+    /// The Dock's Quit: AppKit's terminate: calls applicationWillTerminate:,
+    /// where winit closes the windows (no CloseRequested), ends the event
+    /// loop and calls this; AppKit calls exit() once it returns. So say
+    /// goodbye to the host here, as a closed window does, waiting no longer
+    /// than a closed window would. Every other way out gets here too, after
+    /// the network thread has ended or after that wait: nothing to do then.
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        let Some(r) = self.running.as_mut() else { return };
+        if r.net.as_ref().is_none_or(|t| t.is_finished()) {
+            return;
+        }
+        // As begin_stop does, unless a goodbye is already under way.
+        let since = match r.stopping_since {
+            Some(since) => since,
+            None => {
+                r.release_all();
+                r.stop.store(true, Ordering::Relaxed);
+                *r.stopping_since.insert(Instant::now())
+            }
+        };
+        let until = since + r.stop_wait();
+        while r.net.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]

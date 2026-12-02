@@ -59,6 +59,44 @@ run_case hevc testdata/testsrc_720p.h265 45902 45902 --frames 180 --test-input
 run_case small-packets testdata/testsrc_720p.h265 45903 45903 --frames 120 --packet-size 600
 run_case forced-keyframes testdata/testsrc_720p.h264 45904 45904 --frames 120 --test-keyframes
 
+echo "=== interrupted (Ctrl+C on the client: it says goodbye to the host before it exits)"
+start_host interrupted testdata/testsrc_720p.h264 45907
+"$BIN/hyperspace-client" pair "$(cat "$HOSTCFG/pairing.txt")" --config-dir "$LOGS/interrupted" >/dev/null
+interrupted_failed() {
+  echo "FAILED: interrupted: $1"
+  echo "--- client log"; cat "$LOGS/interrupted.client.log"
+  echo "--- host log"; cat "$LOGS/interrupted.host.log"
+  exit 1
+}
+# timeout only bounds the run; the signal goes to the client itself, once.
+# (timeout passes a signal on twice, to its child and to its process group,
+# and a second Ctrl+C ends the client at once, without a goodbye.)
+timeout --preserve-status 60 "$BIN/hyperspace-client" 127.0.0.1:45907 --headless --config-dir "$LOGS/interrupted" \
+  >"$LOGS/interrupted.client.log" 2>&1 &
+CLIENT_PID=$!
+for _ in $(seq 100); do
+  grep -q "connected directly at 127.0.0.1:45907" "$LOGS/interrupted.client.log" && break
+  kill -0 $CLIENT_PID 2>/dev/null || break
+  sleep 0.1
+done
+grep -q "connected directly at 127.0.0.1:45907" "$LOGS/interrupted.client.log" || interrupted_failed "the client did not connect"
+CHILD=$(pgrep -P $CLIENT_PID || true)
+[ -n "$CHILD" ] || interrupted_failed "no client process under timeout"
+kill -INT "$CHILD" || interrupted_failed "the client was gone before Ctrl+C"
+RC=0
+wait $CLIENT_PID || RC=$?
+# The host (--once) ends with the session: at once after a goodbye, after
+# its 5 s timeout without one.
+for _ in $(seq 100); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.1; done
+kill $HOST_PID 2>/dev/null || true
+wait $HOST_PID 2>/dev/null || true
+[ $RC = 0 ] || interrupted_failed "the client exited with $RC"
+grep -q "CLIENT OK" "$LOGS/interrupted.client.log" || interrupted_failed "no CLIENT OK"
+grep -qE "client 127\.0\.0\.1:[0-9]+ disconnected: peer quit" "$LOGS/interrupted.host.log" || interrupted_failed "no goodbye at the host"
+if grep -qE "client .* timed out" "$LOGS/interrupted.host.log"; then interrupted_failed "the host timed the client out"; fi
+grep -h -E "connected directly|frames \(|CLIENT OK" "$LOGS/interrupted.client.log"
+grep -h "disconnected: " "$LOGS/interrupted.host.log"
+
 echo "=== wrong-key (a client without the pairing key must get no answer at all)"
 start_host wrong-key testdata/testsrc_720p.h264 45905
 mkdir -p "$LOGS/stranger"
