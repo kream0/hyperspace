@@ -248,8 +248,9 @@ jobs:
             rc=$?
             if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
             if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
-            echo "--- client log"; cat "$W/client.log" 2>/dev/null || true
-            echo "--- host log"; cat "$W/host.log" 2>/dev/null || true
+            # The runner's throwaway pairing string is masked all the same.
+            echo "--- client log"; sed -E 's/hs1\.[^[:space:]]+/hs1.(masked)/g' "$W/client.log" 2>/dev/null || true
+            echo "--- host log"; sed -E 's/hs1\.[^[:space:]]+/hs1.(masked)/g' "$W/host.log" 2>/dev/null || true
             echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; cat "$HC/received" 2>/dev/null || true
             echo "step time: $SECONDS s"
             exit $rc
