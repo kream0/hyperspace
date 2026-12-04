@@ -267,6 +267,7 @@ impl Sink for Shared {
             bitrate_kbps: info.bitrate_kbps,
             max_bitrate_kbps: info.max_bitrate_kbps,
             chunk: self.chunk as u16,
+            features: None,
         });
         self.send(&w);
         *self.info.lock().unwrap() = Some(*info);

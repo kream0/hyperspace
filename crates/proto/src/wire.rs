@@ -29,6 +29,20 @@ pub mod pt {
     pub const STATUS: u8 = 12;
     pub const REQ_WELCOME: u8 = 13;
     pub const SET_BITRATE: u8 = 14;
+    /// From 0.4.0, sent only to a peer whose HELLO / WELCOME turned the
+    /// clipboard on.
+    pub const CLIP: u8 = 15;
+    pub const CLIP_ACK: u8 = 16;
+}
+
+/// Bits of the features byte that 0.4.0 added at the end of HELLO (the
+/// client's) and WELCOME (the host's). A side before 0.4.0 sends no such
+/// byte and ignores it when it receives one; bits not listed here are
+/// ignored, kept for later.
+pub mod feature {
+    /// Clipboard sharing is on. The session shares the clipboard only when
+    /// both sides set it.
+    pub const CLIPBOARD: u8 = 1;
 }
 
 pub mod bye {
@@ -104,6 +118,8 @@ pub struct Hello {
     pub bitrate_kbps: u32,
     /// Largest datagram the client wants to receive (0 = host default).
     pub max_datagram: u16,
+    /// [`feature`] bits; None from a client before 0.4.0, which sends none.
+    pub features: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +135,43 @@ pub struct Welcome {
     pub max_bitrate_kbps: u32,
     /// Fragment payload size used for every non-final fragment.
     pub chunk: u16,
+    /// [`feature`] bits; None from a host before 0.4.0. A host sends them
+    /// only to a client whose HELLO had them.
+    pub features: Option<u8>,
+}
+
+/// Header of a CLIP datagram: type, transfer id, chunk index, payload
+/// length, chunk size.
+pub const CLIP_HEADER_LEN: usize = 15;
+/// A CLIP_ACK datagram.
+pub const CLIP_ACK_LEN: usize = 30;
+
+/// One chunk of a clipboard transfer. Every chunk but the last carries
+/// exactly `chunk_size` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipChunk<'a> {
+    /// Transfer id, increasing per session and direction; never 0.
+    pub id: u32,
+    pub index: u32,
+    /// Length of the whole transfer payload.
+    pub total: u32,
+    pub chunk_size: u16,
+    pub data: &'a [u8],
+}
+
+/// Acknowledgement of a clipboard transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipAck {
+    pub id: u32,
+    /// Every chunk below this index is held (the count of the in-order
+    /// prefix).
+    pub cum: u32,
+    /// The chunk that triggered this ack; `u32::MAX` for a periodic ack.
+    pub latest: u32,
+    /// Bit k: chunk `cum + 1 + k` is held.
+    pub bits: u128,
+    /// The receiver will not take this transfer (it is over the size cap).
+    pub refused: bool,
 }
 
 /// Header of VIDEO / CURSOR fragments.
@@ -214,6 +267,8 @@ pub enum Packet<'a> {
     Status { cursor_serial: u32, cursor_visible: bool, input_blocked: bool },
     RequestWelcome,
     SetBitrate(u32),
+    Clip(ClipChunk<'a>),
+    ClipAck(ClipAck),
 }
 
 struct R<'a>(&'a [u8]);
@@ -284,6 +339,21 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
         },
         pt::REQ_WELCOME => Packet::RequestWelcome,
         pt::SET_BITRATE => Packet::SetBitrate(r.u32()?),
+        pt::CLIP => Packet::Clip(ClipChunk {
+            id: r.u32()?,
+            index: r.u32()?,
+            total: r.u32()?,
+            chunk_size: r.u16()?,
+            data: r.0,
+        }),
+        pt::CLIP_ACK => Packet::ClipAck(ClipAck {
+            id: r.u32()?,
+            cum: r.u32()?,
+            latest: r.u32()?,
+            bits: u128::from_le_bytes(r.take(16)?.try_into().unwrap()),
+            // Bits other than bit 0 are ignored, kept for later.
+            refused: r.u8()? & 1 != 0,
+        }),
         pt::HELLO => {
             r.magic()?;
             if r.u16()? != PROTOCOL_VERSION {
@@ -295,6 +365,8 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
                 fps: r.u16()?,
                 bitrate_kbps: r.u32()?,
                 max_datagram: r.u16()?,
+                // Absent from a client before 0.4.0.
+                features: r.u8(),
             })
         }
         pt::WELCOME => {
@@ -312,6 +384,8 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
                 bitrate_kbps: r.u32()?,
                 max_bitrate_kbps: r.u32()?,
                 chunk: r.u16()?,
+                // Absent from a host before 0.4.0.
+                features: r.u8(),
             })
         }
         _ => return None,
@@ -330,6 +404,9 @@ pub fn hello(h: &Hello) -> Vec<u8> {
     v.extend_from_slice(&h.fps.to_le_bytes());
     v.extend_from_slice(&h.bitrate_kbps.to_le_bytes());
     v.extend_from_slice(&h.max_datagram.to_le_bytes());
+    if let Some(f) = h.features {
+        v.push(f);
+    }
     v
 }
 
@@ -347,6 +424,9 @@ pub fn welcome(w: &Welcome) -> Vec<u8> {
     v.extend_from_slice(&w.bitrate_kbps.to_le_bytes());
     v.extend_from_slice(&w.max_bitrate_kbps.to_le_bytes());
     v.extend_from_slice(&w.chunk.to_le_bytes());
+    if let Some(f) = w.features {
+        v.push(f);
+    }
     v
 }
 
@@ -413,6 +493,28 @@ pub fn req_welcome() -> [u8; 1] {
     [pt::REQ_WELCOME]
 }
 
+/// Write a CLIP datagram to `out` (cleared first).
+pub fn clip(out: &mut Vec<u8>, c: &ClipChunk) {
+    out.clear();
+    out.push(pt::CLIP);
+    out.extend_from_slice(&c.id.to_le_bytes());
+    out.extend_from_slice(&c.index.to_le_bytes());
+    out.extend_from_slice(&c.total.to_le_bytes());
+    out.extend_from_slice(&c.chunk_size.to_le_bytes());
+    out.extend_from_slice(c.data);
+}
+
+pub fn clip_ack(a: &ClipAck) -> [u8; CLIP_ACK_LEN] {
+    let mut b = [0u8; CLIP_ACK_LEN];
+    b[0] = pt::CLIP_ACK;
+    b[1..5].copy_from_slice(&a.id.to_le_bytes());
+    b[5..9].copy_from_slice(&a.cum.to_le_bytes());
+    b[9..13].copy_from_slice(&a.latest.to_le_bytes());
+    b[13..29].copy_from_slice(&a.bits.to_le_bytes());
+    b[29] = a.refused as u8;
+    b
+}
+
 pub fn set_bitrate(kbps: u32) -> [u8; 5] {
     let mut b = [pt::SET_BITRATE, 0, 0, 0, 0];
     b[1..].copy_from_slice(&kbps.to_le_bytes());
@@ -450,8 +552,12 @@ mod tests {
 
     #[test]
     fn handshake_roundtrip() {
-        let h = Hello { nonce: 0xdeadbeef, codecs: 3, fps: 120, bitrate_kbps: 30000, max_datagram: 1400 };
+        let h = Hello { nonce: 0xdeadbeef, codecs: 3, fps: 120, bitrate_kbps: 30000, max_datagram: 1400, features: Some(1) };
         assert_eq!(parse(&hello(&h)), Some(Packet::Hello(h)));
+        for features in [None, Some(0), Some(0xff)] {
+            let h = Hello { features, ..h };
+            assert_eq!(parse(&hello(&h)), Some(Packet::Hello(h)));
+        }
         let w = Welcome {
             nonce: 7,
             session: 9,
@@ -462,13 +568,18 @@ mod tests {
             bitrate_kbps: 50000,
             max_bitrate_kbps: 70000,
             chunk: 1380,
+            features: Some(1),
         };
         assert_eq!(parse(&welcome(&w)), Some(Packet::Welcome(w)));
+        for features in [None, Some(0), Some(0xff)] {
+            let w = Welcome { features, ..w };
+            assert_eq!(parse(&welcome(&w)), Some(Packet::Welcome(w)));
+        }
     }
 
     #[test]
     fn version_mismatch_detected() {
-        let mut b = hello(&Hello { nonce: 1, codecs: 1, fps: 0, bitrate_kbps: 0, max_datagram: 0 });
+        let mut b = hello(&Hello { nonce: 1, codecs: 1, fps: 0, bitrate_kbps: 0, max_datagram: 0, features: Some(1) });
         b[5] = 99;
         assert_eq!(parse(&b), None);
         assert!(is_version_mismatch(&b));
@@ -557,6 +668,110 @@ mod tests {
         assert_eq!(parse(&b), Some(Packet::Status { cursor_serial: 8, cursor_visible: true, input_blocked: true }));
         // Shorter than the old layout: still rejected.
         assert_eq!(parse(&b[..5]), None);
+    }
+
+    /// HELLO and WELCOME exactly as 0.3.3 sends them.
+    const HELLO_033: [u8; 20] = [
+        1, b'H', b'Y', b'S', b'P', 2, 0, // type, magic, version
+        1, 2, 3, 4, // nonce
+        3, // codecs
+        60, 0, // fps
+        0x20, 0x4e, 0, 0, // 20000 kbit/s
+        0xd0, 0x04, // max datagram 1232
+    ];
+    const WELCOME_033: [u8; 32] = [
+        2, b'H', b'Y', b'S', b'P', 2, 0, // type, magic, version
+        1, 2, 3, 4, // nonce
+        9, 0, 0, 0, // session
+        2, // hevc
+        0x80, 0x07, 0x38, 0x04, // 1920 x 1080
+        60, 0, // fps
+        0x20, 0x4e, 0, 0, // 20000 kbit/s
+        0x40, 0x9c, 0, 0, // max 40000 kbit/s
+        0xa3, 0x04, // chunk 1187
+    ];
+
+    /// What a 0.3.3 HELLO parser reads: its fields, and nothing after them.
+    fn read_hello_033(b: &[u8]) -> Option<(u32, u8, u16, u32, u16)> {
+        let mut r = R(b.get(1..)?);
+        (b[0] == pt::HELLO).then_some(())?;
+        r.magic()?;
+        (r.u16()? == PROTOCOL_VERSION).then_some(())?;
+        Some((r.u32()?, r.u8()?, r.u16()?, r.u32()?, r.u16()?))
+    }
+
+    #[test]
+    fn handshake_adds_a_features_byte_that_older_peers_skip_and_lack() {
+        let h = Hello { nonce: 0x0403_0201, codecs: 3, fps: 60, bitrate_kbps: 20000, max_datagram: 1232, features: None };
+        // A 0.3.3 client's HELLO: clipboard off.
+        assert_eq!(parse(&HELLO_033), Some(Packet::Hello(h)));
+        // Without features the encoding is the 0.3.3 one, byte for byte.
+        assert_eq!(hello(&h), HELLO_033);
+        // With them it is that, plus one byte a 0.3.3 host never reads.
+        let new = hello(&Hello { features: Some(feature::CLIPBOARD), ..h });
+        assert_eq!(new[..20], HELLO_033);
+        assert_eq!(new[20..], [feature::CLIPBOARD]);
+        assert_eq!(read_hello_033(&new), read_hello_033(&HELLO_033));
+        assert!(read_hello_033(&new).is_some());
+        assert!(!is_version_mismatch(&new));
+
+        let w = Welcome {
+            nonce: 0x0403_0201,
+            session: 9,
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20000,
+            max_bitrate_kbps: 40000,
+            chunk: 1187,
+            features: None,
+        };
+        // A 0.3.3 host's WELCOME: clipboard off.
+        assert_eq!(parse(&WELCOME_033), Some(Packet::Welcome(w)));
+        assert_eq!(welcome(&w), WELCOME_033);
+        let new = welcome(&Welcome { features: Some(0), ..w });
+        assert_eq!(new[..32], WELCOME_033);
+        assert_eq!(new[32..], [0]);
+        assert_eq!(parse(&new), Some(Packet::Welcome(Welcome { features: Some(0), ..w })));
+        // Cut inside the old fields: still rejected.
+        assert_eq!(parse(&HELLO_033[..19]), None);
+        assert_eq!(parse(&WELCOME_033[..31]), None);
+    }
+
+    #[test]
+    fn clip_and_clip_ack_round_trip() {
+        let data: Vec<u8> = (0..1192u32).map(|i| (i * 7) as u8).collect();
+        let c = ClipChunk { id: 3, index: 0x0102_0304, total: 0x00a0_0000, chunk_size: 1192, data: &data };
+        let mut v = Vec::new();
+        clip(&mut v, &c);
+        assert_eq!(v.len(), CLIP_HEADER_LEN + data.len());
+        assert_eq!(v[0], pt::CLIP);
+        assert_eq!(parse(&v), Some(Packet::Clip(c.clone())));
+        // An empty final chunk and a short header.
+        let empty = ClipChunk { data: &[], ..c };
+        clip(&mut v, &empty);
+        assert_eq!(v.len(), CLIP_HEADER_LEN);
+        assert_eq!(parse(&v), Some(Packet::Clip(empty)));
+        assert_eq!(parse(&v[..CLIP_HEADER_LEN - 1]), None);
+
+        for a in [
+            ClipAck { id: 1, cum: 0, latest: 0, bits: 0, refused: false },
+            ClipAck { id: u32::MAX, cum: 77, latest: u32::MAX, bits: u128::MAX, refused: true },
+            ClipAck { id: 9, cum: 5, latest: 6, bits: 1 | (1 << 127), refused: false },
+        ] {
+            let b = clip_ack(&a);
+            assert_eq!(b[0], pt::CLIP_ACK);
+            assert_eq!(parse(&b), Some(Packet::ClipAck(a)));
+            assert_eq!(parse(&b[..CLIP_ACK_LEN - 1]), None);
+            // Flag bits other than refused, and bytes after, are ignored.
+            let mut later = b.to_vec();
+            later[29] |= 0xfe;
+            later.extend_from_slice(&[1, 2, 3]);
+            assert_eq!(parse(&later), Some(Packet::ClipAck(a)));
+        }
+        // Types past CLIP_ACK are still unknown.
+        assert_eq!(parse(&[17, 0, 0, 0, 0]), None);
     }
 
     #[test]

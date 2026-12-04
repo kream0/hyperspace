@@ -6,6 +6,7 @@
 //! lost datagram never costs a retransmit timeout.
 
 pub mod annexb;
+pub mod clip;
 pub mod clock;
 pub mod cursor;
 pub mod frag;

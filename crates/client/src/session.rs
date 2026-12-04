@@ -208,6 +208,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
         fps: opts.fps,
         bitrate_kbps: opts.bitrate_kbps,
         max_datagram: opts.max_datagram,
+        features: None,
     });
     let mut init = Initiator::new(&opts.key, &hello);
     let mut socks: Vec<(UdpSocket, SocketAddr)> = Vec::new();

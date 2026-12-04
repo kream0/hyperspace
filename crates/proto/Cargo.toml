@@ -12,3 +12,6 @@ chacha20poly1305 = "0.10"
 mainline = { version = "8", default-features = false, features = ["node"] }
 # Same version mainline uses; only the core signing/verification API is needed.
 ed25519-dalek = { version = "3", default-features = false }
+# Already in the lock through ed25519-dalek's tree; the clipboard test seam
+# records a hash of what it receives, never the bytes.
+sha2 = { version = "0.11", default-features = false }
