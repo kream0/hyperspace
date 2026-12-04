@@ -553,7 +553,7 @@ impl Server {
     fn on_data(&mut self, buf: &[u8], from: SocketAddr) {
         let mut plain = std::mem::take(&mut self.plain);
         if let Some(s) = self.session.as_mut() {
-            if s.shared.secure.open(buf, &mut plain).is_some() {
+            if open_exact(&s.shared.secure, buf, &mut plain) {
                 if s.shared.addr() != from {
                     // Authenticated packets from a new address: the client moved networks.
                     let (moved, flipped) = roamed(from, self.relayed.contains(from), s.wan);
@@ -578,7 +578,7 @@ impl Server {
                 return;
             }
         }
-        if let Some(i) = self.pending.iter().position(|p| p.secure.open(buf, &mut plain).is_some()) {
+        if let Some(i) = self.pending.iter().position(|p| open_exact(&p.secure, buf, &mut plain)) {
             let p = self.pending.remove(i);
             self.pending.clear();
             self.commit(p, from);
@@ -898,6 +898,15 @@ impl Server {
     }
 }
 
+/// Decrypt `buf` into `plain`, cut to the plaintext. `open` leaves room for
+/// the tag after it, and a CLIP chunk's data runs to the end of the packet,
+/// so `on_packet` must not see that room.
+fn open_exact(secure: &secure::Session, buf: &[u8], plain: &mut Vec<u8>) -> bool {
+    let Some(n) = secure.open(buf, plain).map(<[u8]>::len) else { return false };
+    plain.truncate(n);
+    true
+}
+
 /// Address for log lines (IPv4 peers on the dual-stack socket shown as IPv4).
 fn pretty(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
@@ -906,6 +915,33 @@ fn pretty(addr: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_chunk_from_the_client_keeps_its_exact_length() {
+        // `open` leaves the tag's room after the plaintext; a CLIP chunk's
+        // data runs to the end of the packet, so that room must not reach it.
+        let key = secure::Key::generate();
+        let mut init = secure::Initiator::new(&key, b"hello");
+        let (resp, _) = Responder::accept(&key, init.packet()).unwrap();
+        let (host, packet) = resp.finish(b"welcome");
+        let (client, _) = init.finish(&packet).unwrap();
+        let data: Vec<u8> = (0..600u32).map(|i| i as u8).collect();
+        let mut plain = Vec::new();
+        wire::clip(&mut plain, &wire::ClipChunk { id: 1, index: 0, total: 600, chunk_size: 600, data: &data });
+        let mut sealed = Vec::new();
+        client.seal(&plain, &mut sealed);
+        let mut opened = vec![0xAA; 3];
+        assert!(open_exact(&host, &sealed, &mut opened));
+        assert_eq!(opened, plain);
+        match wire::parse(&opened) {
+            Some(Packet::Clip(c)) => assert_eq!(c.data, &data[..]),
+            _ => panic!("not a CLIP chunk"),
+        }
+        // A packet that does not authenticate is refused.
+        let last = sealed.len() - 1;
+        sealed[last] ^= 1;
+        assert!(!open_exact(&host, &sealed, &mut opened));
+    }
 
     #[test]
     fn the_five_second_line_shows_repairs_so_far_and_their_rise() {
