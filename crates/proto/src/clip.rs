@@ -926,7 +926,8 @@ pub trait Backend: Send + Sync {
     /// write that failed or was given up counts as settled. The host holds
     /// a paste while this is false (at most a second, and only within a
     /// second of the copy's arrival), polling this from the network
-    /// thread: it must never block.
+    /// thread: it must never block. Only the host polls it, so a client
+    /// backend may keep this default even if it writes later.
     fn settled(&self) -> bool {
         true
     }
