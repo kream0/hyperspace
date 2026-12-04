@@ -13,8 +13,9 @@
 //! Each read and write is keyed by the pasteboard's change count, so a copy
 //! is sent once, and what this client wrote is never sent back. A copy that
 //! did not get across is read again while the pasteboard still holds it. A
-//! copy its app marked private (a password manager's) is never read: only
-//! its types are looked at.
+//! copy its app marked private (a password manager's) is never sent: its
+//! types are looked at before any of its data is read, and again after, as
+//! an app may add its marker after its data.
 //!
 //! A copy read when the window gains focus goes out before the input that
 //! follows: the first input event waits (briefly) until the network thread
@@ -329,6 +330,8 @@ impl Board {
             }
             let copy = read_copy(&pb);
             // Changed while being read: the next read takes the new copy.
+            // Unchanged: the types read_copy looked at after the data were
+            // this copy's, so a private marker added meanwhile was seen.
             if change_count(&pb) != count {
                 return false;
             }
@@ -489,24 +492,37 @@ fn is_private(types: &[String]) -> bool {
 }
 
 /// The copy on the pasteboard: its text, and its image as PNG. None when
-/// its app marked it private: then only its types were looked at, and no
-/// data was read.
+/// its app marked it private: then, if the marker was there at first, only
+/// its types were looked at, and no data was read.
 fn read_copy(pb: &AnyObject) -> Option<Vec<Item>> {
-    let types = types(pb);
-    if is_private(&types) {
+    read_copy_then(pb, || {})
+}
+
+/// [`read_copy`], running `between` after the first look at the types and
+/// before the data is read (where a test adds a marker).
+fn read_copy_then(pb: &AnyObject, between: impl FnOnce()) -> Option<Vec<Item>> {
+    let listed = types(pb);
+    if is_private(&listed) {
         return None;
     }
+    between();
     let mut items = Vec::new();
     if let Some(t) = read_text(pb) {
         items.push(Item::Text(t));
     }
-    let png = match image_source(&types) {
+    let png = match image_source(&listed) {
         Some(Image::Png) => data_for(pb, T_PNG).map(|d| d.to_vec()),
         Some(Image::Tiff) => data_for(pb, T_TIFF).and_then(|d| tiff_to_png(&d)),
         None => None,
     };
     if let Some(p) = png.filter(|p| !p.is_empty()) {
         items.push(Item::Png(p));
+    }
+    // Setting items does not change the count, so an app may add its marker
+    // after its data, while this read was under way: look again, and drop
+    // the copy read if the marker is there now.
+    if is_private(&types(pb)) {
+        return None;
     }
     Some(items)
 }
@@ -972,6 +988,48 @@ mod tests {
             write_items(pb, &[Item::Text(text.clone()), Item::Png(png.clone())]);
             assert!(read_copy(pb) == Some(vec![Item::Text(to_lf(text)), Item::Png(png)]));
         })
+    }
+
+    #[test]
+    fn a_marker_added_while_the_copy_is_read_drops_it() {
+        autoreleasepool(|_| {
+            let pb = Private::new();
+            let pb = &*pb.0;
+            let text = random_text(300);
+            let png = tiff_to_png(&NSData::with_bytes(&test_tiff())).expect("a PNG");
+            for marker in T_PRIVATE {
+                let (count, ok) = write_items(pb, &[Item::Text(text.clone()), Item::Png(png.clone())]);
+                assert!(ok);
+                let mut added = false;
+                let got = read_copy_then(pb, || {
+                    let ok: bool =
+                        unsafe { msg_send![pb, setData: &*NSData::with_bytes(&[]), forType: &*ns(marker)] };
+                    added = ok;
+                });
+                assert!(added, "the pasteboard refused {marker}");
+                assert!(types(pb).iter().any(|t| t == marker), "{marker} with no data is not among the types");
+                // The case that matters: same count, marker added after the first look.
+                assert_eq!(change_count(pb), count, "adding {marker} changed the count");
+                assert!(got.is_none(), "{marker}");
+            }
+            // The control: nothing added between, the copy reads.
+            write_items(pb, &[Item::Text(text.clone())]);
+            assert!(read_copy_then(pb, || {}) == Some(vec![Item::Text(to_lf(text))]));
+        })
+    }
+
+    #[test]
+    fn what_is_read_shows_its_type_and_size_only_in_debug() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let marker = format!("pbmark{nanos:016x}");
+        let png: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let shown = format!("{:?}", Some(vec![Item::Text(marker.clone()), Item::Png(png.clone())]));
+        assert!(shown.contains(&format!("text ({} bytes)", marker.len())));
+        assert!(shown.contains("image (PNG, 64 bytes)"));
+        assert!(!shown.contains(&marker));
+        // Nor the image's bytes, as numbers.
+        let decimal = png[..4].iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        assert!(!shown.contains(&decimal));
     }
 
     #[test]
