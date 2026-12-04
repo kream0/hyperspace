@@ -1674,12 +1674,14 @@ mod tests {
         );
         for (i, case) in cases.iter().enumerate() {
             let out = std::process::Command::new(&exe)
-                .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+                .args(["--exact", &name, "--ignored", "--nocapture"])
                 .env(TIMING_CASE, case)
                 .output()
                 .expect("a copy of this test binary could not be started");
             let text = String::from_utf8_lossy(&out.stdout);
-            let rows: Vec<&str> = text.lines().filter(|l| l.starts_with(ROW)).collect();
+            // The harness may print "test <name> ... " first on the same
+            // line: the row starts where ROW does.
+            let rows: Vec<&str> = text.lines().filter_map(|l| l.find(ROW).map(|at| &l[at..])).collect();
             for row in &rows {
                 println!("{row}");
             }
