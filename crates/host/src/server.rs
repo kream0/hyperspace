@@ -57,7 +57,7 @@ const CLIP_TICK_US: u64 = 20_000;
 /// The longest a paste on the PC waits for the copy coming from the client.
 /// A paste whose copy is not estimated to be here by then is not held at
 /// all: a hold that runs out only delays the old copy. One copy gets one
-/// such wait: once a hold for it ends on time limit or queue full, no paste
+/// such hold: once a hold for it ends on time limit or queue full, no paste
 /// waits for it again.
 const PASTE_HOLD_US: u64 = clip::PASTE_HOLD_US;
 /// The lines one copy's paste chords get, held or not. A paste key held
@@ -1518,7 +1518,7 @@ mod tests {
         assert_eq!(out[2..out.len() - 1], moves[..]);
         assert_eq!(out.last(), Some(&last));
         assert_eq!(h.next_due(30_000), None);
-        // That hold was the copy's wait: the next chord during it goes
+        // That was the copy's one hold: the next chord during it goes
         // straight through, with the copy's one line.
         let lines = offer_all(&mut h, &[key(SC_V, false), key(SC_V, true)], SOON, 40_000, &mut out);
         assert_eq!(
