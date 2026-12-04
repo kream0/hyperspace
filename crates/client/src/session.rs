@@ -804,7 +804,7 @@ fn receive_loop(
     mut relay: Option<&mut Relay>,
     input_blocked: &mut bool,
     clipboard: &Setting,
-    test_paste: bool,
+    paste_wanted: bool,
 ) -> Exit {
     let cut_at = cut_after.map(|d| Instant::now() + d);
     let link = &*conn.link;
@@ -840,7 +840,7 @@ fn receive_loop(
         }
     };
     let mut next_clip_tick = start + IDLE_WAIT_US;
-    let mut paste_armed = share.is_some() && test_paste_armed(test_paste);
+    let mut paste_armed = share.is_some() && test_paste_armed(paste_wanted);
 
     // Per-interval stats.
     let mut st_start = start;
