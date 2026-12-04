@@ -528,9 +528,11 @@ impl Worker {
             return;
         };
         let grab = self.grab();
+        // Taken while the clipboard is still open: no other copy can land
+        // between what was read and the number recorded for it.
+        self.seen = seq_now();
         drop(open);
         self.busy = 0;
-        self.seen = seq_now();
         let items = self.items(grab);
         let mut st = lock(&self.st);
         if st.gen == self.gen {

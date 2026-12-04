@@ -183,6 +183,10 @@ jobs:
                   return false;
               }
 
+              // How far the sequence number moved during the last Set: while the
+              // clipboard was open, and when it was closed.
+              public static long OpenBump, CloseBump;
+
               // Sets a copy as an app does: owned by a message-only window of its
               // own, which goes once the copy is set. "" when done, else what failed.
               static string Set(uint[] fmts, byte[][] data) {
@@ -190,6 +194,7 @@ jobs:
                   if (wnd == IntPtr.Zero) return "no window (error " + Marshal.GetLastWin32Error() + ")";
                   try {
                       if (!Open(wnd)) return "the clipboard stayed busy";
+                      uint opened = GetClipboardSequenceNumber(), before = opened;
                       try {
                           if (!EmptyClipboard()) return "EmptyClipboard failed";
                           for (int i = 0; i < fmts.Length; i++) {
@@ -203,7 +208,10 @@ jobs:
                                   return "SetClipboardData failed for format " + fmts[i];
                               }
                           }
+                          before = GetClipboardSequenceNumber();
                       } finally { CloseClipboard(); }
+                      OpenBump = (long)before - opened;
+                      CloseBump = (long)GetClipboardSequenceNumber() - before;
                   } finally { DestroyWindow(wnd); }
                   return "";
               }
@@ -409,6 +417,7 @@ jobs:
             $pre = New-Text $m0
             $r = [Clip]::SetOne(13, [Text.Encoding]::Unicode.GetBytes($pre + [char]0))
             if ($r) { $fail.Add("setting the copy made before the session: $r") }
+            Write-Host "Windows: setting a copy moved the clipboard sequence number by $([Clip]::OpenBump) while open and by $([Clip]::CloseBump) on closing"
             $preSha = Sha ([Text.Encoding]::UTF8.GetBytes($pre.Replace("`r`n", "`n")))
 
             $pairFile = Join-Path $work 'hostcfg\pairing.txt'
