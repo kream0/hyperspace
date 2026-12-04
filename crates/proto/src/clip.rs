@@ -162,7 +162,8 @@ pub const MIN_WINDOW: u32 = 2;
 pub const MAX_WINDOW: u32 = 64;
 /// Once per smoothed RTT: the window grows by one while the queueing delay
 /// (smoothed RTT minus the smallest RTT of the transfer) is under the first
-/// value, and halves when it is over the second (see [`thresholds`]).
+/// threshold, and halves when it is over the second. These are their
+/// floors: see [`thresholds`].
 pub const GROW_BELOW_US: u64 = 10_000;
 pub const HALVE_ABOVE_US: u64 = 20_000;
 /// Retransmit timeout: before the first RTT sample, then max(2 x smoothed
@@ -203,10 +204,16 @@ pub const NO_INDEX: u32 = u32::MAX;
 pub const LISTED_TRANSFERS: usize = 8;
 
 /// The queueing delay thresholds (grow below, halve above) for a transfer
-/// whose smallest RTT is `min_rtt` (us).
+/// whose smallest RTT is `min_rtt` (us): a fifth and two fifths of
+/// clamp(2 x `min_rtt`, 25 ms, 150 ms), the shape of the queue limit past
+/// which the client cuts the video's bitrate (see `rate.rs`), and never
+/// under [`GROW_BELOW_US`] and [`HALVE_ABOVE_US`]. On a long path whose
+/// delay wanders, fixed 10 and 20 ms thresholds can read the wander as a
+/// queue and hold the window at its floor (the old-vs-new test below runs
+/// such a simulated path); these still halve before that limit.
 pub fn thresholds(min_rtt: u64) -> (u64, u64) {
-    let _ = min_rtt;
-    (GROW_BELOW_US, HALVE_ABOVE_US)
+    let thr = min_rtt.saturating_mul(2).clamp(25_000, 150_000);
+    ((thr / 5).max(GROW_BELOW_US), (2 * thr / 5).max(HALVE_ABOVE_US))
 }
 
 /// Chunk payload that fills a session datagram once sealed.
@@ -1622,7 +1629,8 @@ mod tests {
             windows.push(tx.window().unwrap());
         }
         assert_eq!(windows, vec![9, 10, 11, 12, 13, 14]);
-        // RTT samples climbing to 80 ms: queue over 20 ms, halved, not below 2.
+        // RTT samples climbing to 80 ms: a queue over the 24 ms a 30 ms path
+        // halves at, so halved, not below 2.
         let mut rtt = 30_000;
         while tx.window().unwrap() > MIN_WINDOW {
             let (out, _) = pump(&mut tx, now);
@@ -2190,6 +2198,54 @@ mod tests {
         let (end, tx) = run_path(1 << 20, 100_000, 30_000, 1, thresholds);
         assert!(end.is_some());
         println!("rtt 100 ms, wander 30 ms: {}", tx.listed[0]);
+    }
+
+    #[test]
+    fn the_thresholds_follow_the_smallest_rtt_and_never_go_under_10_and_20_ms() {
+        assert_eq!(thresholds(0), (GROW_BELOW_US, HALVE_ABOVE_US));
+        assert_eq!(thresholds(5_000), (10_000, 20_000));
+        assert_eq!(thresholds(12_500), (10_000, 20_000));
+        assert_eq!(thresholds(30_000), (12_000, 24_000));
+        assert_eq!(thresholds(50_000), (20_000, 40_000));
+        assert_eq!(thresholds(75_000), (30_000, 60_000));
+        assert_eq!(thresholds(100_000), (30_000, 60_000));
+        assert_eq!(thresholds(u64::MAX), (30_000, 60_000));
+    }
+
+    #[test]
+    fn rtt_scaled_thresholds_match_the_old_ones_on_a_steady_path_and_win_under_wander() {
+        let old: fn(u64) -> (u64, u64) = |_| (GROW_BELOW_US, HALVE_ABOVE_US);
+        let size = 1 << 20;
+        let row = |rtt: u64, wander: u64, seed: u64| {
+            let (a, ta) = run_path(size, rtt, wander, seed, old);
+            let (b, tb) = run_path(size, rtt, wander, seed, thresholds);
+            let (a, b) = (a.expect("old completed"), b.expect("new completed"));
+            println!(
+                "rtt {} ms, wander {} ms, seed {seed}: old {} ms ({}), new {} ms ({})",
+                rtt / 1000,
+                wander / 1000,
+                a / 1000,
+                ta.listed[0],
+                b / 1000,
+                tb.listed[0]
+            );
+            (a, b, ta.listed[0], tb.listed[0])
+        };
+        // A steady 10 ms path: the same thresholds, so the same run.
+        let (a, b, ta, tb) = row(10_000, 0, 1);
+        assert_eq!((a, ta), (b, tb));
+        // Steady 30 and 100 ms paths: never slower.
+        for rtt in [30_000, 100_000] {
+            let (a, b, _, _) = row(rtt, 0, 1);
+            assert!(b <= a, "rtt {rtt}: old {a} us, new {b} us");
+        }
+        // A 100 ms path whose delay wanders over 30 ms: faster, and halved
+        // less often.
+        for seed in 1..=3 {
+            let (a, b, ta, tb) = row(100_000, 30_000, seed);
+            assert!(b < a, "seed {seed}: old {a} us, new {b} us");
+            assert!(tb.halvings <= ta.halvings, "seed {seed}: {ta} / {tb}");
+        }
     }
 
     /// Chunk `j` of `payload` as transfer `id` sends it, 1192 bytes a chunk.
