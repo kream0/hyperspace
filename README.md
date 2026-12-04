@@ -323,14 +323,16 @@ same port: there is nothing to set up.
   direction, next to the video, so a large image takes a while to arrive.
   If you paste on the PC from the keyboard (`Ctrl+V`, `Shift+Insert` or
   `Win+V`) while a copy from the Mac is still on its way, the host holds
-  that paste, and every key and click after it, in order, until the copy is
-  on the PC's clipboard: 1 s at most. It does so only when the copy can
-  arrive within that second, and a copy whose wait ran out is not waited for
-  again. A larger copy is not waited for, and the paste can give what the PC
-  had before: wait a moment and paste again. Right after copying a large
-  image on the Mac, a paste on the PC can also give the previous content,
-  because the PC converts the image before writing it: paste again. Only
-  pasting on the PC is held.
+  that paste, and all input after it (keys, clicks, scrolls, pointer moves),
+  in order, until the copy is on the PC's clipboard: 1 s at most. It does so
+  only when the copy can arrive within that second. Each copy gets one hold:
+  if the hold ends before the copy is written (after the second, or when too
+  much input piles up), later pastes do not wait for it. A larger copy is
+  not waited for, and the paste can give what the PC had before: wait a
+  moment and paste again. Right after copying a large image on the Mac, a
+  paste on the PC can also give the previous content, because the PC
+  converts the image before writing it: paste again. Only pasting on the PC
+  is held.
 - **Which pastes wait:** the host recognises those three shortcuts by key
   position. A paste from a menu or a right-click does not wait, and neither
   does one on a PC keyboard layout that puts V on another key.
