@@ -2001,20 +2001,22 @@ mod tests {
         s.deactivate();
         assert_eq!(s.begin(), (18, None));
 
-        // The same through the backend's methods.
+        // The same through the trait object, as the session calls it: with
+        // the trait's empty undelivered, nothing is offered again.
+        let d: &dyn Backend = &b;
         lock(&st).activate(20);
         lock(&st).copy = Some((21, text("h")));
         assert!(b.take_copy().is_some());
-        b.undelivered_impl();
+        d.undelivered();
         b.deactivate();
         lock(&st).activate(21);
         assert_eq!(lock(&st).begin(), (21, Some(21)));
         lock(&st).copy = Some((22, text("i")));
         assert!(b.take_copy().is_some());
-        Backend::undelivered(&b);
+        d.undelivered();
         b.deactivate();
-        lock(&st).activate(23);
-        assert_eq!(lock(&st).begin(), (23, None));
+        lock(&st).activate(22);
+        assert_eq!(lock(&st).begin(), (22, Some(22)));
     }
 
     #[test]

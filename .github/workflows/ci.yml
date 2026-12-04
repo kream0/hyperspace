@@ -686,6 +686,410 @@ jobs:
           }
           Write-Host 'clipboard over the PC clipboard: OK'
           exit 0
+      - name: Paste during a copy on the PC's own clipboard over loopback
+        # The host shares this runner's own clipboard. The headless test
+        # client copies a 128 KiB text generated here (HYPERSPACE_TEST_CLIPBOARD)
+        # and sends Ctrl+V after its first chunk (HYPERSPACE_TEST_PASTE); the
+        # host must hold V until the copy is on the PC's clipboard. The
+        # "held ... (the copy arrived, ...)" line alone cannot tell the real
+        # settled() from the trait's default, which is always true. So a
+        # low-level keyboard hook here notes the clipboard sequence number as
+        # each injected key goes down (it opens no clipboard and passes every
+        # key on), and V must go down after the write. With the default, V
+        # would go out before the write in most runs, not all: the clipboard
+        # thread wakes at least every 20 ms to write, and the real settled()
+        # turns true only once the clipboard is closed again. The text is
+        # compared by sha256 and never printed; only the logs' clipboard and
+        # test lines (type and size) are printed, through PAIRING_MASK.
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+
+          public static class Paste {
+              [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
+              [DllImport("user32.dll", SetLastError = true)] static extern bool CloseClipboard();
+              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr GetClipboardData(uint fmt);
+              [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+              [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr mem);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalUnlock(IntPtr mem);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern UIntPtr GlobalSize(IntPtr mem);
+
+              // The whole block a format holds, or null.
+              public static byte[] Get(uint fmt) {
+                  bool open = false;
+                  for (int i = 0; i < 100 && !open; i++) {
+                      open = OpenClipboard(IntPtr.Zero);
+                      if (!open) Thread.Sleep(20);
+                  }
+                  if (!open) return null;
+                  try {
+                      IntPtr mem = GetClipboardData(fmt);
+                      if (mem == IntPtr.Zero) return null;
+                      int n = (int)GlobalSize(mem).ToUInt64();
+                      IntPtr p = GlobalLock(mem);
+                      if (p == IntPtr.Zero) return null;
+                      try {
+                          byte[] b = new byte[n];
+                          Marshal.Copy(p, b, 0, n);
+                          return b;
+                      } finally { GlobalUnlock(mem); }
+                  } finally { CloseClipboard(); }
+              }
+
+              delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+              [StructLayout(LayoutKind.Sequential)] public struct KeyInfo { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
+              [StructLayout(LayoutKind.Sequential)] public struct Msg {
+                  public IntPtr Wnd; public uint Message; public UIntPtr WParam; public IntPtr LParam;
+                  public uint Time; public int X, Y; public uint Private;
+              }
+              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int id, HookProc fn, IntPtr module, uint thread);
+              [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+              [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+              [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, IntPtr wnd, uint min, uint max);
+              [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint thread, uint msg, UIntPtr wParam, IntPtr lParam);
+              [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+              class Key { public uint Scan, Seq; public bool Down; }
+              static readonly HookProc proc = OnKey;
+              static readonly List<Key> keys = new List<Key>();
+              static readonly ManualResetEvent ready = new ManualResetEvent(false);
+              static IntPtr hook;
+              static uint hookThread;
+              static Thread thread;
+              public static int HookError;
+
+              // Notes each injected key (LLKHF_INJECTED) with the clipboard
+              // sequence number as it comes. It opens no clipboard, and every
+              // key goes on as usual.
+              static IntPtr OnKey(int code, IntPtr wParam, IntPtr lParam) {
+                  if (code >= 0) {
+                      KeyInfo k = Marshal.PtrToStructure<KeyInfo>(lParam);
+                      if ((k.Flags & 0x10) != 0) {
+                          uint seq = GetClipboardSequenceNumber();
+                          lock (keys) keys.Add(new Key { Scan = k.Scan, Seq = seq, Down = (k.Flags & 0x80) == 0 });
+                      }
+                  }
+                  return CallNextHookEx(hook, code, wParam, lParam);
+              }
+
+              // A low-level keyboard hook (WH_KEYBOARD_LL) on a thread of its
+              // own, which pumps that thread's messages until StopHook.
+              public static bool StartHook() {
+                  thread = new Thread(() => {
+                      hookThread = GetCurrentThreadId();
+                      hook = SetWindowsHookExW(13, proc, GetModuleHandleW(null), 0);
+                      if (hook == IntPtr.Zero) HookError = Marshal.GetLastWin32Error();
+                      ready.Set();
+                      if (hook == IntPtr.Zero) return;
+                      Msg m;
+                      while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { }
+                      UnhookWindowsHookEx(hook);
+                  });
+                  thread.IsBackground = true;
+                  thread.Start();
+                  ready.WaitOne(5000);
+                  return hook != IntPtr.Zero;
+              }
+
+              public static void StopHook() {
+                  if (thread == null || hook == IntPtr.Zero) return;
+                  PostThreadMessageW(hookThread, 0x12, UIntPtr.Zero, IntPtr.Zero);
+                  thread.Join(5000);
+              }
+
+              public static int Count() { lock (keys) return keys.Count; }
+
+              // The injected keys in order, by name: "Ctrl down, V down, ...".
+              public static string Order() {
+                  lock (keys) {
+                      var s = new List<string>();
+                      foreach (Key k in keys) {
+                          string name = k.Scan == 29 ? "Ctrl" : k.Scan == 47 ? "V" : k.Scan == 42 ? "Shift" : "another key";
+                          s.Add(name + (k.Down ? " down" : " up"));
+                      }
+                      return string.Join(", ", s);
+                  }
+              }
+
+              // The clipboard sequence number as that key went down, or -1
+              // unless it went down exactly once.
+              public static long SeqAtDown(uint scan) {
+                  lock (keys) {
+                      long seq = -1;
+                      int n = 0;
+                      foreach (Key k in keys) if (k.Scan == scan && k.Down) { seq = k.Seq; n++; }
+                      return n == 1 ? seq : -1;
+                  }
+              }
+          }
+          '@
+
+          function Read-Shared([string]$path) {
+            if (-not (Test-Path -LiteralPath $path)) { return '' }
+            try {
+              $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+              $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+              try { return [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)).ReadToEnd() }
+              finally { $fs.Dispose() }
+            } catch { return '' }
+          }
+          # The lines of $text after the workflow's PAIRING_MASK, or $null if
+          # sed did not run cleanly.
+          function Mask-Lines([string]$text) {
+            $tmpIn = (Join-Path $work 'mask-in.txt').Replace('\', '/')
+            [IO.File]::WriteAllText($tmpIn, $text, $utf8)
+            try {
+              $out = @(& $sed -E -f $maskPath $tmpIn 2>$null)
+              if ($LASTEXITCODE -ne 0) { return $null }
+              return ,$out
+            } catch {
+              return $null
+            } finally {
+              Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
+            }
+          }
+          # Whether $text holds $pattern, in either case.
+          function Has-Leak([string]$text, [string]$pattern) {
+            $text.IndexOf($pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0
+          }
+          # Prints $text through the mask. A line that shows copied content
+          # (the copy's marker or a leak pattern) is not printed; if the mask
+          # did not run, nothing is.
+          function Show-Masked([string]$label, [string]$text) {
+            Write-Host "--- $label"
+            if (-not $text) { return }
+            $lines = Mask-Lines $text
+            if ($null -eq $lines) {
+              Write-Host '<not printed: the mask did not run>'
+              $maskState.failed = $true
+              return
+            }
+            foreach ($l in $lines) {
+              $l = $l.TrimEnd("`r")
+              if (-not $l) { continue }
+              $hit = $false
+              foreach ($m in $marks) { if (Has-Leak $l $m) { $hit = $true } }
+              foreach ($m in $leaks) { if (Has-Leak $l $m) { $hit = $true } }
+              if ($hit) { Write-Host '<line not printed: it shows copied content>' } else { Write-Host $l }
+            }
+          }
+          # Only a log's clipboard and test lines, which give type and size.
+          function Show-Clip([string]$path) {
+            $l = @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -match '\] (clipboard|test): ' })
+            Show-Masked "$(Split-Path -Leaf $path): clipboard and test lines" ($l -join "`n")
+          }
+          function Sha([byte[]]$b) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() }
+          function Mark { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
+          function Count-Lines([string]$path, [string]$pattern) {
+            @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -match $pattern }).Count
+          }
+          function Wait-Log([string]$path, [string]$pattern, [int]$count, [int]$limitMs) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $limitMs) {
+              if ((Count-Lines $path $pattern) -ge $count) { return $true }
+              Start-Sleep -Milliseconds 20
+            }
+            return ((Count-Lines $path $pattern) -ge $count)
+          }
+
+          $fail = [Collections.Generic.List[string]]::new()
+          $marks = [Collections.Generic.List[string]]::new()
+          # Slices of the generated text, and what no log may show (filled at
+          # the end, never printed).
+          $slices = [Collections.Generic.List[string]]::new()
+          $leaks = [Collections.Generic.List[string]]::new()
+          $ranAll = $false
+          $hooked = $false
+          $procs = [Collections.Generic.List[Diagnostics.Process]]::new()
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $root = (Get-Location).Path
+          $bin = Join-Path $root 'target\release'
+          $work = Join-Path $env:RUNNER_TEMP 'clip-paste'
+          $seam = Join-Path $work 'client'
+          New-Item -ItemType Directory -Force -Path $seam | Out-Null
+          $hostOut = Join-Path $work 'host.out'
+          $hostErr = Join-Path $work 'host.err'
+          $cliOut = Join-Path $work 'client.out'
+          $cliErr = Join-Path $work 'client.err'
+          $pairOut = Join-Path $work 'pair.out'
+          $pairErr = Join-Path $work 'pair.err'
+          $received = Join-Path $seam 'received'
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $maskState = @{ failed = $false }
+
+          # The sed of Git for Windows, which the bash steps run.
+          $sed = $null
+          $gitCmd = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($gitCmd) {
+            $c = Join-Path (Split-Path -Parent (Split-Path -Parent $gitCmd.Source)) 'usr\bin\sed.exe'
+            if (Test-Path -LiteralPath $c) { $sed = $c }
+          }
+          if (-not $sed) {
+            $c = Get-Command sed.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) { $sed = $c.Source }
+          }
+          $env:LC_ALL = 'C'
+          $maskPath = (Join-Path $work 'pairing-mask.sed').Replace('\', '/')
+          [IO.File]::WriteAllText($maskPath, "$env:PAIRING_MASK`n", $utf8)
+          # The mask is checked on a made-up pairing string before the test
+          # starts: if it fails, the test does not run and nothing is printed.
+          $probeKey = Mark
+          $probe = $null
+          if ($sed) { $probe = Mask-Lines ('before hs' + '1.' + $probeKey + "-_x after`n") }
+          if ($null -eq $probe -or $probe.Count -ne 1 -or $probe[0].Contains($probeKey) -or $probe[0] -match 'hs1\.[A-Za-z0-9_-]' -or
+              -not $probe[0].StartsWith('before hs1.') -or -not $probe[0].TrimEnd("`r").EndsWith(' after')) {
+            Write-Host 'the log mask failed its check: the test did not run'
+            exit 1
+          }
+          $textLen = 131072
+          $pasteLine = 'clipboard: paste \(ctrl-v\) during a copy: '
+          $heldLine = $pasteLine + 'held [0-9]+ ms \(the copy arrived, 5 input events\), [0-9]+ bytes left, estimated [0-9]+ ms$'
+
+          try {
+            # The host uses this runner's own clipboard: it starts before the
+            # test seam's variables are set, and only the client gets them.
+            $hostArgs = "--file `"$root\testdata\testsrc_720p.h264`" --bitrate 32 --once --port 45816 --no-upnp --no-dht --config-dir `"$work\hostcfg`""
+            $procs.Add((Start-Process -FilePath "$bin\hyperspace-host.exe" -ArgumentList $hostArgs -WorkingDirectory $root `
+              -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr -NoNewWindow -PassThru))
+
+            $pairFile = Join-Path $work 'hostcfg\pairing.txt'
+            for ($i = 0; $i -lt 100 -and -not ((Test-Path $pairFile) -and (Get-Item $pairFile).Length -gt 0); $i++) { Start-Sleep -Milliseconds 200 }
+            $pairing = (Get-Content -Raw $pairFile).Trim()
+            $pp = Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "pair `"$pairing`" --config-dir `"$work\clientcfg`"" `
+              -RedirectStandardOutput $pairOut -RedirectStandardError $pairErr -NoNewWindow -PassThru -Wait
+            $pairing = $null
+            if ($pp.ExitCode -ne 0) { throw 'the client could not pair' }
+
+            # The client's copy, made before it starts: exactly 128 KiB of
+            # ASCII text, a random marker then base64, with no line break.
+            $m1 = Mark; $marks.Add($m1)
+            $b64 = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(98304))
+            $t1 = $m1 + ' ' + $b64.Substring(0, $textLen - $m1.Length - 1)
+            $slices.Add($t1.Substring($textLen / 2, 32))
+            $b1 = [Text.Encoding]::ASCII.GetBytes($t1)
+            if ($b1.Length -ne $textLen) { throw "the generated text has $($b1.Length) bytes, not $textLen" }
+            $want = Sha $b1
+            [IO.File]::WriteAllBytes((Join-Path $seam 'text'), $b1)
+            [IO.File]::WriteAllText((Join-Path $seam 'seq.tmp'), '1')
+            Move-Item -Force (Join-Path $seam 'seq.tmp') (Join-Path $seam 'seq')
+
+            if (-not [Paste]::StartHook()) { throw "the keyboard hook could not be set (error $([Paste]::HookError))" }
+            $hooked = $true
+            $seq0 = [long][Paste]::GetClipboardSequenceNumber()
+
+            $env:HYPERSPACE_TEST_CLIPBOARD = $seam
+            $env:HYPERSPACE_TEST_PASTE = '1'
+            $procs.Add((Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "127.0.0.1:45816 --config-dir `"$work\clientcfg`" --headless" `
+              -WorkingDirectory $root -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -NoNewWindow -PassThru))
+            Remove-Item Env:HYPERSPACE_TEST_CLIPBOARD
+            Remove-Item Env:HYPERSPACE_TEST_PASTE
+            if (-not (Wait-Log $hostErr 'clipboard: on$' 1 30000)) { throw 'the host never said "clipboard: on"' }
+
+            # The host says how long it held the paste once it lets V go.
+            if (-not (Wait-Log $hostErr $pasteLine 1 20000)) { $fail.Add('the host logged no paste line within 20 s') }
+
+            # The client's text on the PC's clipboard, read between two equal
+            # sequence numbers; only whether it matches is printed.
+            $textSeq = -1
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt 15000) {
+              $s1 = [long][Paste]::GetClipboardSequenceNumber()
+              $b = [Paste]::Get(13)
+              $s2 = [long][Paste]::GetClipboardSequenceNumber()
+              if ($b -and $s1 -eq $s2) {
+                $s = [Text.Encoding]::Unicode.GetString($b)
+                $z = $s.IndexOf([char]0)
+                if ($z -ge 0) { $s = $s.Substring(0, $z) }
+                if ((Sha ([Text.Encoding]::UTF8.GetBytes($s))) -eq $want) { $textSeq = $s1; break }
+              }
+              Start-Sleep -Milliseconds 20
+            }
+            Write-Host "clipboard text on the PC matches the copy: $(if ($textSeq -ge 0) { 'yes' } else { 'no' })"
+            if ($textSeq -lt 0) { $fail.Add("the PC's clipboard text does not match the client's copy") }
+
+            # The six keys the host injected, in order, and the clipboard's
+            # sequence number as V went down: past the one before the copy
+            # (the write came first), and still the final one.
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ([Paste]::Count() -lt 6 -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 20 }
+            Start-Sleep -Milliseconds 500
+            $order = [Paste]::Order()
+            $final = [long][Paste]::GetClipboardSequenceNumber()
+            Write-Host "keys the host injected, in order: $order"
+            if ([Paste]::Count() -eq 0) {
+              $fail.Add('the keyboard hook saw no injected key')
+            } elseif ($order -ne 'Ctrl down, V down, V up, Ctrl up, Shift down, Shift up') {
+              $fail.Add('expected Ctrl down, V down, V up, Ctrl up, Shift down, Shift up, each once')
+            }
+            $vSeq = [Paste]::SeqAtDown(47)
+            $atV = if ($vSeq -ge 0) { "$vSeq" } else { 'none' }
+            Write-Host "clipboard sequence number: before the copy $seq0, at V $atV, final $final"
+            if ($vSeq -ge 0 -and $vSeq -eq $seq0) { $fail.Add('V went down before the copy was written to the PC''s clipboard') }
+            if ($vSeq -ge 0 -and $vSeq -ne $final) { $fail.Add('the clipboard sequence number at V is not the final one') }
+            if ($textSeq -ge 0 -and $textSeq -ne $final) { $fail.Add('the client''s text was read at a sequence number other than the final one') }
+
+            $pastes = Count-Lines $hostErr $pasteLine
+            $held = Count-Lines $hostErr $heldLine
+            $early = Count-Lines $hostErr ($pasteLine + '.*(time limit|not held|already waited)')
+            if ($pastes -ne 1 -or $held -ne 1 -or $early -ne 0) {
+              $fail.Add("expected one paste line, held until the copy arrived; got $pastes paste lines, $held of them held until the copy arrived")
+            }
+            if ((Count-Lines $cliErr 'test: Ctrl\+V sent after the first chunk of a copy$') -ne 1) { $fail.Add('the client did not say once that it sent Ctrl+V') }
+            if ((Count-Lines $hostErr "clipboard: received text \($textLen bytes\)$") -ne 1) { $fail.Add("the host did not receive the $textLen-byte text exactly once") }
+            $ranAll = $true
+          } catch {
+            $fail.Add("the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
+          } finally {
+            foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+            Start-Sleep -Milliseconds 500
+            if ($hooked) { [Paste]::StopHook() }
+          }
+
+          # No log shows copied content: the marker as it is and as a decimal
+          # list (a derived Debug of its UTF-8 bytes or UTF-16 units, and of
+          # its UTF-16 bytes), and a slice from the middle of the text. The
+          # patterns stay in memory and only file names are printed; lines
+          # that show a pattern are not printed either.
+          function Dec([byte[]]$b) { ($b | ForEach-Object { [string]$_ }) -join ', ' }
+          foreach ($m in $marks) {
+            $leaks.Add($m)
+            $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($m))))
+            $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($m))))
+          }
+          foreach ($s in $slices) { $leaks.Add($s) }
+          # The search proves something only with every pattern there and
+          # none empty, and with a search that finds what it looks for.
+          $empty = @($leaks | Where-Object { -not $_ }).Count
+          if ($empty -ne 0 -or $leaks.Count -ne (3 * $marks.Count + $slices.Count) -or
+              ($ranAll -and ($marks.Count -ne 1 -or $slices.Count -ne 1)) -or
+              (Dec ([byte[]](1, 22, 255))) -ne '1, 22, 255' -or -not (Has-Leak 'x 0A1B y' '0a1b')) {
+            $fail.Add('the leak search patterns are missing or empty, so the search proves nothing')
+          }
+          foreach ($f in @($hostOut, $hostErr, $cliOut, $cliErr, $pairOut, $pairErr, $received)) {
+            $t = Read-Shared $f
+            $hits = @($leaks | Where-Object { Has-Leak $t $_ }).Count
+            if ($hits -gt 0) { $fail.Add("$(Split-Path -Leaf $f) shows copied content") }
+          }
+          Show-Clip $hostErr
+          Show-Clip $cliErr
+          Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
+          if ($fail.Count -gt 0) {
+            Show-Masked 'FAILED' ($fail -join "`n")
+            exit 1
+          }
+          if ($maskState.failed) {
+            Write-Host 'FAILED: a log was not printed because the mask did not run'
+            exit 1
+          }
+          Write-Host 'paste during a copy on the PC clipboard: OK'
+          exit 0
       - name: Find the host through the public lookup network (live internet)
         # Depends on the public BitTorrent DHT being reachable from the runner.
         continue-on-error: true
