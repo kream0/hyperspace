@@ -1,6 +1,7 @@
 //! hyperspace-host: streams this machine's desktop to a hyperspace client and
 //! applies the client's keyboard/mouse input.
 
+mod clipboard;
 mod file_source;
 mod focus;
 mod inject;
@@ -49,7 +50,8 @@ OPTIONS:
     --bitrate <MBIT>      Video bitrate; overrides the client's request
     --max-fps <N>         Cap the frame rate regardless of the client's request
     --packet-size <N>     Max UDP payload on the LAN [default: 1400; 1232 is used across the internet]
-    --view-only           Ignore remote keyboard/mouse
+    --view-only           Ignore remote keyboard/mouse (and share no clipboard)
+    --no-clipboard        Do not share the clipboard with the client
     --once                Exit when the first session ends
     --dump <FILE>         Also write the encoded stream to FILE (Annex B)
     --file <FILE>         Stream an Annex B .h264/.h265 file instead of the desktop
@@ -83,6 +85,7 @@ struct Extra {
     new_key: bool,
     config_dir: PathBuf,
     relay: RelayArg,
+    no_clipboard: bool,
 }
 
 fn parse_args() -> Result<(Config, Mode, Extra), String> {
@@ -93,6 +96,7 @@ fn parse_args() -> Result<(Config, Mode, Extra), String> {
         new_key: false,
         config_dir: config_dir(),
         relay: RelayArg::Unset,
+        no_clipboard: false,
     };
     let mut cfg = Config {
         bind: None,
@@ -181,6 +185,7 @@ fn parse_args() -> Result<(Config, Mode, Extra), String> {
                 cfg.packet_size = n;
             }
             "--view-only" => cfg.view_only = true,
+            "--no-clipboard" => extra.no_clipboard = true,
             "--once" => cfg.once = true,
             "--dump" => cfg.dump = Some(val("--dump")?.into()),
             "--file" => cfg.source = SourceKind::File(val("--file")?.into()),
@@ -346,8 +351,12 @@ fn relay_target(local: SocketAddr) -> SocketAddr {
 
 /// Binds the server's socket, then takes the relay setting: a run that fails
 /// to start saves nothing.
-fn start_server(cfg: &Config, extra: &Extra) -> Result<(server::Server, Option<RelayUrl>), String> {
-    let server = server::Server::new(cfg.clone())?;
+fn start_server(
+    cfg: &Config,
+    extra: &Extra,
+    clipboard: hyperspace_proto::clip::Setting,
+) -> Result<(server::Server, Option<RelayUrl>), String> {
+    let server = server::Server::new(cfg.clone(), clipboard)?;
     log!(
         "hyperspace-host {} listening on udp {}",
         env!("CARGO_PKG_VERSION"),
@@ -425,7 +434,8 @@ fn serve(mut cfg: Config, extra: Extra) -> Result<(), String> {
         }
     }
     cfg.key = load_key(&extra)?;
-    let (mut server, relay) = start_server(&cfg, &extra)?;
+    let clipboard = clipboard::setting(extra.no_clipboard, cfg.view_only);
+    let (mut server, relay) = start_server(&cfg, &extra, clipboard)?;
     let local = server.local_addr();
     // Kept until the server stops: dropping it closes the relay link.
     let mut bridge = None;
@@ -574,6 +584,7 @@ fn self_test(cfg: Config, frames: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperspace_proto::clip::Setting;
 
     #[test]
     fn a_closing_console_waits_for_the_goodbyes_and_no_longer() {
@@ -636,7 +647,15 @@ mod tests {
     }
 
     fn extra(dir: &std::path::Path, relay: RelayArg) -> Extra {
-        Extra { upnp: false, dht: false, public_host: None, new_key: false, config_dir: dir.to_path_buf(), relay }
+        Extra {
+            upnp: false,
+            dht: false,
+            public_host: None,
+            new_key: false,
+            config_dir: dir.to_path_buf(),
+            relay,
+            no_clipboard: false,
+        }
     }
 
     /// A directory of this test's own, not created yet.
@@ -671,12 +690,16 @@ mod tests {
         let url = RelayUrl::parse("wss://relay.example").unwrap();
         let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = taken.local_addr().unwrap();
-        let e = start_server(&listening_on(addr), &extra(&dir, RelayArg::Set(url.clone()))).err().expect("the port is taken");
+        let e = start_server(&listening_on(addr), &extra(&dir, RelayArg::Set(url.clone())), Setting::Unavailable)
+            .err()
+            .expect("the port is taken");
         assert!(e.starts_with(&format!("cannot bind UDP port {}: ", addr.port())), "{e}");
         assert!(!e.contains("os error"), "{e}");
         assert!(!file.exists(), "{e}");
         // The same run on a free port saves it.
-        let (server, relay) = start_server(&listening_on("127.0.0.1:0".parse().unwrap()), &extra(&dir, RelayArg::Set(url))).unwrap();
+        let (server, relay) =
+            start_server(&listening_on("127.0.0.1:0".parse().unwrap()), &extra(&dir, RelayArg::Set(url)), Setting::Unavailable)
+                .unwrap();
         assert!(server.local_addr().is_some_and(|a| a.port() != 0));
         assert_eq!(relay.map(|u| u.to_string()).as_deref(), Some("wss://relay.example/v1"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "wss://relay.example/v1\n");

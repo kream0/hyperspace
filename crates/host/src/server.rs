@@ -12,6 +12,7 @@
 use crate::focus::{self, FocusWatch};
 use crate::inject::{new_injector, Injector};
 use crate::pipeline::{self, Config, Control, Sink, StreamInfo, StreamRequest};
+use hyperspace_proto::clip::{self, Setting, Share};
 use hyperspace_proto::clock::now_us;
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::Fragmenter;
@@ -48,6 +49,11 @@ const STATS_INTERVAL: Duration = Duration::from_secs(5);
 /// Handshakes answered but not yet confirmed by an encrypted packet.
 const MAX_PENDING: usize = 8;
 const PENDING_TTL: Duration = Duration::from_secs(10);
+/// The socket's read timeout with nothing due sooner: how often the loop
+/// does its housekeeping when no packet comes.
+const READ_TIMEOUT: Duration = Duration::from_millis(20);
+/// How often the clipboard's pending ack goes out.
+const CLIP_TICK_US: u64 = 20_000;
 
 thread_local! {
     static WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -141,14 +147,16 @@ impl Repairs {
 /// The line that closes a session: what it sent, then the repair totals (the
 /// keyframes beside the frames), without the rises of the 5-second line.
 /// `blocked_events` of the input events (keys, clicks, wheel turns) went to
-/// a window with higher rights, which Windows keeps them from.
-fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64, blocked_events: u64) -> String {
+/// a window with higher rights, which Windows keeps them from. `clip`: the
+/// clipboard's totals, when the session shared it.
+fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64, blocked_events: u64, clip: Option<&str>) -> String {
     let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
     let r = Repairs::now(st);
     let input = focus::input_events_text(input_events, blocked_events);
+    let clip = clip.map(|t| format!("; clipboard: {t}")).unwrap_or_default();
     format!(
         "session {session} ended after {secs:.1}s: {} frames ({} keyframes), {:.1} MB, {} retransmits, \
-         {input}, {} keyframe requests, {} resend requests, {} too old to resend",
+         {input}, {} keyframe requests, {} resend requests, {} too old to resend{clip}",
         n(&st.frames),
         r.keyframes,
         n(&st.bytes) as f64 / 1e6,
@@ -167,6 +175,9 @@ pub struct Shared {
     secure: secure::Session,
     session: u32,
     chunk: usize,
+    /// The features byte for the WELCOME: None for a client older than
+    /// 0.4.0, whose HELLO had none.
+    features: Option<u8>,
     welcome: Mutex<Option<Vec<u8>>>,
     info: Mutex<Option<StreamInfo>>,
     video: Mutex<VideoTx>,
@@ -267,7 +278,7 @@ impl Sink for Shared {
             bitrate_kbps: info.bitrate_kbps,
             max_bitrate_kbps: info.max_bitrate_kbps,
             chunk: self.chunk as u16,
-            features: None,
+            features: self.features,
         });
         self.send(&w);
         *self.info.lock().unwrap() = Some(*info);
@@ -371,6 +382,16 @@ struct Session {
     focus: FocusWatch,
     applied_rect: Option<(i32, i32, i32, i32)>,
     client_cursor_serial: u32,
+    /// The session's clipboard, when both sides share it.
+    clip: Option<Share>,
+    /// The video bitrate in kbit/s (0: not known yet), which sets the
+    /// clipboard's pace.
+    video_kbps: u32,
+    /// The stream has started, so the client has its WELCOME: copies made on
+    /// this side are sent from then on.
+    streaming: bool,
+    /// When the clipboard's pending ack next goes out.
+    next_clip_tick: u64,
 }
 
 pub struct Server {
@@ -382,6 +403,10 @@ pub struct Server {
     plain: Vec<u8>,
     /// Loopback addresses of clients that come through the relay.
     relayed: RelayedPeers,
+    /// The clipboard this host shares, for every session.
+    clipboard: Setting,
+    /// The socket's read timeout as last set.
+    read_timeout: Duration,
 }
 
 /// Bind the listening socket. With no explicit address this is one
@@ -426,10 +451,10 @@ fn roamed(from: SocketAddr, relayed: bool, was_wan: bool) -> (String, Option<boo
 }
 
 impl Server {
-    pub fn new(cfg: Config) -> Result<Server, String> {
+    pub fn new(cfg: Config, clipboard: Setting) -> Result<Server, String> {
         let sock =
             bind_socket(cfg.bind, cfg.port).map_err(|e| format!("cannot bind UDP port {}: {}", cfg.port, plain_error(&e)))?;
-        sock.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| plain_error(&e))?;
+        sock.set_read_timeout(Some(READ_TIMEOUT)).map_err(|e| plain_error(&e))?;
         Ok(Server {
             cfg,
             sock: Arc::new(sock),
@@ -438,6 +463,8 @@ impl Server {
             next_session_id: 1,
             plain: Vec::new(),
             relayed: RelayedPeers::new(),
+            clipboard,
+            read_timeout: READ_TIMEOUT,
         })
     }
 
@@ -469,6 +496,7 @@ impl Server {
                 return Ok(());
             }
             self.housekeeping();
+            self.clipboard_turn();
             had_session |= self.session.is_some();
             if self.cfg.once && had_session && self.session.is_none() {
                 return Ok(());
@@ -609,7 +637,24 @@ impl Server {
                     if info.max_bitrate_kbps != 0 {
                         let kbps = kbps.clamp(500.min(info.max_bitrate_kbps), info.max_bitrate_kbps);
                         s.ctl.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                        // The clipboard keeps its pace a quarter of the video's.
+                        s.video_kbps = kbps;
+                        if let Some(share) = s.clip.as_mut() {
+                            share.set_rate(clip::host_rate_bps(kbps), now_us());
+                        }
                     }
+                }
+            }
+            Packet::Clip(c) => {
+                if let Some(share) = s.clip.as_mut() {
+                    let shared = &s.shared;
+                    share.on_chunk(&c, &mut |p: &[u8]| shared.send(p));
+                }
+            }
+            Packet::ClipAck(a) => {
+                if let Some(share) = s.clip.as_mut() {
+                    let shared = &s.shared;
+                    share.on_ack(&a, now_us(), &mut |p: &[u8]| shared.send(p));
                 }
             }
             Packet::Ping { id, t_us, cursor_serial } => {
@@ -654,6 +699,7 @@ impl Server {
             secure: p.secure,
             session: self.next_session_id,
             chunk: datagram - DATA_OVERHEAD - FRAG_HEADER_LEN,
+            features: h.features.map(|_| self.clipboard.features()),
             welcome: Mutex::new(None),
             info: Mutex::new(None),
             video: Mutex::new(VideoTx { dump, ..Default::default() }),
@@ -678,6 +724,15 @@ impl Server {
             if h.bitrate_kbps == 0 { "auto".to_string() } else { format!("{} kbit/s", h.bitrate_kbps) },
             h.codecs
         );
+        // The pace until the stream says its bitrate: the one asked for.
+        let video_kbps = if self.cfg.bitrate_kbps != 0 { self.cfg.bitrate_kbps } else { h.bitrate_kbps };
+        let clip = match self.clipboard.negotiate(h.features, "client") {
+            Ok(backend) => Some(Share::start(backend, datagram, clip::host_rate_bps(video_kbps), now_us())),
+            Err(line) => {
+                log!("{line}");
+                None
+            }
+        };
         let thread = {
             let (cfg, ctl, shared) = (self.cfg.clone(), ctl.clone(), shared.clone());
             std::thread::Builder::new()
@@ -705,7 +760,46 @@ impl Server {
             focus: focus::session_watch(self.cfg.view_only),
             applied_rect: None,
             client_cursor_serial: 0,
+            clip,
+            video_kbps,
+            streaming: false,
+            next_clip_tick: 0,
         });
+    }
+
+    /// The clipboard's turn after every packet or timeout: a send
+    /// opportunity, the pending ack every CLIP_TICK_US, and a read timeout
+    /// short enough for whatever is due next.
+    fn clipboard_turn(&mut self) {
+        let mut timeout = READ_TIMEOUT;
+        if let Some(s) = self.session.as_mut() {
+            if let Some(share) = s.clip.as_mut() {
+                let now = now_us();
+                if !s.streaming {
+                    if let Some(info) = *s.shared.info.lock().unwrap() {
+                        s.streaming = true;
+                        if info.bitrate_kbps != 0 && info.bitrate_kbps != s.video_kbps {
+                            s.video_kbps = info.bitrate_kbps;
+                            share.set_rate(clip::host_rate_bps(info.bitrate_kbps), now);
+                        }
+                    }
+                }
+                let shared = &s.shared;
+                let mut send = |p: &[u8]| shared.send(p);
+                if s.streaming {
+                    share.poll(now, &mut send);
+                }
+                if now >= s.next_clip_tick {
+                    s.next_clip_tick = now + CLIP_TICK_US;
+                    share.tick(&mut send);
+                }
+                let due = share.next_due(now).map_or(s.next_clip_tick, |d| d.min(s.next_clip_tick));
+                timeout = Duration::from_micros(due.saturating_sub(now).clamp(1_000, READ_TIMEOUT.as_micros() as u64));
+            }
+        }
+        if timeout != self.read_timeout && self.sock.set_read_timeout(Some(timeout)).is_ok() {
+            self.read_timeout = timeout;
+        }
     }
 
     fn housekeeping(&mut self) {
@@ -796,9 +890,11 @@ impl Server {
                 s.started_at.elapsed().as_secs_f64(),
                 &s.shared.stats,
                 s.injector.injected(),
-                s.focus.blocked_events()
+                s.focus.blocked_events(),
+                s.clip.as_ref().map(|c| c.totals()).as_deref()
             )
         );
+        // Dropping the session's Share ends its clipboard.
     }
 }
 
@@ -853,17 +949,24 @@ mod tests {
         add(&st.too_old, 1);
         // Totals only: the session is over, there is no rise to show.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52, 0),
+            ended_line(3, 12.34, &st, 52, 0, None),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
              13 keyframe requests, 350 resend requests, 1 too old to resend"
         );
         // Input that went to a window with higher rights, and so did not
         // land: said beside the count.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52, 40),
+            ended_line(3, 12.34, &st, 52, 40, None),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events \
              (40 refused by a window with higher rights), 13 keyframe requests, 350 resend requests, \
              1 too old to resend"
+        );
+        // A session that shared the clipboard: its totals, numbers only.
+        assert_eq!(
+            ended_line(3, 12.34, &st, 52, 0, Some("1 sent (3145728 bytes), 2 received (1500 bytes), 7 chunks resent")),
+            "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
+             13 keyframe requests, 350 resend requests, 1 too old to resend; \
+             clipboard: 1 sent (3145728 bytes), 2 received (1500 bytes), 7 chunks resent"
         );
     }
 

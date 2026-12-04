@@ -767,7 +767,7 @@ impl Setting {
             (Setting::Unavailable, _) => Err("clipboard: not available".into()),
             (Setting::On(_), None) => Err(format!("clipboard: off (the {peer_name} is older than 0.4.0)")),
             (Setting::On(_), Some(f)) if f & wire::feature::CLIPBOARD == 0 => {
-                Err(format!("clipboard: off (turned off on the {peer_name})"))
+                Err(format!("clipboard: off (not shared by the {peer_name})"))
             }
             (Setting::On(b), Some(_)) => Ok(b.clone()),
         }
@@ -865,10 +865,10 @@ impl Share {
         self.tx.next_due(now)
     }
 
-    /// Numbers for the session end line.
+    /// Numbers for the session end line, after "clipboard: ".
     pub fn totals(&self) -> String {
         format!(
-            "clipboard: sent {} ({} bytes), received {} ({} bytes), {} chunks resent",
+            "{} sent ({} bytes), {} received ({} bytes), {} chunks resent",
             self.tx.totals.sent, self.tx.totals.bytes, self.rx.totals.received, self.rx.totals.bytes, self.tx.totals.resent
         )
     }
@@ -1515,7 +1515,7 @@ mod tests {
         assert!(on.negotiate(Some(1), "client").is_ok());
         assert!(on.negotiate(Some(0xff), "client").is_ok());
         assert_eq!(on.negotiate(None, "client").err().unwrap(), "clipboard: off (the client is older than 0.4.0)");
-        assert_eq!(on.negotiate(Some(0xfe), "host").err().unwrap(), "clipboard: off (turned off on the host)");
+        assert_eq!(on.negotiate(Some(0xfe), "host").err().unwrap(), "clipboard: off (not shared by the host)");
         assert_eq!(
             Setting::Off("--view-only").negotiate(Some(1), "client").err().unwrap(),
             "clipboard: off (--view-only)"

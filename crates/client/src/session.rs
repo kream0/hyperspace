@@ -4,6 +4,7 @@
 
 use crate::relay::Relay;
 use hyperspace_bridge::{clause, plain_error, Status};
+use hyperspace_proto::clip::{self, Setting, Share};
 use hyperspace_proto::clock::{now_us, ClockSync};
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::{Action, Frame, Reassembler};
@@ -22,6 +23,9 @@ use std::time::{Duration, Instant};
 
 const HOST_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL_US: u64 = 200_000;
+/// The longest the receive loop sleeps in the socket, and the period of the
+/// clipboard's pending acks.
+const IDLE_WAIT_US: u64 = 20_000;
 /// The head start the host's direct addresses get before the relay joins the
 /// race: on a network where UDP gets through, the direct path wins.
 const RELAY_JOIN_AFTER: Duration = Duration::from_millis(600);
@@ -50,6 +54,8 @@ pub struct Options {
     /// Testing: end the first session this long after it starts, without a
     /// goodbye, as if it were lost (with a relay set, a new connect follows).
     pub cut_first_session: Option<Duration>,
+    /// The clipboard shared in each session, when the host shares it too.
+    pub clipboard: Setting,
 }
 
 /// An established, encrypted path to the host.
@@ -208,7 +214,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
         fps: opts.fps,
         bitrate_kbps: opts.bitrate_kbps,
         max_datagram: opts.max_datagram,
-        features: None,
+        features: Some(opts.clipboard.features()),
     });
     let mut init = Initiator::new(&opts.key, &hello);
     let mut socks: Vec<(UdpSocket, SocketAddr)> = Vec::new();
@@ -745,7 +751,8 @@ fn rate_interval_line(t_us: u64, iv: &IntervalSample) -> String {
 /// Run until `stop` is set, the host goes away, or the socket fails. Sends BYE
 /// on the way out when the exit is ours. `keyframe_every_us` periodically asks
 /// the host for a keyframe, and `cut_after` ends the session without a
-/// goodbye (testing only).
+/// goodbye (testing only). `clipboard` is shared when the host shares its
+/// own; the session's totals are logged at the end.
 #[allow(clippy::too_many_arguments)]
 fn receive_loop(
     conn: &Connection,
@@ -756,6 +763,7 @@ fn receive_loop(
     cut_after: Option<Duration>,
     mut relay: Option<&mut Relay>,
     input_blocked: &mut bool,
+    clipboard: &Setting,
 ) -> Exit {
     let cut_at = cut_after.map(|d| Instant::now() + d);
     let link = &*conn.link;
@@ -780,6 +788,17 @@ fn receive_loop(
     let mut last_forced_kf = start;
     let mut last_rx = Instant::now();
     let mut timeout_ms = 0u64;
+    // Chunks go out at or below the session's datagram, which the chunk the
+    // host chose for video gives back.
+    let datagram = chunk + DATA_OVERHEAD + FRAG_HEADER_LEN;
+    let mut share = match clipboard.negotiate(conn.welcome.features, "host") {
+        Ok(backend) => Some(Share::start(backend, datagram, clip::CLIENT_RATE_BPS, start)),
+        Err(line) => {
+            log!("{line}");
+            None
+        }
+    };
+    let mut next_clip_tick = start + IDLE_WAIT_US;
 
     // Per-interval stats.
     let mut st_start = start;
@@ -797,8 +816,14 @@ fn receive_loop(
         if conn.relayed && relay.as_deref().is_some_and(|r| r.hosts_seen() > conn.hosts_seen) {
             break Exit::NewHost;
         }
-        // Wake quickly while repairs or input acks are pending; otherwise idle.
-        let want_ms = if video.busy() || cursor.busy() || input.has_unacked() { 1 } else { 20 };
+        // Wake quickly while repairs or input acks are pending, and when the
+        // clipboard next has something to send; otherwise idle.
+        let mut want_ms = if video.busy() || cursor.busy() || input.has_unacked() { 1 } else { IDLE_WAIT_US / 1000 };
+        if let Some(share) = share.as_ref() {
+            let now = now_us();
+            let due = share.next_due(now).map_or(next_clip_tick, |d| d.min(next_clip_tick));
+            want_ms = want_ms.min((due.saturating_sub(now) / 1000).max(1));
+        }
         if want_ms != timeout_ms {
             timeout_ms = want_ms;
             let _ = sock.set_read_timeout(Some(Duration::from_millis(want_ms)));
@@ -870,6 +895,16 @@ fn receive_loop(
                         }
                         input_flag(handler, input_blocked, b);
                     }
+                    Some(Packet::Clip(c)) => {
+                        if let Some(share) = share.as_mut() {
+                            share.on_chunk(&c, &mut |p: &[u8]| link.send(p));
+                        }
+                    }
+                    Some(Packet::ClipAck(a)) => {
+                        if let Some(share) = share.as_mut() {
+                            share.on_ack(&a, now_us(), &mut |p: &[u8]| link.send(p));
+                        }
+                    }
                     Some(Packet::Bye(reason)) => break Exit::Host(reason),
                     _ => {}
                 }
@@ -902,6 +937,14 @@ fn receive_loop(
                 link.send(&out);
             }
         });
+        if let Some(share) = share.as_mut() {
+            let mut send = |p: &[u8]| link.send(p);
+            share.poll(now, &mut send);
+            if now >= next_clip_tick {
+                next_clip_tick = now + IDLE_WAIT_US;
+                share.tick(&mut send);
+            }
+        }
 
         let rtt = clock.rtt_us().unwrap_or(5_000);
         input.resend_if_stale(now, (rtt + rtt / 2).clamp(4_000, 100_000));
@@ -981,6 +1024,9 @@ fn receive_loop(
         }
     };
 
+    if let Some(share) = share.take() {
+        log!("clipboard: {}", share.totals());
+    }
     if exit == Exit::Local {
         for _ in 0..3 {
             link.send(&wire::bye(bye::QUIT));
@@ -1052,6 +1098,7 @@ pub fn run_sessions(
             cut.take(),
             relay.as_deref_mut(),
             &mut input_blocked,
+            &opts.clipboard,
         );
         input_flag_session_ended(handler, &mut input_blocked);
         if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {

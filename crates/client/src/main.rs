@@ -1,5 +1,6 @@
 //! hyperspace-client: shows a hyperspace host's desktop and forwards input.
 
+mod clipboard;
 mod headless;
 #[cfg(target_os = "macos")]
 mod keymap;
@@ -36,6 +37,7 @@ OPTIONS:
     --config-dir <DIR>    Where the remembered host is kept
     --fullscreen          Start in fullscreen
     --cmd-as-ctrl         Send the Command key as Ctrl instead of the Windows key
+    --no-clipboard        Do not share the clipboard with the host
     --stats               Print stream statistics every second
     --headless            No window: receive and validate the stream only
     --frames <N>          Exit after N frames (testing)
@@ -68,6 +70,7 @@ pub struct Args {
     pub max_datagram: u16,
     pub fullscreen: bool,
     pub cmd_as_ctrl: bool,
+    pub no_clipboard: bool,
     pub stats: bool,
     pub headless: bool,
     pub frames: Option<u64>,
@@ -133,6 +136,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--config-dir" => dir = val("--config-dir")?.into(),
             "--fullscreen" => a.fullscreen = true,
             "--cmd-as-ctrl" => a.cmd_as_ctrl = true,
+            "--no-clipboard" => a.no_clipboard = true,
             "--stats" => a.stats = true,
             "--headless" => a.headless = true,
             "--frames" => a.frames = Some(val("--frames")?.parse().map_err(|_| "invalid --frames")?),
@@ -231,6 +235,7 @@ impl Args {
             max_datagram: 0,
             fullscreen: false,
             cmd_as_ctrl: false,
+            no_clipboard: false,
             stats: false,
             headless: !cfg!(target_os = "macos"),
             frames: None,
@@ -256,6 +261,7 @@ impl Args {
             // must never drop its session for a test.
             cut_first_session: (self.headless && self.test_reconnect)
                 .then_some(std::time::Duration::from_secs(2)),
+            clipboard: clipboard::setting(self.no_clipboard),
         }
     }
 
@@ -327,6 +333,14 @@ mod tests {
         assert_eq!(a.session_options(60).cut_first_session, Some(std::time::Duration::from_secs(2)));
         a.test_reconnect = false;
         assert_eq!(a.session_options(60).cut_first_session, None);
+    }
+
+    #[test]
+    fn no_clipboard_reaches_the_sessions() {
+        let mut a = Args::defaults();
+        assert!(!matches!(a.session_options(60).clipboard, hyperspace_proto::clip::Setting::Off(_)));
+        a.no_clipboard = true;
+        assert_eq!(format!("{:?}", a.session_options(60).clipboard), "Off(--no-clipboard)");
     }
 
     /// What `pair` does with a host.txt it cannot use: the load finds no
