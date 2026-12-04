@@ -10,7 +10,7 @@ use super::hr_str;
 use hyperspace_proto::clip::{Backend, Item, Setting, PNG_CAP, TEXT_CAP};
 use hyperspace_proto::log;
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, IUnknown, PCWSTR};
@@ -98,14 +98,28 @@ struct State {
     /// Set by activate when the clipboard still holds that copy: the
     /// thread reads it again, and it is offered again.
     reread: bool,
-    /// Received copies handed to the thread and not yet written (or
-    /// dropped).
-    writing: u32,
+    /// The newest received copy, waiting for the thread to set it. A newer
+    /// one replaces it: only the newest is ever set, so at most two are
+    /// held, this one and the one the thread is setting.
+    pending: Option<Vec<Item>>,
+    /// The thread took a received copy and is not done setting it (or
+    /// giving up on it).
+    writing: bool,
 }
 
 impl State {
     fn new() -> State {
-        State { active: false, gen: 0, start_seq: 0, copy: None, taken: None, redo: None, reread: false, writing: 0 }
+        State {
+            active: false,
+            gen: 0,
+            start_seq: 0,
+            copy: None,
+            taken: None,
+            redo: None,
+            reread: false,
+            pending: None,
+            writing: false,
+        }
     }
 
     /// A session begins, the clipboard's sequence number being `seq`.
@@ -114,6 +128,7 @@ impl State {
         self.active = true;
         self.start_seq = seq;
         self.copy = None;
+        self.pending = None;
         // The copy the last session did not get across goes again only if
         // the clipboard has not changed since it was taken.
         self.reread = self.redo.take() == Some(seq);
@@ -135,8 +150,9 @@ impl State {
         self.redo = self.taken;
     }
 
-    /// A received copy is handed to the thread. False outside a session.
-    fn queue(&mut self) -> bool {
+    /// A received copy for the thread to set. It replaces one the thread
+    /// has not taken yet. False outside a session: it is dropped.
+    fn queue(&mut self, items: Vec<Item>) -> bool {
         if !self.active {
             return false;
         }
@@ -144,23 +160,32 @@ impl State {
         // not offered again.
         self.taken = None;
         self.redo = None;
-        self.writing = self.writing.saturating_add(1);
+        self.pending = Some(items);
         true
     }
 
-    /// The thread is done with `n` received copies, written or not.
-    fn wrote(&mut self, n: u32) {
-        self.writing = self.writing.saturating_sub(n);
+    /// The thread takes the newest received copy, with the session it
+    /// belongs to. Not settled until `wrote`.
+    fn take_pending(&mut self) -> Option<(u64, Vec<Item>)> {
+        let items = self.pending.take()?;
+        self.writing = true;
+        Some((self.gen, items))
+    }
+
+    /// The thread is done with the copy it took, set or not.
+    fn wrote(&mut self) {
+        self.writing = false;
     }
 
     fn settled(&self) -> bool {
-        self.writing == 0
+        self.pending.is_none() && !self.writing
     }
 
     fn deactivate(&mut self) {
         self.gen = self.gen.wrapping_add(1);
         self.active = false;
         self.copy = None;
+        self.pending = None;
         self.reread = false;
     }
 
@@ -181,6 +206,7 @@ impl fmt::Debug for State {
             .field("gen", &self.gen)
             .field("start_seq", &self.start_seq)
             .field("copy", &self.copy)
+            .field("pending", &self.pending)
             .field("taken", &self.taken)
             .field("redo", &self.redo)
             .field("reread", &self.reread)
@@ -193,14 +219,25 @@ fn lock(st: &Mutex<State>) -> MutexGuard<'_, State> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Marks the received copy the thread took as done when dropped: after its
+/// write, and while a panic unwinds (tests unwind; the release build
+/// aborts), so `settled` never stays false for a copy no one sets.
+struct Done(Arc<Mutex<State>>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        lock(&self.0).wrote();
+    }
+}
+
 fn seq_now() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
 struct WinClipboard {
+    /// Shared with the clipboard thread, which takes received copies from
+    /// it.
     st: Arc<Mutex<State>>,
-    /// Received copies for the thread to set, with the session they belong to.
-    cmd: Mutex<Sender<(u64, Vec<Item>)>>,
 }
 
 impl Backend for WinClipboard {
@@ -214,10 +251,7 @@ impl Backend for WinClipboard {
     }
 
     fn apply(&self, items: Vec<Item>) {
-        let mut st = lock(&self.st);
-        if st.queue() && self.cmd.lock().unwrap_or_else(|e| e.into_inner()).send((st.gen, items)).is_err() {
-            st.wrote(1);
-        }
+        lock(&self.st).queue(items);
     }
 
     fn undelivered(&self) {
@@ -244,7 +278,7 @@ impl WinClipboard {
 
     /// Every received copy is on the PC's clipboard, or the thread gave up
     /// on it (clipboard busy, image not converted): false only while the
-    /// thread still has copies queued or is writing one. Lock only.
+    /// thread still has a copy waiting or is setting one. Lock only.
     pub fn settled_impl(&self) -> bool {
         lock(&self.st).settled()
     }
@@ -252,10 +286,9 @@ impl WinClipboard {
 
 fn spawn() -> Option<Arc<WinClipboard>> {
     let st = Arc::new(Mutex::new(State::new()));
-    let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let shared = st.clone();
-    let spawned = std::thread::Builder::new().name("clipboard".into()).spawn(move || match Worker::new(shared, cmd_rx) {
+    let spawned = std::thread::Builder::new().name("clipboard".into()).spawn(move || match Worker::new(shared) {
         Ok(worker) => {
             let _ = ready_tx.send(Ok(()));
             worker.run();
@@ -269,7 +302,7 @@ fn spawn() -> Option<Arc<WinClipboard>> {
         return None;
     }
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Some(Arc::new(WinClipboard { st, cmd: Mutex::new(cmd_tx) })),
+        Ok(Ok(())) => Some(Arc::new(WinClipboard { st })),
         Ok(Err(e)) => {
             log!("clipboard: could not start ({e})");
             None
@@ -292,6 +325,15 @@ struct Formats {
     cloud: u32,
 }
 
+impl Formats {
+    /// Every private-copy marker has an id. Without one, a copy marked with
+    /// it could not be told private, so the clipboard does not start. "PNG"
+    /// may be missing: images are then read and set as bitmaps only.
+    fn markers_ok(&self) -> bool {
+        [self.exclude, self.ignore, self.history, self.cloud].iter().all(|&x| x != 0)
+    }
+}
+
 /// Lines said at most once per session.
 #[derive(Default)]
 struct Told {
@@ -306,7 +348,6 @@ struct Worker {
     fmt: Formats,
     wic: Option<IWICImagingFactory>,
     st: Arc<Mutex<State>>,
-    cmd: Receiver<(u64, Vec<Item>)>,
     gen: u64,
     active: bool,
     /// The last sequence number read, written, or taken as seen.
@@ -485,7 +526,18 @@ fn dib_skipped(e: DibError, n: usize) {
 }
 
 impl Worker {
-    fn new(st: Arc<Mutex<State>>, cmd: Receiver<(u64, Vec<Item>)>) -> Result<Worker, String> {
+    fn new(st: Arc<Mutex<State>>) -> Result<Worker, String> {
+        // Registered before the window: a failure leaves nothing to clean up.
+        let fmt = Formats {
+            png: register(w!("PNG")),
+            exclude: register(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            ignore: register(w!("Clipboard Viewer Ignore")),
+            history: register(w!("CanIncludeInClipboardHistory")),
+            cloud: register(w!("CanUploadToCloudClipboard")),
+        };
+        if !fmt.markers_ok() {
+            return Err("the PC's clipboard formats could not be registered".into());
+        }
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -503,13 +555,6 @@ impl Worker {
             )
         }
         .map_err(|e| format!("window: {}", hr_str(&e)))?;
-        let fmt = Formats {
-            png: register(w!("PNG")),
-            exclude: register(w!("ExcludeClipboardContentFromMonitorProcessing")),
-            ignore: register(w!("Clipboard Viewer Ignore")),
-            history: register(w!("CanIncludeInClipboardHistory")),
-            cloud: register(w!("CanUploadToCloudClipboard")),
-        };
         let wic = image_factory();
         if wic.is_none() {
             log!("clipboard: no image converter on this PC: only PNG images are shared");
@@ -519,7 +564,6 @@ impl Worker {
             fmt,
             wic,
             st,
-            cmd,
             gen: 0,
             active: false,
             seen: 0,
@@ -569,20 +613,15 @@ impl Worker {
 
     /// Sets the newest received copy, if it belongs to this session.
     fn commands(&mut self) {
-        let mut newest = None;
-        let mut n = 0u32;
-        while let Ok(c) = self.cmd.try_recv() {
-            newest = Some(c);
-            n = n.saturating_add(1);
-        }
-        let Some((gen, items)) = newest else { return };
+        let Some((gen, items)) = lock(&self.st).take_pending() else { return };
+        // Settled once this returns, whether the write worked or not (a busy
+        // clipboard or an image that could not be converted never holds a
+        // paste for long), and on a panic too.
+        let _done = Done(self.st.clone());
         self.sync();
         if gen == self.gen && self.active {
             self.write(items);
         }
-        // Settled whether the write worked or not: a busy clipboard or an
-        // image that could not be converted never holds a paste for long.
-        lock(&self.st).wrote(n);
     }
 
     /// Polls the sequence number, and reads a change once it holds still.
@@ -657,6 +696,9 @@ impl Worker {
                 self.seen = first;
                 return;
             }
+            // Once per session, like every Told line (reset when a session
+            // begins): an app that keeps rewriting its copy would otherwise
+            // add this line every few reads.
             if !self.told.moved {
                 self.told.moved = true;
                 log!("clipboard: not sent: the copy kept changing while it was read");
@@ -696,8 +738,13 @@ impl Worker {
         }
         g.text = match with_data(CF_UNICODETEXT, |b| utf16_units(b, 2 * TEXT_CAP)) {
             Some(Ok(units)) if !units.is_empty() => Some(units),
+            // The scan stops one unit past the limit: the text is longer.
+            Some(Err(n)) if n > 2 * TEXT_CAP => {
+                log!("clipboard: not sent: text (over {} bytes of UTF-16) is over the {} MiB limit", 2 * TEXT_CAP, TEXT_CAP >> 20);
+                None
+            }
             Some(Err(n)) => {
-                log!("clipboard: not sent: text ({n} bytes of UTF-16) is over the {} MiB limit", TEXT_CAP >> 20);
+                log!("clipboard: not sent: text ({n} bytes of UTF-16) could not be copied");
                 None
             }
             _ => None,
@@ -776,8 +823,12 @@ impl Worker {
             log!("clipboard: not sent: image (DIB, {n} bytes) could not be converted");
             return None;
         };
-        match encode_png(wic, &bm) {
-            Ok(p) => Some(p),
+        match encode_png(wic, &bm, PNG_CAP) {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(size)) => {
+                log!("clipboard: not sent: image (DIB, {n} bytes; PNG, {size} bytes) is over the {} MiB limit", PNG_CAP >> 20);
+                None
+            }
             Err(e) => {
                 log!("clipboard: not sent: image (DIB, {n} bytes) could not be converted ({})", hr_str(&e));
                 None
@@ -951,8 +1002,12 @@ fn prepare(wic: Option<&IWICImagingFactory>, items: &[Item]) -> Prepared {
                         );
                         None
                     }
-                    Some(Err(ToDib::Failed)) | None => {
+                    Some(Err(ToDib::Failed)) => {
                         log!("clipboard: received image (PNG, {} bytes) set as PNG only: it could not be decoded", b.len());
+                        None
+                    }
+                    None => {
+                        log!("clipboard: received image (PNG, {} bytes) set as PNG only: no image converter on this PC", b.len());
                         None
                     }
                 };
@@ -984,15 +1039,17 @@ fn to_crlf(s: &str) -> String {
     out
 }
 
-/// The UTF-16 units of clipboard text, up to its first NUL. Err gives the
-/// size in bytes when it is over `max` bytes.
+/// The UTF-16 units of clipboard text, up to its first NUL. Text over
+/// `max` bytes gives Err with where the scan stopped, one unit past `max`:
+/// a long buffer with no NUL is not walked to its end. Err(n) with n <=
+/// `max`: no memory for the copy.
 fn utf16_units(b: &[u8], max: usize) -> Result<Vec<u16>, usize> {
     let mut n = 0;
-    while let Some(u) = b.get(n..n + 2) {
-        if u == [0, 0] {
-            break;
+    while n <= max {
+        match b.get(n..n + 2) {
+            Some(u) if u != [0, 0] => n += 2,
+            _ => break,
         }
-        n += 2;
     }
     if n > max {
         return Err(n);
@@ -1136,7 +1193,12 @@ fn dib_layout(b: &[u8]) -> Result<Layout, DibError> {
         }
         m
     };
-    let colours = (clr_used as usize).checked_mul(4).ok_or(Malformed)?;
+    // A colour table holds at most 256 entries: a larger count is a
+    // damaged header, and its table is never copied.
+    if clr_used > 256 {
+        return Err(Malformed);
+    }
+    let colours = clr_used as usize * 4;
     let px = u64::from(w).checked_mul(u64::from(h)).and_then(|p| p.checked_mul(4)).ok_or(TooLarge)?;
     if px > MAX_BITMAP {
         return Err(TooLarge);
@@ -1325,13 +1387,22 @@ fn png_encoder(
     Ok((stream, enc, frame))
 }
 
-/// Commits the encoder and returns the PNG bytes.
-fn png_finish(stream: &IStream, enc: &IWICBitmapEncoder, frame: &IWICBitmapFrameEncode) -> windows::core::Result<Vec<u8>> {
+/// Commits the encoder and returns the PNG bytes, or Err with their size,
+/// not copied, when they are over `max` bytes.
+fn png_finish(
+    stream: &IStream,
+    enc: &IWICBitmapEncoder,
+    frame: &IWICBitmapFrameEncode,
+    max: usize,
+) -> windows::core::Result<Result<Vec<u8>, usize>> {
     unsafe { frame.Commit() }?;
     unsafe { enc.Commit() }?;
     let mut size = 0u64;
     unsafe { stream.Seek(0, STREAM_SEEK_END, Some(&mut size as *mut u64)) }?;
     let size = usize::try_from(size).map_err(|_| fail())?;
+    if size > max {
+        return Ok(Err(size));
+    }
     let h = unsafe { GetHGlobalFromStream(stream) }?;
     if size > unsafe { GlobalSize(h) } {
         return Err(fail());
@@ -1344,13 +1415,14 @@ fn png_finish(stream: &IStream, enc: &IWICBitmapEncoder, frame: &IWICBitmapFrame
     unsafe {
         let _ = GlobalUnlock(h);
     }
-    out.ok_or_else(fail)
+    out.map(Ok).ok_or_else(fail)
 }
 
-fn encode_png(wic: &IWICImagingFactory, bm: &Bitmap) -> windows::core::Result<Vec<u8>> {
+/// The PNG of a bitmap, or Err with its size when it is over `max` bytes.
+fn encode_png(wic: &IWICImagingFactory, bm: &Bitmap, max: usize) -> windows::core::Result<Result<Vec<u8>, usize>> {
     let (stream, enc, frame) = png_encoder(wic, bm.w, bm.h)?;
     unsafe { frame.WritePixels(bm.h, bm.w * 4, &bm.px) }?;
-    png_finish(&stream, &enc, &frame)
+    png_finish(&stream, &enc, &frame, max)
 }
 
 /// The CF_DIBV5 to set next to a received PNG: 32-bit pixels with alpha,
@@ -1483,8 +1555,11 @@ mod tests {
         assert_eq!(utf16_units(&[0x41, 0, 0x42], 100), Ok(vec![0x41]));
         assert_eq!(utf16_units(&[], 100), Ok(vec![]));
         assert_eq!(utf16_units(&[0, 0], 100), Ok(vec![]));
-        assert_eq!(utf16_units(&le(&[0x41; 10]), 8), Err(20));
+        // Over the limit: the scan stops one unit past it.
+        assert_eq!(utf16_units(&le(&[0x41; 10]), 8), Err(10));
+        assert_eq!(utf16_units(&le(&[0x41; 5]), 8), Err(10));
         assert_eq!(utf16_units(&le(&[0x41; 4]), 8), Ok(vec![0x41; 4]));
+        assert_eq!(utf16_units(&le(&[0x41, 0x41, 0x41, 0x41, 0, 0x41]), 8), Ok(vec![0x41; 4]));
     }
 
     fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -1676,6 +1751,12 @@ mod tests {
                 put(&mut b, 32, u32::MAX);
                 b
             }, Malformed),
+            // The buffer holds all 257 entries: the cap is what refuses it.
+            ("257 colours", {
+                let mut b = dib(40, 2, 2, 24, BI_RGB, &[0; 257 * 4], &[0; 16]);
+                put(&mut b, 32, 257);
+                b
+            }, Malformed),
         ];
         let mut planes = ok.clone();
         planes[12] = 2;
@@ -1684,6 +1765,10 @@ mod tests {
             assert_eq!(dib_layout(&b).err(), Some(want), "{name}");
             assert_eq!(dib_decode(&b).err(), Some(want), "{name}");
         }
+        // 256 colours, the most a table holds: skipped, the pixels follow.
+        let mut b = dib(40, 2, 2, 24, BI_RGB, &[0; 256 * 4], &[0; 16]);
+        put(&mut b, 32, 256);
+        assert_eq!(dib_layout(&b).map(|l| (l.pixels, l.end)), Ok((40 + 1024, b.len())));
         // Exactly 128 MiB of pixels is allowed (it fails later, on length).
         assert_eq!(dib_layout(&dib(40, 4096, 8192, 32, BI_RGB, &[], &[0; 16])), Err(Malformed));
     }
@@ -1696,8 +1781,11 @@ mod tests {
         let mut px = rng.bytes((w * h * 4) as usize);
         px[3] = 200;
         let bm = Bitmap { w, h, px: px.clone() };
-        let png = encode_png(&wic, &bm).unwrap();
+        let png = encode_png(&wic, &bm, PNG_CAP).unwrap().unwrap();
         assert_eq!(png_len(&png), Some(png.len()));
+        // Over the cap given: its size only, nothing copied.
+        assert_eq!(encode_png(&wic, &bm, png.len() - 1).unwrap().map(|p| p.len()), Err(png.len()));
+        assert_eq!(encode_png(&wic, &bm, png.len()).unwrap().map(|p| p.len()), Ok(png.len()));
         let mut g = png_to_dibv5(&wic, &png).unwrap();
         let v5 = g.to_vec();
         assert_eq!(v5.len(), V5_HEADER + px.len());
@@ -1712,7 +1800,7 @@ mod tests {
         let pixels = rng.bytes(stride * h);
         let b = dib(40, w as i32, h as i32, 24, BI_RGB, &[], &pixels);
         let bm = dib_decode(&b).unwrap();
-        let png = encode_png(&wic, &bm).unwrap();
+        let png = encode_png(&wic, &bm, PNG_CAP).unwrap().unwrap();
         let mut g = png_to_dibv5(&wic, &png).unwrap();
         assert_eq!(dib_decode(&g.to_vec()).unwrap().px, bm.px);
     }
@@ -1728,7 +1816,7 @@ mod tests {
             unsafe { frame.WritePixels(n, w * 4, &zeros[..(w * 4 * n) as usize]) }.unwrap();
             done += n;
         }
-        png_finish(&stream, &enc, &frame).unwrap()
+        png_finish(&stream, &enc, &frame, usize::MAX).unwrap().unwrap()
     }
 
     #[test]
@@ -1771,17 +1859,16 @@ mod tests {
         vec![Item::Text(s.into())]
     }
 
-    fn backend() -> (WinClipboard, Arc<Mutex<State>>, Receiver<(u64, Vec<Item>)>) {
+    fn backend() -> (WinClipboard, Arc<Mutex<State>>) {
         let st = Arc::new(Mutex::new(State::new()));
-        let (tx, rx) = mpsc::channel();
-        (WinClipboard { st: st.clone(), cmd: Mutex::new(tx) }, st, rx)
+        (WinClipboard { st: st.clone() }, st)
     }
 
     #[test]
     fn backend_methods_only_touch_state() {
-        let (b, st, rx) = backend();
+        let (b, st) = backend();
         b.apply(text("x"));
-        assert!(rx.try_recv().is_err(), "nothing is set outside a session");
+        assert!(lock(&st).pending.is_none(), "nothing is set outside a session");
         b.activate();
         let gen = lock(&st).gen;
         assert!(b.take_copy().is_none());
@@ -1790,7 +1877,7 @@ mod tests {
         assert!(b.take_copy().is_none());
         assert_eq!(lock(&st).taken, Some(7));
         b.apply(text("z"));
-        assert_eq!(rx.try_recv().map(|(g, i)| (g, i.len())), Ok((gen, 1)));
+        assert_eq!(lock(&st).take_pending().map(|(g, i)| (g, i.len())), Some((gen, 1)));
         assert_eq!(lock(&st).taken, None, "a received copy replaces the one taken");
         b.deactivate();
         lock(&st).copy = Some((8, text("y")));
@@ -1800,46 +1887,63 @@ mod tests {
 
     #[test]
     fn settled_until_the_thread_is_done_writing() {
-        let (b, st, rx) = backend();
+        let (b, st) = backend();
         b.activate();
         assert!(b.settled_impl() && Backend::settled(&b));
         b.apply(text("z"));
-        assert!(!b.settled_impl() && !Backend::settled(&b), "queued");
-        assert_eq!(rx.try_recv().map(|(_, i)| i.len()), Ok(1));
+        assert!(!b.settled_impl() && !Backend::settled(&b), "waiting");
+        assert_eq!(lock(&st).take_pending().map(|(_, i)| i.len()), Some(1));
         assert!(!b.settled_impl(), "being written");
         // What the thread does once the write is over, whether it worked or
         // not.
-        lock(&st).wrote(1);
+        lock(&st).wrote();
         assert!(b.settled_impl() && Backend::settled(&b));
-        // Two copies drained at once: the newest is written, both are done.
+        // Two copies before the thread looks: the newer replaces the older,
+        // and only it is set.
         b.apply(text("1"));
-        b.apply(text("2"));
-        assert_eq!(rx.try_iter().count(), 2);
-        lock(&st).wrote(1);
+        b.apply(vec![Item::Text("2".into()), Item::Png(vec![7; 3])]);
+        assert_eq!(lock(&st).take_pending().map(|(_, i)| i.len()), Some(2), "the newest");
+        assert!(lock(&st).take_pending().is_none(), "one write");
         assert!(!b.settled_impl());
-        lock(&st).wrote(1);
-        assert!(b.settled_impl());
-        // A copy still queued when its session ends: dropped, then done.
+        // A newer copy while one is being set: settled after both.
         b.apply(text("3"));
-        b.deactivate();
-        assert!(!b.settled_impl());
-        assert_eq!(rx.try_iter().count(), 1);
-        lock(&st).wrote(1);
+        lock(&st).wrote();
+        assert!(!b.settled_impl(), "the newer copy waits");
+        assert!(lock(&st).take_pending().is_some());
+        lock(&st).wrote();
         assert!(b.settled_impl());
+        // A copy still waiting when its session ends: dropped.
         b.apply(text("4"));
-        assert!(b.settled_impl(), "nothing queued outside a session");
-        // No thread to write: nothing waits.
-        b.activate();
-        drop(rx);
+        b.deactivate();
+        assert!(b.settled_impl() && lock(&st).pending.is_none());
         b.apply(text("5"));
+        assert!(b.settled_impl(), "nothing waits outside a session");
+        // Nor does one from a session that ended without a deactivate.
+        b.activate();
+        b.apply(text("6"));
+        b.activate();
+        assert!(b.settled_impl() && lock(&st).take_pending().is_none());
+    }
+
+    #[test]
+    fn a_panic_while_a_copy_is_set_still_settles() {
+        let (b, st) = backend();
+        b.activate();
+        b.apply(text("x"));
+        let shared = st.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let taken = lock(&shared).take_pending();
+            let _done = Done(shared.clone());
+            assert!(taken.is_some());
+            panic!("a panic while a copy is set, as this test expects");
+        }));
+        assert!(r.is_err());
         assert!(b.settled_impl());
-        lock(&st).wrote(3);
-        assert_eq!(lock(&st).writing, 0);
     }
 
     #[test]
     fn undelivered_copy_is_offered_again_only_if_unchanged() {
-        let (b, st, _rx) = backend();
+        let (b, st) = backend();
         let mut s = State::new();
         s.activate(10);
         assert_eq!(s.begin(), (10, None));
@@ -1867,7 +1971,7 @@ mod tests {
         // number (a write that did not happen).
         s.copy = Some((14, text("c")));
         assert!(s.take_copy().is_some());
-        assert!(s.queue());
+        assert!(s.queue(text("r")));
         s.undelivered();
         s.deactivate();
         s.activate(14);
@@ -1914,6 +2018,22 @@ mod tests {
     }
 
     #[test]
+    fn every_private_marker_must_register() {
+        let all = Formats { png: 1, exclude: 2, ignore: 3, history: 4, cloud: 5 };
+        assert!(all.markers_ok());
+        assert!(Formats { png: 0, ..all }.markers_ok(), "PNG may be missing");
+        let missing = [
+            Formats { exclude: 0, ..all },
+            Formats { ignore: 0, ..all },
+            Formats { history: 0, ..all },
+            Formats { cloud: 0, ..all },
+        ];
+        for (i, f) in missing.iter().enumerate() {
+            assert!(!f.markers_ok(), "marker {i} missing");
+        }
+    }
+
+    #[test]
     fn private_markers() {
         let f = Formats { png: 1, exclude: 2, ignore: 3, history: 4, cloud: 5 };
         let dw = |v: Option<u32>| move |_: u32| v;
@@ -1952,6 +2072,7 @@ mod tests {
         let tlen = p.text.as_ref().map(|g| g.len).unwrap_or(0);
         let mut st = State::new();
         st.copy = Some((9, vec![Item::Text(t.clone()), Item::Png(b.clone())]));
+        st.pending = Some(vec![Item::Text(t.clone())]);
         let shown = [
             (format!("{grab:?}"), format!("Grab {{ text: Some({} UTF-16 units), image: Some(Png(40 bytes)) }}", units.len())),
             (format!("{dib:?}"), "Grab { text: None, image: Some(Dib(40 bytes)) }".to_string()),
@@ -1963,8 +2084,8 @@ mod tests {
             (
                 format!("{st:?}"),
                 format!(
-                    "State {{ active: false, gen: 0, start_seq: 0, copy: Some((9, [text ({} bytes), image (PNG, 40 bytes)])), \
-                     taken: None, redo: None, reread: false, writing: 0 }}",
+                    "State {{ active: false, gen: 0, start_seq: 0, copy: Some((9, [text ({0} bytes), image (PNG, 40 bytes)])), \
+                     pending: Some([text ({0} bytes)]), taken: None, redo: None, reread: false, writing: false }}",
                     t.len()
                 ),
             ),

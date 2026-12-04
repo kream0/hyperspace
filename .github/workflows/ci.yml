@@ -377,8 +377,14 @@ jobs:
               Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
             }
           }
-          # Prints $text through the mask. A line that shows a copy's marker
-          # is not printed; if the mask did not run, nothing is.
+          # Whether $text holds $pattern, in either case (hex may be printed
+          # in upper case).
+          function Has-Leak([string]$text, [string]$pattern) {
+            $text.IndexOf($pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0
+          }
+          # Prints $text through the mask. A line that shows copied content
+          # (a copy's marker or a leak pattern) is not printed; if the mask
+          # did not run, nothing is.
           function Show-Masked([string]$label, [string]$text) {
             Write-Host "--- $label"
             if (-not $text) { return }
@@ -392,8 +398,9 @@ jobs:
               $l = $l.TrimEnd("`r")
               if (-not $l) { continue }
               $hit = $false
-              foreach ($m in $marks) { if ($l.Contains($m)) { $hit = $true } }
-              if ($hit) { Write-Host '<line not printed: it shows a copy marker>' } else { Write-Host $l }
+              foreach ($m in $marks) { if (Has-Leak $l $m) { $hit = $true } }
+              foreach ($m in $leaks) { if (Has-Leak $l $m) { $hit = $true } }
+              if ($hit) { Write-Host '<line not printed: it shows copied content>' } else { Write-Host $l }
             }
           }
           function Sha([byte[]]$b) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() }
@@ -430,6 +437,11 @@ jobs:
 
           $fail = [Collections.Generic.List[string]]::new()
           $marks = [Collections.Generic.List[string]]::new()
+          # Each generated image, and what no log may show (filled at the
+          # end, never printed).
+          $images = [Collections.Generic.List[byte[]]]::new()
+          $leaks = [Collections.Generic.List[string]]::new()
+          $ranAll = $false
           $procs = [Collections.Generic.List[Diagnostics.Process]]::new()
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $root = (Get-Location).Path
@@ -522,6 +534,7 @@ jobs:
             # PC -> client: an image as "PNG", sent as it is.
             $rgba2 = [Security.Cryptography.RandomNumberGenerator]::GetBytes(200 * 150 * 4)
             $png2 = [Clip]::Png(200, 150, $rgba2)
+            $images.Add($png2)
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $r = [Clip]::SetOne($fmtPng, $png2)
             if ($r) { $fail.Add("setting a PNG: $r") }
@@ -529,6 +542,7 @@ jobs:
 
             # PC -> client: a 24-bit bitmap only, converted to PNG by the host.
             $dib3 = [Clip]::Dib24(63, 47, [Security.Cryptography.RandomNumberGenerator]::GetBytes(63 * 47 * 3))
+            $images.Add($dib3)
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $r = [Clip]::SetOne(8, $dib3)
             if ($r) { $fail.Add("setting a bitmap: $r") }
@@ -562,6 +576,7 @@ jobs:
             $t5 = (New-Text $m5).Replace("`r`n", "`n")
             $rgba5 = [Security.Cryptography.RandomNumberGenerator]::GetBytes(90 * 70 * 4)
             $png5 = [Clip]::Png(90, 70, $rgba5)
+            $images.Add($png5)
             [IO.File]::WriteAllBytes((Join-Path $seam 'text'), [Text.Encoding]::UTF8.GetBytes($t5))
             [IO.File]::WriteAllBytes((Join-Path $seam 'image.png'), $png5)
             [IO.File]::WriteAllText((Join-Path $seam 'seq.tmp'), '1')
@@ -618,6 +633,7 @@ jobs:
             if ($priv -ne 4) { $fail.Add("expected exactly 4 ""marked private"" lines, got $priv") }
             if ((Read-Shared $received).Contains($preSha)) { $fail.Add('the copy made before the session was sent') }
             if ((Count-Lines $hostErr 'clipboard: received ') -ne 1) { $fail.Add('the host did not receive exactly one copy') }
+            $ranAll = $true
           } catch {
             $fail.Add("the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
           } finally {
@@ -625,10 +641,36 @@ jobs:
             Start-Sleep -Milliseconds 500
           }
 
-          # No log shows any copy's marker. Lines that would are not printed.
+          # No log shows copied content: each copy's marker as it is and as a
+          # decimal list (a derived Debug of its UTF-8 bytes or UTF-16 units,
+          # and of its UTF-16 bytes), and a 16-byte slice from the middle of
+          # each generated image, as hex (either case) and as a decimal list.
+          # The patterns stay in memory and only file names are printed;
+          # lines that show a pattern are not printed either.
+          function Dec([byte[]]$b) { ($b | ForEach-Object { [string]$_ }) -join ', ' }
+          foreach ($m in $marks) {
+            $leaks.Add($m)
+            $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($m))))
+            $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($m))))
+          }
+          foreach ($img in $images) {
+            $mid = [byte[]]::new(16)
+            [Array]::Copy($img, [int][Math]::Floor($img.Length / 2), $mid, 0, 16)
+            $leaks.Add([Convert]::ToHexString($mid).ToLowerInvariant())
+            $leaks.Add((Dec $mid))
+          }
+          # The search proves something only with every pattern there and
+          # none empty, and with a search that finds what it looks for.
+          $empty = @($leaks | Where-Object { -not $_ }).Count
+          if ($empty -ne 0 -or $leaks.Count -ne (3 * $marks.Count + 2 * $images.Count) -or
+              ($ranAll -and ($marks.Count -ne 8 -or $images.Count -ne 3)) -or
+              (Dec ([byte[]](1, 22, 255))) -ne '1, 22, 255' -or -not (Has-Leak 'x 0A1B y' '0a1b')) {
+            $fail.Add('the leak search patterns are missing or empty, so the search proves nothing')
+          }
           foreach ($f in @($hostOut, $hostErr, $cliOut, $cliErr, $pairOut, $pairErr, $received)) {
             $t = Read-Shared $f
-            foreach ($m in $marks) { if ($t.Contains($m)) { $fail.Add("$(Split-Path -Leaf $f) shows a copy's marker") } }
+            $hits = @($leaks | Where-Object { Has-Leak $t $_ }).Count
+            if ($hits -gt 0) { $fail.Add("$(Split-Path -Leaf $f) shows copied content") }
           }
           foreach ($f in @($hostErr, $hostOut, $cliErr, $cliOut, $pairOut, $pairErr)) {
             Show-Masked (Split-Path -Leaf $f) (Read-Shared $f)
