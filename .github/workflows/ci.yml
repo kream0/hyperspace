@@ -434,7 +434,7 @@ jobs:
           [ "$(osascript -l JavaScript "$W/topng.js" "$W/b.tiff" "$W/bt.png")" = saved ] || die "no PNG could be made here from the TIFF copy"
           got3=$(grep -m 1 -E "^3 png " "$HC/received" || true)
           if [ "$got3" != "$(want 3 png "$W/bt.png")" ]; then
-            die "the PNG made here from the TIFF copy is not the one the host received ($(size "$W/bt.png") bytes here, $(echo "$got3" | cut -d' ' -f3) there)"
+            die "the PNG made again here from the TIFF differs from the host's (size or sha256: $(size "$W/bt.png") bytes here, $(echo "$got3" | cut -d' ' -f3) there); AppKit's encode may not be repeatable"
           fi
           leak_image "$W/bt.png"
           mk_text "$W/t64.txt" 65536
