@@ -31,6 +31,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, MainThreadMarker};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSRange, NSString};
+use crate::clipboard::tiff_header;
+use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,8 +54,9 @@ const PNG_FILE_TYPE: usize = 4;
 /// uncompressed TIFF of 4 bytes a pixel or more reaches it at or before the
 /// pixel bound; an RGB or compressed one reaches the pixel bound first.
 const TIFF_CAP: usize = 128 << 20;
-/// The largest image made PNG, as 32-bit pixels (width x height x 4 bytes),
-/// checked before it is encoded: the Windows host's limit.
+/// The largest image made PNG, as 32-bit pixels (width x height x 4 bytes):
+/// the Windows host's limit. Checked on the size the TIFF's header gives,
+/// before it is decoded, and again on the decoded image.
 const PIXELS_CAP: u64 = 128 << 20;
 /// How long the first input event after a read waits for the copy to go
 /// out. The network thread polls at least every 20 ms.
@@ -476,6 +479,17 @@ fn data_len(d: &NSData) -> usize {
     unsafe { msg_send![d, length] }
 }
 
+/// The data's bytes, read in place without copying them.
+fn data_bytes(d: &NSData) -> &[u8] {
+    let n = data_len(d);
+    let p: *const c_void = unsafe { msg_send![d, bytes] };
+    if p.is_null() || n == 0 {
+        return &[];
+    }
+    // `bytes` points at `length` bytes, which live as long as `d`.
+    unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n) }
+}
+
 /// Where the image of a copy comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Image {
@@ -494,6 +508,8 @@ enum Skip {
     TiffData(usize),
     /// A TIFF of this many bytes whose image is over [`PIXELS_CAP`].
     TiffPixels(usize),
+    /// A TIFF of this many bytes whose header gives no size that can be read.
+    TiffUnsized(usize),
     /// A TIFF of this many bytes that could not be made PNG.
     TiffFailed(usize),
 }
@@ -507,6 +523,7 @@ impl fmt::Display for Skip {
             Skip::TiffPixels(n) => {
                 write!(f, "image (TIFF, {n} bytes) is too large (over {} MiB as pixels)", PIXELS_CAP >> 20)
             }
+            Skip::TiffUnsized(n) => write!(f, "image (TIFF, {n} bytes): its size could not be read"),
             Skip::TiffFailed(n) => write!(f, "image (TIFF, {n} bytes) could not be made PNG"),
         }
     }
@@ -566,8 +583,8 @@ fn read_text(pb: &AnyObject) -> Result<Option<String>, Skip> {
 }
 
 /// The copy's image as PNG, from `from`. None when it has none; left out
-/// when over a limit, or a TIFF that could not be made PNG. Sizes are
-/// checked before any byte is copied or decoded.
+/// when over a limit, or a TIFF whose size could not be read or that could
+/// not be made PNG. Sizes are checked before any byte is copied or decoded.
 fn read_image(pb: &AnyObject, from: Image) -> Result<Option<Vec<u8>>, Skip> {
     let ty = match from {
         Image::Png => T_PNG,
@@ -583,18 +600,25 @@ fn read_image(pb: &AnyObject, from: Image) -> Result<Option<Vec<u8>>, Skip> {
     }
 }
 
-/// PNG bytes of the first image in a TIFF, within [`TIFF_CAP`] and
-/// [`PIXELS_CAP`].
+/// PNG bytes of the first image in a TIFF, within [`TIFF_CAP`],
+/// [`PIXELS_CAP`] and [`PNG_CAP`].
 fn tiff_to_png(tiff: &NSData) -> Result<Vec<u8>, Skip> {
-    tiff_to_png_within(tiff, TIFF_CAP, PIXELS_CAP)
+    tiff_to_png_within(tiff, TIFF_CAP, PIXELS_CAP, PNG_CAP)
 }
 
-/// [`tiff_to_png`] with its limits: the TIFF's bytes, checked before it is
-/// decoded, and its image as 32-bit pixels, checked before it is encoded.
-fn tiff_to_png_within(tiff: &NSData, max_data: usize, max_pixels: u64) -> Result<Vec<u8>, Skip> {
+/// [`tiff_to_png`] with its limits: the TIFF's bytes, then its image as
+/// 32-bit pixels from its header, both checked before any image is made
+/// from it; the image's pixels again once decoded, before it is encoded;
+/// and the PNG's bytes, before they are copied.
+fn tiff_to_png_within(tiff: &NSData, max_data: usize, max_pixels: u64, max_png: usize) -> Result<Vec<u8>, Skip> {
     let n = data_len(tiff);
     if n > max_data {
         return Err(Skip::TiffData(n));
+    }
+    match tiff_header::check(data_bytes(tiff), max_pixels) {
+        tiff_header::Size::Fits => {}
+        tiff_header::Size::Over => return Err(Skip::TiffPixels(n)),
+        tiff_header::Size::Unreadable => return Err(Skip::TiffUnsized(n)),
     }
     let failed = Skip::TiffFailed(n);
     let cls = AnyClass::get(c"NSBitmapImageRep").ok_or(failed)?;
@@ -612,12 +636,15 @@ fn tiff_to_png_within(tiff: &NSData, max_data: usize, max_pixels: u64) -> Result
     let props = NSDictionary::<NSString, AnyObject>::new();
     let png: Option<Retained<NSData>> =
         unsafe { msg_send![&*rep, representationUsingType: PNG_FILE_TYPE, properties: &*props] };
-    let png = png.ok_or(failed)?.to_vec();
-    if png.is_empty() {
-        Err(failed)
-    } else {
-        Ok(png)
+    let png = png.ok_or(failed)?;
+    let len = data_len(&png);
+    if len == 0 {
+        return Err(failed);
     }
+    if len > max_png {
+        return Err(Skip::Png(len));
+    }
+    Ok(png.to_vec())
 }
 
 /// A copy with these types was marked private by its app.
@@ -683,6 +710,7 @@ fn write_items(pb: &AnyObject, items: &[Item]) -> (isize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::tiff_header::tests::header;
     use std::time::Instant;
 
     const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -1045,7 +1073,7 @@ mod tests {
             assert!(black[..3].iter().all(|&c| c <= 10), "black came back as {:?}", &black[..3]);
             assert!(red[0] > 200 && red[1] < 60 && red[2] < 60, "red came back as {:?}", &red[..3]);
             // Not a TIFF: no PNG, no panic.
-            assert!(tiff_to_png(&NSData::with_bytes(b"not an image")) == Err(Skip::TiffFailed(12)));
+            assert!(tiff_to_png(&NSData::with_bytes(b"not an image")) == Err(Skip::TiffUnsized(12)));
         })
     }
 
@@ -1215,13 +1243,14 @@ mod tests {
             let t = test_tiff();
             let n = t.len();
             let data = NSData::with_bytes(&t);
-            assert!(tiff_to_png_within(&data, n - 1, PIXELS_CAP) == Err(Skip::TiffData(n)));
-            assert!(tiff_to_png_within(&data, n, PIXELS_CAP).is_ok_and(|p| p.starts_with(PNG_SIG)));
+            assert!(tiff_to_png_within(&data, n - 1, PIXELS_CAP, PNG_CAP) == Err(Skip::TiffData(n)));
+            assert!(tiff_to_png_within(&data, n, PIXELS_CAP, PNG_CAP).is_ok_and(|p| p.starts_with(PNG_SIG)));
             // Bytes that are no image are refused as too large when over the
-            // limit, and as failing only under it: the limit comes first.
+            // limit, and as having no size only under it: the limit comes
+            // first.
             let junk = NSData::with_bytes(&[0x5a; 64]);
-            assert!(tiff_to_png_within(&junk, 63, PIXELS_CAP) == Err(Skip::TiffData(64)));
-            assert!(tiff_to_png_within(&junk, 64, PIXELS_CAP) == Err(Skip::TiffFailed(64)));
+            assert!(tiff_to_png_within(&junk, 63, PIXELS_CAP, PNG_CAP) == Err(Skip::TiffData(64)));
+            assert!(tiff_to_png_within(&junk, 64, PIXELS_CAP, PNG_CAP) == Err(Skip::TiffUnsized(64)));
             assert_eq!(TIFF_CAP, 128 << 20);
             assert_eq!(Skip::TiffData(9).to_string(), "image (TIFF, 9 bytes) is over the 128 MiB limit");
         })
@@ -1234,10 +1263,80 @@ mod tests {
             let n = t.len();
             let data = NSData::with_bytes(&t);
             // 4 x 2 pixels are 32 bytes as 32-bit pixels.
-            assert!(tiff_to_png_within(&data, TIFF_CAP, 31) == Err(Skip::TiffPixels(n)));
-            assert!(tiff_to_png_within(&data, TIFF_CAP, 32).is_ok_and(|p| p.starts_with(PNG_SIG)));
+            assert_eq!(tiff_header::size(&t), Some((4, 2)));
+            assert!(tiff_to_png_within(&data, TIFF_CAP, 31, PNG_CAP) == Err(Skip::TiffPixels(n)));
+            assert!(tiff_to_png_within(&data, TIFF_CAP, 32, PNG_CAP).is_ok_and(|p| p.starts_with(PNG_SIG)));
             assert_eq!(PIXELS_CAP, 128 << 20);
             assert_eq!(Skip::TiffPixels(9).to_string(), "image (TIFF, 9 bytes) is too large (over 128 MiB as pixels)");
+            // A header alone, of images over the limit, in both byte orders:
+            // refused as too large, on the size its header gives.
+            for big in [false, true] {
+                for (kind, side) in [(3, 65535), (4, 100_000)] {
+                    let t = header(big, &[(256, kind, 1, side), (257, kind, 1, side)]);
+                    let r = tiff_to_png_within(&NSData::with_bytes(&t), TIFF_CAP, PIXELS_CAP, PNG_CAP);
+                    assert!(r == Err(Skip::TiffPixels(t.len())), "big-endian {big}, type {kind}");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_tiff_whose_size_cannot_be_read_is_refused_and_its_text_still_goes() {
+        autoreleasepool(|_| {
+            let mut big_tiff = test_tiff();
+            big_tiff[2] = 43;
+            let unsized_tiffs = [
+                (b"MM\0\x2a".to_vec(), "cut short"),
+                (big_tiff, "BigTIFF"),
+                (header(true, &[(257, 3, 1, 2)]), "no width"),
+                (header(false, &[(256, 5, 1, 4), (257, 3, 1, 2)]), "a width of another type"),
+                (header(false, &[(256, 3, 1, 4), (257, 3, 1, 2), (256, 3, 1, 4)]), "the width twice"),
+            ];
+            let pb = Private::new();
+            let pb = &*pb.0;
+            for (t, what) in unsized_tiffs {
+                let n = t.len();
+                let r = tiff_to_png_within(&NSData::with_bytes(&t), TIFF_CAP, PIXELS_CAP, PNG_CAP);
+                assert!(r == Err(Skip::TiffUnsized(n)), "{what}");
+                // On the pasteboard with text: the text goes, the image is
+                // named by type and size.
+                let text = random_text(200);
+                assert!(write_items(pb, &[Item::Text(text.clone())]).1);
+                let ok: bool = unsafe { msg_send![pb, setData: &*NSData::with_bytes(&t), forType: &*ns(T_TIFF)] };
+                assert!(ok, "{what}");
+                assert!(read_copy(pb) == Found::Copy(vec![Item::Text(to_lf(text))], vec![Skip::TiffUnsized(n)]), "{what}");
+            }
+            assert_eq!(Skip::TiffUnsized(9).to_string(), "image (TIFF, 9 bytes): its size could not be read");
+        })
+    }
+
+    #[test]
+    fn a_tiff_appkit_writes_gives_its_size_from_its_header() {
+        autoreleasepool(|_| {
+            let cls = AnyClass::get(c"NSBitmapImageRep").unwrap();
+            let rep: Option<Retained<AnyObject>> =
+                unsafe { msg_send![cls, imageRepWithData: &*NSData::with_bytes(&test_tiff())] };
+            let rep = rep.expect("the TIFF loads");
+            let w: isize = unsafe { msg_send![&*rep, pixelsWide] };
+            let h: isize = unsafe { msg_send![&*rep, pixelsHigh] };
+            let written: Option<Retained<NSData>> = unsafe { msg_send![&*rep, TIFFRepresentation] };
+            let written = written.expect("AppKit writes the image as TIFF");
+            assert_eq!(tiff_header::size(data_bytes(&written)), Some((w as u32, h as u32)));
+            assert!(tiff_to_png(&written).is_ok_and(|p| p.starts_with(PNG_SIG)));
+            assert_eq!(data_bytes(&NSData::with_bytes(&[])), &[] as &[u8]);
+        })
+    }
+
+    #[test]
+    fn a_png_made_from_a_tiff_over_its_limit_is_refused_before_it_is_copied() {
+        autoreleasepool(|_| {
+            let data = NSData::with_bytes(&test_tiff());
+            // Any PNG is over 8 bytes.
+            match tiff_to_png_within(&data, TIFF_CAP, PIXELS_CAP, 8) {
+                Err(Skip::Png(len)) => assert!(len > 8, "{len}"),
+                r => panic!("a PNG over its limit gave {:?}", r.map(|p| p.len())),
+            }
+            assert!(tiff_to_png_within(&data, TIFF_CAP, PIXELS_CAP, PNG_CAP).is_ok_and(|p| p.starts_with(PNG_SIG)));
         })
     }
 
@@ -1263,7 +1362,7 @@ mod tests {
             let _: isize = unsafe { msg_send![pb, clearContents] };
             let ok: bool = unsafe { msg_send![pb, setData: &*NSData::with_bytes(&[0x5a; 64]), forType: &*ns(T_TIFF)] };
             assert!(ok);
-            assert!(read_copy(pb) == Found::Copy(Vec::new(), vec![Skip::TiffFailed(64)]));
+            assert!(read_copy(pb) == Found::Copy(Vec::new(), vec![Skip::TiffUnsized(64)]));
             // The lines say type and size only.
             assert_eq!(Skip::Text(9).to_string(), "text (9 characters) is over the 4 MiB limit");
             assert_eq!(Skip::Png(9).to_string(), "image (PNG, 9 bytes) is over the 16 MiB limit");
@@ -1318,6 +1417,7 @@ mod tests {
             Skip::Png(PNG_CAP + 1),
             Skip::TiffData(TIFF_CAP + 1),
             Skip::TiffPixels(64),
+            Skip::TiffUnsized(64),
             Skip::TiffFailed(64),
         ];
         for (count, skip) in (4..).zip(skips) {
@@ -1326,21 +1426,21 @@ mod tests {
             assert!(!sh.lock().pass(count).0, "{skip}");
         }
         // Its types not listed: the same, and an older copy waiting is dropped.
-        assert!(sh.found(9, copy(png(1)), false));
-        assert!(!sh.found(10, Found::Unlisted, false));
+        assert!(sh.found(10, copy(png(1)), false));
+        assert!(!sh.found(11, Found::Unlisted, false));
         assert!(!sh.lock().unsent());
         assert!(sh.take_copy().is_none());
-        assert!(!sh.lock().should_read(10));
-        assert!(!sh.found(11, Found::Private, false));
         assert!(!sh.lock().should_read(11));
+        assert!(!sh.found(12, Found::Private, false));
+        assert!(!sh.lock().should_read(12));
         // In the next session too.
         sh.deactivate();
         sh.activate();
-        assert!(!sh.lock().should_read(11));
-        // Part left out: the rest waits, and once taken is not read again.
-        assert!(sh.found(12, Found::Copy(png(2), vec![Skip::Text(TEXT_CAP + 1)]), false));
-        assert!(sh.take_copy() == Some(png(2)));
         assert!(!sh.lock().should_read(12));
-        assert!(sh.lock().should_read(13));
+        // Part left out: the rest waits, and once taken is not read again.
+        assert!(sh.found(13, Found::Copy(png(2), vec![Skip::Text(TEXT_CAP + 1)]), false));
+        assert!(sh.take_copy() == Some(png(2)));
+        assert!(!sh.lock().should_read(13));
+        assert!(sh.lock().should_read(14));
     }
 }
