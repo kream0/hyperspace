@@ -9,6 +9,9 @@ over plain HTTPS. Where a network blocks both UDP and the relay, ask whoever
 manages that network to allow the relay (see
 [what can still stop it](#connecting-from-outside-your-network)).
 
+Text and images copied on one side can be pasted on the other (see
+[Copy and paste](#copy-and-paste)).
+
 - **Host**: Windows 10/11 (`hyperspace-host.exe`)
 - **Client**: macOS 12+ on Apple Silicon or Intel (`hyperspace-client`)
 - **Relay** (optional): Linux x64 (`hyperspace-relay`)
@@ -260,15 +263,105 @@ Limits and timers:
   when another host with the same key replaced this host, and 1000 when a
   host ends a client's connection normally.
 
+## Copy and paste
+
+Text and images copied on one side can be pasted on the other, in both
+directions, while a session is open. Copies travel inside the same encrypted
+session as the picture and the input, directly or through a relay, on the
+same port: there is nothing to set up.
+
+- **What is shared:** plain text, up to 4 MiB, and one image, up to 16 MiB
+  as PNG, per copy. An image the PC holds only as a bitmap is converted to
+  PNG, and so is a TIFF on the Mac, if it has at most about 33 million
+  pixels (and, for a TIFF, at most 128 MiB of data). Formatting is not
+  shared, only the plain text.
+- **Files** are never sent. When the app that copies files also puts text or
+  an image on the clipboard, that goes: the Finder puts the file names as
+  text (what the code expects of macOS; not yet tried on a Mac in use). From
+  the Mac only that text goes, not an image. When files are copied on the
+  PC, the host's log says so once per session.
+- **Over a limit:** a text or an image over its limit is not sent, the rest
+  of the same copy still is, and the log of the side that copied says which
+  part was left out (for example `clipboard: not sent: image (PNG, N bytes)
+  is over the 16 MiB limit`).
+- **When a copy goes:** on the PC, shortly after it is made. On the Mac, the
+  client reads the clipboard when its window comes to the front, and once
+  when the session starts if the window is already in front (from the code;
+  not yet tried on a Mac in use): copy in a Mac app, then click back into
+  the hyperspace window. The client does not watch the Mac's clipboard in
+  the background, so a copy made while its window stays in front goes the
+  next time the window comes to the front.
+- **An image the Mac holds only as TIFF** (no PNG, and no copied file) is
+  converted to PNG when the client reads the clipboard, as its window comes
+  to the front or as a session starts, before anything of that copy is
+  sent. For a large, detailed image this can take a while, during which the
+  client window does not respond: all input waits (keys, clicks, scrolls,
+  pointer moves), then reaches the PC all together. If the PNG comes out
+  over 16 MiB, it is not sent, and the text of the same copy still goes, if
+  there is any (all from the code; not yet tried on a Mac in use). In a test
+  on a macOS test machine, not a Mac in use, the picture kept coming during
+  such a conversion and the session stayed up.
+- **Copies made before connecting:** what the PC's clipboard holds when a
+  session starts is not sent (unless it is a copy the previous session cut
+  off, see below). The Mac's is, as above: at the start of the session if
+  the client window is in front, otherwise when it comes to the front.
+- **On arrival** a copy replaces the clipboard of the other side, and a newer
+  copy replaces one still on its way. What one side receives is never sent
+  back. A copy cut off by the end of a session goes again in the next one, if
+  the clipboard still holds it.
+- **On the PC,** a copy from the Mac is set as text, and an image both as
+  PNG and as a bitmap (PNG only for a very large image, or when the PC
+  cannot convert it). It is marked so that Windows keeps it out of cloud
+  clipboard sync; when the PC's clipboard history is turned on, it still
+  shows there (`Win+V`).
+- **Pasting on the PC:** `Command` is the Windows key by default, so `Cmd+V`
+  reaches the PC as `Win+V`, which opens Windows' clipboard history instead
+  of pasting. Paste with `Control+V`, or start the client with
+  `--cmd-as-ctrl` so that `Cmd+V` pastes (see
+  [Client shortcuts](#client-shortcuts)).
+- **Pasting right after copying:** copies are sent at up to 8 Mbit/s in each
+  direction, next to the video, so a large image takes a while to arrive.
+  If you paste on the PC from the keyboard (`Ctrl+V`, `Shift+Insert` or
+  `Win+V`) while a copy from the Mac is still on its way, the host holds
+  that paste, and every key and click after it, in order, until the copy is
+  on the PC's clipboard: 1 s at most. It does so only when the copy can
+  arrive within that second, and a copy whose wait ran out is not waited for
+  again. A larger copy is not waited for, and the paste can give what the PC
+  had before: wait a moment and paste again. Right after copying a large
+  image on the Mac, a paste on the PC can also give the previous content,
+  because the PC converts the image before writing it: paste again. Only
+  pasting on the PC is held.
+- **Which pastes wait:** the host recognises those three shortcuts by key
+  position. A paste from a menu or a right-click does not wait, and neither
+  does one on a PC keyboard layout that puts V on another key.
+- **Private copies:** a copy that its app marks private is not shared, and
+  the log says `clipboard: not sent (marked private by the app)`. On the PC
+  that is a copy marked `ExcludeClipboardContentFromMonitorProcessing` or
+  `Clipboard Viewer Ignore`, or with `CanIncludeInClipboardHistory` or
+  `CanUploadToCloudClipboard` set to 0; on the Mac, a copy marked
+  `org.nspasteboard.ConcealedType`, `TransientType` or `AutoGeneratedType`.
+- **Turning it off:** `--no-clipboard` on the host or on the client turns
+  sharing off for its sessions. That side's log says `clipboard: off
+  (--no-clipboard)` and the other side's says `clipboard: off (not shared by
+  the client)` (or `by the host`). `hyperspace-host --view-only` shares no
+  clipboard either.
+- **Logs** name only each copy's type and size (`clipboard: sent text (N
+  bytes) and image (PNG, N bytes)`), never what it holds; the end of each
+  session logs the totals.
+- **Versions:** sharing needs the host and the client at 0.4.0 or later;
+  with an older side the clipboard is off.
+- **Through a relay,** copies are carried like the rest of the session,
+  encrypted end to end; the relay needs no update.
+
 ## Security
 
 Only a paired client can connect, and everything is encrypted.
 
 - The pairing string contains a random 256-bit key. Host and client run a
   Noise `NNpsk0` handshake (ephemeral X25519 mixed with that key), then seal
-  every packet - video, input, cursor - with ChaCha20-Poly1305, with replay
-  protection. Each session has fresh keys; recorded traffic stays private
-  even if the pairing key leaks later.
+  every packet - video, input, cursor, clipboard - with ChaCha20-Poly1305,
+  with replay protection. Each session has fresh keys; recorded traffic
+  stays private even if the pairing key leaks later.
 - The host answers nothing it cannot authenticate. To a port scanner it looks
   exactly like a closed port.
 - There is no password to type, and none to guess: **the pairing string is
@@ -277,6 +370,9 @@ Only a paired client can connect, and everything is encrypted.
   If it leaks, run `hyperspace-host --new-key` and pair again.
 - A relay sees only ciphertext, the room id and the IP addresses of both
   ends, never the pairing key: the pairing string stays the only secret.
+- Logs name each copy shared through the clipboard by its type and size
+  only. Copies an app marks private are not shared, and `--no-clipboard`
+  turns sharing off (see [Copy and paste](#copy-and-paste)).
 
 ### Client shortcuts
 
@@ -287,21 +383,23 @@ Only a paired client can connect, and everything is encrypted.
 | `Ctrl+Option+Cmd+S` | Toggle the statistics in the title bar |
 
 Keys are forwarded by physical position: `Control` is Ctrl, `Option` is Alt
-and `Command` is the Windows key. Pass `--cmd-as-ctrl` if you would rather
-have `Cmd+C` / `Cmd+V` act as `Ctrl+C` / `Ctrl+V`. System shortcuts that
-macOS handles itself (`Cmd+Tab`, Mission Control, …) stay on the Mac.
+and `Command` is the Windows key. So by default `Cmd+V` reaches the PC as
+`Win+V`, which opens Windows' clipboard history: paste on the PC with
+`Control+V`. Pass `--cmd-as-ctrl` if you would rather have `Cmd+C` /
+`Cmd+V` act as `Ctrl+C` / `Ctrl+V`. System shortcuts that macOS handles
+itself (`Cmd+Tab`, Mission Control, …) stay on the Mac.
 
 ### Options
 
 ```
 hyperspace-client pair <PAIRING-STRING>
 hyperspace-client [HOST[:PORT]] [--fps N] [--bitrate MBIT] [--codec h264|hevc]
-                  [--fullscreen] [--cmd-as-ctrl] [--stats] [--no-lookup]
-                  [--relay URL|off] [--relay-check URL]
+                  [--fullscreen] [--cmd-as-ctrl] [--no-clipboard] [--stats]
+                  [--no-lookup] [--relay URL|off] [--relay-check URL]
 
 hyperspace-host [--port N] [--bind ADDR:PORT] [--display N] [--codec h264|hevc]
                 [--encoder auto|hw|sw] [--bitrate MBIT] [--max-fps N]
-                [--view-only] [--once]
+                [--view-only] [--no-clipboard] [--once]
                 [--public-host NAME] [--no-upnp] [--no-dht] [--new-key]
                 [--relay URL|off] [--relay-id] [--relay-check URL]
                 [--list] [--self-test]
@@ -323,6 +421,9 @@ hyperspace-relay --allow FILE [--listen ADDR:PORT] [--max-rooms N]
 - `--bind ADDR:PORT` makes the host listen on one address only (by default
   it listens on all, IPv4 and IPv6); `--once` makes it exit when the first
   session ends.
+- `--no-clipboard`, on the host or the client, turns clipboard sharing off;
+  `--view-only` makes the host ignore the remote mouse and keyboard and
+  share no clipboard either.
 - `--relay URL` (`wss://...`) is remembered on both ends until `--relay off`;
   on the client it is used when the host's addresses do not answer.
   `--relay-check URL` checks that a relay can be reached, then exits.
@@ -354,13 +455,32 @@ The title bar shows the measured capture→presented latency (host and client
 clocks are synchronised over the same connection), frame rate, bitrate and
 round-trip time.
 
-When nothing on screen changes, nothing is sent. The pipeline only runs while
-a client is connected.
+Input waits in three cases, all for the clipboard (see
+[Copy and paste](#copy-and-paste)):
+
+- The first input from the Mac (a key, a click, a scroll or a pointer move)
+  after the client reads a new copy, when its window comes to the front or
+  as the session starts, waits up to 50 ms, so that the copy starts going
+  out first.
+- A paste on the PC can wait up to 1 s for a copy still on its way.
+- While the client converts an image the Mac holds only as TIFF, which can
+  take a while for a large, detailed image, all input waits (keys, clicks,
+  scrolls, pointer moves), then reaches the PC all together (from the code;
+  not yet tried on a Mac in use).
+
+When nothing on screen changes, little is sent: mostly small status and ping
+packets, about five to ten a second each way, and any copy made on either
+side. The pipeline only runs while a client is connected.
 
 ## Limitations
 
-- No audio, clipboard sync, file transfer or multi-monitor switching
-  (`--display N` picks which monitor to stream).
+- No audio, file transfer or multi-monitor switching (`--display N` picks
+  which monitor to stream). The clipboard carries text and images only (see
+  [Copy and paste](#copy-and-paste)).
+- On the PC, only a paste typed on the keyboard (`Ctrl+V`, `Shift+Insert` or
+  `Win+V`, recognised by key position) waits for a copy still on its way from
+  the Mac: a paste from a menu or a right-click does not, and neither does
+  one on a PC keyboard layout that puts V on another key.
 - Outside access needs one of: UPnP on the router, a manually forwarded
   port, IPv6 at both ends, or a relay. Without a relay, a host behind
   carrier-grade NAT without IPv6 cannot be reached.
@@ -417,17 +537,18 @@ a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.3.3 should connect to each other, but this has not
-  been tried with older binaries. Updating both brings every fix, and the
-  notice of refused mouse and keyboard needs both at 0.3.2 or later. For any
-  other pair, keep the host and the client on the same version.
+  versions 0.3.0 to 0.4.0 should connect to each other, but this has not
+  been tried with older binaries. Updating both brings every fix; the notice
+  of refused mouse and keyboard needs both at 0.3.2 or later, and clipboard
+  sharing needs both at 0.4.0 or later (with an older side the clipboard is
+  off). For any other pair, keep the host and the client on the same version.
 
 ## Building
 
 ```bash
 cargo build --release            # host on Windows, client on macOS, relay on Linux
 cargo test --workspace           # protocol, loss recovery, colour conversion
-bash scripts/e2e.sh              # real binaries: pairing, wrong key, port forwarding, packet loss, relay fallback
+bash scripts/e2e.sh              # real binaries: pairing, wrong key, port forwarding, packet loss, relay fallback, clipboard
 ```
 
 The host and a headless client build on every platform: `hyperspace-host
@@ -435,9 +556,9 @@ The host and a headless client build on every platform: `hyperspace-host
 which lets the whole transport be tested without Windows or a GPU.
 
 ```
-crates/proto    wire format, encryption, pairing, address lookup, loss recovery, rate control
-crates/host     session server, router port mapping; Windows capture → convert → encode → inject
-crates/client   session loop; macOS window, VideoToolbox, Metal, input capture
+crates/proto    wire format, encryption, pairing, address lookup, loss recovery, rate control, clipboard transfer
+crates/host     session server, router port mapping; Windows capture → convert → encode → inject, clipboard
+crates/client   session loop; macOS window, VideoToolbox, Metal, input capture, pasteboard
 crates/bridge   the host's and the client's link to a relay
 crates/relay    the relay server (hyperspace-relay)
 ```
