@@ -1036,10 +1036,11 @@ struct PasteHold {
     /// The copy whose chords were counted last, and how many there were.
     counted: Option<(u32, u32)>,
     /// The copy that had a hold that ended on time limit or queue full, and
-    /// whether a chord during it since got its line. A copy gets one full
-    /// wait: a backend that never says settled, an estimate still at the
-    /// pace on a slow path, or a copy whose last chunks trickle in would
-    /// otherwise hold each chord for the full second again.
+    /// whether a chord during it since got its line. A copy gets one such
+    /// hold, whichever of the two ended it: a backend that never says
+    /// settled, an estimate still at the pace on a slow path, or a copy
+    /// whose last chunks trickle in would otherwise hold each chord again,
+    /// for up to a second each time.
     waited: Option<(u32, bool)>,
 }
 
@@ -1061,7 +1062,7 @@ impl PasteHold {
                 if self.held.is_none() {
                     if let Some((w, logged)) = self.waited.as_mut() {
                         if *w == id {
-                            // This copy had its wait.
+                            // This copy had its hold.
                             out(ev);
                             if !std::mem::replace(logged, true) {
                                 lines.push(seen.line("not held (already waited for this copy)"));
@@ -1454,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_gets_one_full_wait() {
+    fn an_unwritten_copy_gets_one_hold() {
         // Two paste chords during one copy that both reach the limit: the
         // first waits the full second, the second goes straight through,
         // with one line for the copy. Copy 3 still coming, then copy 3 here
@@ -1488,7 +1489,7 @@ mod tests {
             // A third: through too, with no line.
             assert!(offer_all(&mut h, &chord, incoming, t1 + 100_000, &mut out).is_empty());
             assert_eq!(out.len(), 12, "{a:?}");
-            // A newer copy gets its own wait.
+            // A newer copy gets its own hold.
             let next = Some(Incoming { id: 4, left: 50_000, est_us: 200_000 });
             assert!(offer_all(&mut h, &chord, next, t1 + 200_000, &mut out).is_empty());
             assert_eq!(out.len(), 13, "{a:?}");
