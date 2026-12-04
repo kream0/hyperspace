@@ -272,34 +272,38 @@ same port: there is nothing to set up.
 
 - **What is shared:** plain text, up to 4 MiB, and one image, up to 16 MiB
   as PNG, per copy. An image the PC holds only as a bitmap is converted to
-  PNG, and so is a TIFF on the Mac. Formatting is not shared, only the plain
-  text.
+  PNG, and so is a TIFF on the Mac, if it has at most about 33 million
+  pixels (and, for a TIFF, at most 128 MiB of data). Formatting is not
+  shared, only the plain text.
 - **Files** are never sent. When the app that copies files also puts text or
   an image on the clipboard, that goes: the Finder puts the file names as
-  text. From the Mac only that text goes, not an image. When files are
-  copied on the PC, the host's log says so once per session.
+  text (what the code expects of macOS; not yet tried on a Mac in use). From
+  the Mac only that text goes, not an image. When files are copied on the
+  PC, the host's log says so once per session.
 - **Over a limit:** a text or an image over its limit is not sent, the rest
   of the same copy still is, and the log of the side that copied says which
-  part was left out (`clipboard: not sent: ... is over the ... MiB limit`).
+  part was left out (for example `clipboard: not sent: image (PNG, N bytes)
+  is over the 16 MiB limit`).
 - **When a copy goes:** on the PC, shortly after it is made. On the Mac, the
   client reads the clipboard when its window comes to the front, and once
-  when the session starts if the window is already in front: copy in a Mac
-  app, then click back into the hyperspace window. The client does not watch
-  the Mac's clipboard in the background, so a copy made while its window
-  stays in front goes the next time the window comes to the front.
+  when the session starts if the window is already in front (from the code;
+  not yet tried on a Mac in use): copy in a Mac app, then click back into
+  the hyperspace window. The client does not watch the Mac's clipboard in
+  the background, so a copy made while its window stays in front goes the
+  next time the window comes to the front.
 - **Copies made before connecting:** what the PC's clipboard holds when a
-  session starts is not sent. The Mac's is, as above: at the start of the
-  session if the client window is in front, otherwise when it comes to the
-  front.
+  session starts is not sent (unless it is a copy the previous session cut
+  off, see below). The Mac's is, as above: at the start of the session if
+  the client window is in front, otherwise when it comes to the front.
 - **On arrival** a copy replaces the clipboard of the other side, and a newer
   copy replaces one still on its way. What one side receives is never sent
   back. A copy cut off by the end of a session goes again in the next one, if
   the clipboard still holds it.
 - **On the PC,** a copy from the Mac is set as text, and an image both as
   PNG and as a bitmap (PNG only for a very large image, or when the PC
-  cannot convert it). It is marked so that Windows does not upload it to
-  cloud clipboard sync, but it still shows in the PC's clipboard history
-  (`Win+V`).
+  cannot convert it). It is marked so that Windows keeps it out of cloud
+  clipboard sync; when the PC's clipboard history is turned on, it still
+  shows there (`Win+V`).
 - **Pasting on the PC:** `Command` is the Windows key by default, so `Cmd+V`
   reaches the PC as `Win+V`, which opens Windows' clipboard history instead
   of pasting. Paste with `Control+V`, or start the client with
@@ -332,8 +336,8 @@ same port: there is nothing to set up.
   the client)` (or `by the host`). `hyperspace-host --view-only` shares no
   clipboard either.
 - **Logs** name only each copy's type and size (`clipboard: sent text (N
-  bytes) and image (PNG, N bytes)`), never what it holds; the line that ends
-  a session adds the totals.
+  bytes) and image (PNG, N bytes)`), never what it holds; the end of each
+  session logs the totals.
 - **Versions:** sharing needs the host and the client at 0.4.0 or later;
   with an older side the clipboard is off.
 - **Through a relay,** copies are carried like the rest of the session,
@@ -441,14 +445,16 @@ The title bar shows the measured capture→presented latency (host and client
 clocks are synchronised over the same connection), frame rate, bitrate and
 round-trip time.
 
-Input waits in two cases, both for the clipboard: the first key or click
-after the client window comes to the front with a new copy waits up to
-50 ms, so that the copy goes out first, and a paste on the PC can wait up to
-1 s for a copy still on its way (see [Copy and paste](#copy-and-paste)).
+Input waits in two cases, both for the clipboard: the first input from the
+Mac (a key, a click, a scroll or a pointer move) after the client reads a
+new copy, when its window comes to the front or as the session starts,
+waits up to 50 ms, so that the copy starts going out first, and a paste on
+the PC can wait up to 1 s for a copy still on its way (see
+[Copy and paste](#copy-and-paste)).
 
 When nothing on screen changes, little is sent: mostly small status and ping
-packets, a few a second each way, and any copy made on either side. The
-pipeline only runs while a client is connected.
+packets, about five to ten a second each way, and any copy made on either
+side. The pipeline only runs while a client is connected.
 
 ## Limitations
 
