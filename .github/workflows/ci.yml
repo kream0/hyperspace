@@ -261,9 +261,8 @@ jobs:
             rc=$?
             if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
             if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
-            # The runner's throwaway pairing string is masked all the same.
-            echo "--- client log"; sed -E 's/hs1\.[^[:space:]]+/hs1.(masked)/g' "$W/client.log" 2>/dev/null || true
-            echo "--- host log"; sed -E 's/hs1\.[^[:space:]]+/hs1.(masked)/g' "$W/host.log" 2>/dev/null || true
+            echo "--- client log"; LC_ALL=C sed -E "$PAIRING_MASK" "$W/client.log" 2>/dev/null || true
+            echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" "$W/host.log" 2>/dev/null || true
             echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; cat "$HC/received" 2>/dev/null || true
             echo "step time: $SECONDS s"
             exit $rc
@@ -323,7 +322,8 @@ jobs:
           HYPERSPACE_TEST_CLIPBOARD=$HC target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45816 --no-upnp --no-dht --config-dir "$W/hostcfg" >"$W/host.log" 2>&1 &
           HOST_PID=$!
           for i in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
-          target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >/dev/null
+          target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >"$W/pair.log" 2>&1 \
+            || { LC_ALL=C sed -E "$PAIRING_MASK" "$W/pair.log"; die "pairing failed"; }
           HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45816 --config-dir "$W/cc" >"$W/client.log" 2>&1 &
           CLIENT_PID=$!
           until_line 20 "$W/host.log" "clipboard: on$" || die "the host's clipboard did not come on"
