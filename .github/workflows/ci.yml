@@ -1189,3 +1189,292 @@ jobs:
           name: macos-client-screenshots
           path: shot-*.png
           if-no-files-found: ignore
+      - name: Pasteboard both ways over loopback
+        # The window client shares the Mac's own pasteboard (read at once
+        # when the clipboard comes on, then every 200 ms, by a test hook)
+        # with a host on the file seam. Everything copied is made here at
+        # run time and checked by size and sha256 only: no log holds it.
+        timeout-minutes: 4
+        run: |
+          W=$(mktemp -d "$RUNNER_TEMP/pb.XXXXXX")
+          HC=$W/host
+          mkdir -p "$HC"
+          MARK=pbmark$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          dec() { # [od-args] [file]: bytes (stdin without a file) as a derived Debug shows them: "1, 22, 255"
+            od -An -v -tu1 "$@" | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? ", " : ""), $i }'
+          }
+          # What no log may show, searched for at the end and kept out of the logs
+          # printed: the marker as it is, as hex, and as a decimal list of its
+          # bytes (or UTF-16 units) and of its UTF-16 bytes, from each text made
+          # here a 16-character slice of its middle, and from each image made
+          # here (and the PNG the host received from the TIFF) a 16-byte slice
+          # of its middle, as hex (either case) and as a decimal list. Kept in
+          # memory only, never printed.
+          LEAKS=("$MARK" "$(printf '%s' "$MARK" | od -An -v -tx1 | tr -d ' \n')" "$(printf '%s' "$MARK" | dec)" \
+            "$(printf '%s' "$MARK" | iconv -f UTF-8 -t UTF-16LE | dec)")
+          IMAGES=0
+          leak_image() { # file: adds its middle slice to the patterns
+            local n
+            n=$(wc -c <"$1" | tr -d ' ')
+            LEAKS+=("$(od -An -v -tx1 -j $((n / 2)) -N 16 "$1" | tr -d ' \n')")
+            LEAKS+=("$(dec -j $((n / 2)) -N 16 "$1")")
+            IMAGES=$((IMAGES + 1))
+          }
+          TEXTS=0
+          leak_text() { # file: adds a 16-character slice of its middle (the text is ASCII)
+            local n
+            n=$(wc -c <"$1" | tr -d ' ')
+            LEAKS+=("$(head -c $((n / 2 + 16)) "$1" | tail -c 16)")
+            TEXTS=$((TEXTS + 1))
+          }
+          leak_args() { # LEAK_ARGS: -e and each pattern
+            LEAK_ARGS=()
+            for p in "${LEAKS[@]}"; do LEAK_ARGS+=(-e "$p"); done
+          }
+          shown() { # file: printed through the mask, with a line that shows a pattern withheld
+            [ -f "$1" ] || return 0
+            leak_args
+            LC_ALL=C sed -E "$PAIRING_MASK" "$1" >"$W/shown.txt" 2>/dev/null || { echo "<not printed: the mask did not run>"; return 0; }
+            # -a: a log with a NUL byte is searched as text, line by line. With
+            # no line number for a match, nothing of the log is printed.
+            found=0
+            LC_ALL=C grep -qaiF "${LEAK_ARGS[@]}" -- "$W/shown.txt" || found=$?
+            case $found in
+              0) ;;
+              1) cat "$W/shown.txt"; return 0 ;;
+              *) echo "<not printed: the search for copied content did not run>"; return 0 ;;
+            esac
+            hits=$(LC_ALL=C grep -naiF "${LEAK_ARGS[@]}" -- "$W/shown.txt" | cut -d: -f1 | tr '\n' ' ' || true)
+            numbers='^([0-9]+ )+$'
+            [[ $hits =~ $numbers ]] || { echo "<not printed: a line shows copied content, and which one could not be read>"; return 0; }
+            awk -v hits="$hits" 'BEGIN { n = split(hits, h, " "); for (i = 1; i <= n; i++) hit[h[i]] = 1 }
+              (FNR in hit) { print "<line not printed: it shows copied content>"; next } { print }' "$W/shown.txt" || true
+          }
+          CLIENT_PID=
+          HOST_PID=
+          finish() {
+            rc=$?
+            if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
+            if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
+            echo "--- client log"; shown "$W/client.log" || true
+            echo "--- host log"; shown "$W/host.log" || true
+            echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; shown "$HC/received" || true
+            echo "step time: $SECONDS s"
+            exit $rc
+          }
+          trap finish EXIT
+          die() { echo "FAIL: $*"; exit 1; }
+          sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          size() { wc -c <"$1" | tr -d ' '; }
+          # The printer above, on a log with a NUL byte: the line with the
+          # marker is withheld, the others printed. Its output is not shown.
+          printf 'first line\nx\000y %s\n%s\nlast line\n' "$MARK" "$MARK" >"$W/nul.log"
+          shown "$W/nul.log" >"$W/nul.out"
+          if LC_ALL=C grep -qaF -- "$MARK" "$W/nul.out" || ! grep -qxF "first line" "$W/nul.out" \
+            || ! grep -qxF "last line" "$W/nul.out" || ! grep -qxF "<line not printed: it shows copied content>" "$W/nul.out"; then
+            die "the log printer does not withhold the lines with copied content of a log with a NUL byte"
+          fi
+          until_line() { # secs file ERE: until a line of the file matches
+            for _ in $(seq $(($1 * 10))); do grep -qE -- "$3" "$2" 2>/dev/null && return 0; sleep 0.1; done
+            return 1
+          }
+          until_rec() { # secs line: until the host's sink holds exactly that line
+            for _ in $(seq $(($1 * 10))); do grep -qxF -- "$2" "$HC/received" 2>/dev/null && return 0; sleep 0.1; done
+            return 1
+          }
+          want() { echo "$1 $2 $(size "$3") $(sha "$3")"; } # n kind file: the sink's line for that copy
+          mk_text() { # file bytes: the marker, a space, then random base64, that many bytes in all
+            head -c "$2" /dev/urandom | base64 | tr -d '\n' >"$1.b64"
+            printf '%s ' "$MARK" >"$1"
+            head -c $(($2 - ${#MARK} - 1)) "$1.b64" >>"$1"
+          }
+          cat >"$W/png.py" <<'PY'
+          import os, struct, sys, zlib
+          path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          raw = b"".join(b"\0" + os.urandom(3 * w) for _ in range(h))
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+          with open(path, "wb") as f:
+              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+          PY
+          cat >"$W/set.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var pb = $.NSPasteboard.generalPasteboard;
+            pb.clearContents;
+            var data = $.NSData.dataWithContentsOfFile(argv[0]);
+            return pb.setDataForType(data, argv[1]) ? "set" : "refused";
+          }
+          JS
+          # The PNG this Mac makes from a TIFF, made as the client makes it.
+          cat >"$W/topng.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var data = $.NSData.dataWithContentsOfFile(argv[0]);
+            if (!data || data.isNil()) return "none";
+            var rep = $.NSBitmapImageRep.imageRepWithData(data);
+            if (!rep || rep.isNil()) return "none";
+            var png = rep.representationUsingTypeProperties(4, $.NSDictionary.dictionary);
+            if (!png || png.isNil()) return "none";
+            return png.writeToFileAtomically(argv[1], true) ? "saved" : "failed";
+          }
+          JS
+          cat >"$W/get.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var data = $.NSPasteboard.generalPasteboard.dataForType(argv[1]);
+            if (!data || data.isNil()) return "none";
+            return data.writeToFileAtomically(argv[0], true) ? "saved" : "failed";
+          }
+          JS
+          # Text with a private marker, set as apps set it: a type with no
+          # data. The marker goes first, so no read ever sees the text alone.
+          cat >"$W/private.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var pb = $.NSPasteboard.generalPasteboard;
+            pb.clearContents;
+            var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+            if (!pb.setDataForType($.NSData.data, argv[1])) return "refused";
+            return pb.setStringForType(text, "public.utf8-plain-text") ? "set" : "refused";
+          }
+          JS
+          pb_set() { # file type
+            [ "$(osascript -l JavaScript "$W/set.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
+          }
+          pb_private() { # file marker
+            [ "$(osascript -l JavaScript "$W/private.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
+          }
+          PRIVATE="clipboard: not sent (marked private by the app)"
+          privs() { grep -cF -- "] $PRIVATE" "$W/client.log" || true; } # lines of the client's log saying so
+
+          # A copy made before the session: sent once, when the clipboard comes on.
+          mk_text "$W/t0.txt" 3000
+          leak_text "$W/t0.txt"
+          pbcopy <"$W/t0.txt"
+          HYPERSPACE_TEST_CLIPBOARD=$HC target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45816 --no-upnp --no-dht --config-dir "$W/hostcfg" >"$W/host.log" 2>&1 &
+          HOST_PID=$!
+          for i in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
+          target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >"$W/pair.log" 2>&1 \
+            || { shown "$W/pair.log"; die "pairing failed"; }
+          HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45816 --config-dir "$W/cc" >"$W/client.log" 2>&1 &
+          CLIENT_PID=$!
+          until_line 20 "$W/host.log" "clipboard: on$" || die "the host's clipboard did not come on"
+          until_line 5 "$W/client.log" "clipboard: on$" || die "the client's clipboard did not come on"
+          until_rec 20 "$(want 1 text "$W/t0.txt")" || die "the copy made before the session did not reach the host"
+
+          # Mac to host: a PNG, a TIFF (sent as PNG), then 64 KiB of text.
+          python3 "$W/png.py" "$W/a.png" 64 48
+          leak_image "$W/a.png"
+          pb_set "$W/a.png" public.png
+          until_rec 20 "$(want 2 png "$W/a.png")" || die "the PNG copy did not reach the host"
+          python3 "$W/png.py" "$W/b.png" 40 30
+          sips -s format tiff "$W/b.png" --out "$W/b.tiff" >/dev/null
+          leak_image "$W/b.tiff"
+          pb_set "$W/b.tiff" public.tiff
+          until_line 20 "$HC/received" "^3 png [1-9][0-9]* [0-9a-f]{64}$" || die "the TIFF copy did not reach the host as a PNG"
+          # The PNG the host received, made again here (its sink keeps no
+          # bytes): the same size and sha256, then its middle joins the patterns.
+          [ "$(osascript -l JavaScript "$W/topng.js" "$W/b.tiff" "$W/bt.png")" = saved ] || die "no PNG could be made here from the TIFF copy"
+          got3=$(grep -m 1 -E "^3 png " "$HC/received" || true)
+          if [ "$got3" != "$(want 3 png "$W/bt.png")" ]; then
+            die "the PNG made again here from the TIFF differs from the host's (size or sha256: $(size "$W/bt.png") bytes here, $(echo "$got3" | cut -d' ' -f3) there); AppKit's encode may not be repeatable"
+          fi
+          leak_image "$W/bt.png"
+          mk_text "$W/t64.txt" 65536
+          leak_text "$W/t64.txt"
+          pbcopy <"$W/t64.txt"
+          until_rec 20 "$(want 4 text "$W/t64.txt")" || die "the 64 KiB text did not reach the host"
+          SINK_MS=$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns // 1000000)' "$HC/received")
+          READ_MS=$(grep -E "clipboard: test read text \(65536 bytes\) at [0-9]+ ms$" "$W/client.log" | tail -n 1 | sed -E 's/.* at ([0-9]+) ms$/\1/' || true)
+          [ -n "$READ_MS" ] || die "no test read line for the 64 KiB text"
+
+          # Copies marked private (concealed, then transient): never read,
+          # one line each in the client's log, nothing sent.
+          mk_text "$W/p1.txt" 500
+          leak_text "$W/p1.txt"
+          pb_private "$W/p1.txt" org.nspasteboard.ConcealedType
+          for _ in $(seq 100); do [ "$(privs)" = 1 ] && break; sleep 0.1; done
+          [ "$(privs)" = 1 ] || die "the concealed copy was not taken as private"
+          mk_text "$W/p2.txt" 500
+          leak_text "$W/p2.txt"
+          pb_private "$W/p2.txt" org.nspasteboard.TransientType
+          for _ in $(seq 100); do [ "$(privs)" = 2 ] && break; sleep 0.1; done
+          [ "$(privs)" = 2 ] || die "the transient copy was not taken as private"
+
+          # Host to Mac: text and an image together.
+          mk_text "$W/h.txt" 2000
+          leak_text "$W/h.txt"
+          python3 "$W/png.py" "$W/h.png" 40 30
+          leak_image "$W/h.png"
+          cp "$W/h.txt" "$HC/text"
+          cp "$W/h.png" "$HC/image.png"
+          echo 1 >"$HC/seq.tmp"
+          mv "$HC/seq.tmp" "$HC/seq"
+          HT=$(sha "$W/h.txt")
+          HP=$(sha "$W/h.png")
+          got=
+          for _ in $(seq 200); do
+            if [ "$(pbpaste | shasum -a 256 | cut -d' ' -f1)" = "$HT" ] \
+              && [ "$(osascript -l JavaScript "$W/get.js" "$W/got.png" public.png)" = saved ] \
+              && [ "$(sha "$W/got.png")" = "$HP" ]; then
+              got=1
+              break
+            fi
+            sleep 0.1
+          done
+          [ -n "$got" ] || die "the host's text and image did not both reach the Mac's pasteboard"
+
+          # No echo, nothing sent twice: a second of hook reads changes nothing.
+          sleep 1.5
+          n=$(cut -d' ' -f1 "$HC/received" | sort -u | wc -l | tr -d ' ')
+          [ "$n" = 4 ] || die "the host recorded $n transfers from the Mac, not 4"
+          [ "$(grep -c " $(sha "$W/t0.txt")$" "$HC/received")" = 1 ] || die "the copy made before the session went more than once"
+          [ "$(privs)" = 2 ] || die "a private copy was logged more than once"
+          for f in p1 p2; do
+            if grep -q " $(sha "$W/$f.txt")$" "$HC/received"; then die "a private copy reached the host"; fi
+          done
+          [ "$(grep -c "clipboard: sent " "$W/client.log")" = 4 ] || die "the client did not send exactly 4 copies"
+          [ "$(grep -c "clipboard: received " "$W/client.log")" = 1 ] || die "the client did not receive exactly 1 copy"
+          [ "$(grep -c "clipboard: sent " "$W/host.log")" = 1 ] || die "the host did not send exactly 1 copy"
+          [ "$(grep -c "clipboard: received " "$W/host.log")" = 4 ] || die "the host did not receive exactly 4 copies"
+
+          kill -INT "$CLIENT_PID"
+          for _ in $(seq 100); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
+          if kill -0 "$CLIENT_PID" 2>/dev/null; then die "the client was still running 10 s after Ctrl+C"; fi
+          RC=0
+          wait "$CLIENT_PID" || RC=$?
+          CLIENT_PID=
+          [ "$RC" = 0 ] || [ "$RC" = 130 ] || die "the client exited with $RC after Ctrl+C"
+          for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
+          # Nothing copied in any log or in the sink's record: the patterns
+          # above (in either case), nor the marker's start as decimal bytes,
+          # nor a PNG's or a TIFF's start as bytes, hex or base64. The search
+          # proves something only with every pattern there and none empty,
+          # the marker in the copies, and a search that finds what it looks
+          # for. Only file names are printed, never a pattern.
+          leak_args
+          empty=0
+          for p in "${LEAKS[@]}"; do [ -n "$p" ] || empty=$((empty + 1)); done
+          if [ "$empty" != 0 ] || [ "${#LEAKS[@]}" != $((4 + 2 * IMAGES + TEXTS)) ] || [ "$IMAGES" != 4 ] \
+            || [ "$TEXTS" != 5 ] || ! LC_ALL=C grep -qiF "${LEAK_ARGS[@]}" -- "$W/t0.txt" \
+            || ! grep -qF -- "$MARK" "$W/t0.txt" || [ "$(printf '\001\026\377' | dec)" != "1, 22, 255" ] \
+            || ! printf 'x 0A1B y\n' | grep -qiF -e 0a1b; then
+            die "the leak search patterns are missing or empty, so the search proves nothing"
+          fi
+          for f in client.log host.log pair.log host/received; do
+            [ -f "$W/$f" ] || die "$f is missing"
+            if LC_ALL=C grep -qiF "${LEAK_ARGS[@]}" -- "$W/$f"; then die "$f shows copied content"; fi
+            for leak in "112, 98, 109, 97, 114, 107" "137, 80, 78, 71" "73, 73, 42, 0" "77, 77, 0, 42" 89504e47 89504E47 iVBORw0KGgo; do
+              if grep -qF -- "$leak" "$W/$f"; then die "$f shows copied content"; fi
+            done
+          done
+          echo "no copied content in the logs or the sink's record: $((4 + 2 * IMAGES + TEXTS)) patterns ($IMAGES images, $TEXTS texts)"
+
+          echo "Mac to host (made here; the sink's lines are below):"
+          shasum -a 256 "$W/t0.txt" "$W/a.png" "$W/b.tiff" "$W/bt.png" "$W/t64.txt"
+          echo "host to Mac (made here, then read back from the pasteboard):"
+          shasum -a 256 "$W/h.txt" "$W/h.png" "$W/got.png"
+          echo "pbpaste: $(pbpaste | shasum -a 256 | cut -d' ' -f1)"
+          echo "64 KiB text, from the pasteboard read to the host's sink: $((SINK_MS - READ_MS)) ms"
