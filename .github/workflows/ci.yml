@@ -588,3 +588,396 @@ jobs:
             echo "tiff timing: the 16-bit PNG made here could not be written as TIFF: no 16-bit row"
           fi
           cargo test --workspace --bins -- --ignored --exact mac::clip::tests::tiff_to_png_timing --nocapture
+      - name: TIFF conversion on the main thread during a live session (measurement only)
+        # TEMPORARY. A live session over loopback, the window presenting and
+        # --stats on the client (the host prints its 5 s line by itself). A
+        # 32-million-pixel noise TIFF made here is copied while another app is
+        # in front, then the client is brought to the front, so its TIFF to
+        # PNG conversion runs on the main thread; that PNG is over the limit,
+        # so the copy is refused after converting. A rehearsal with a small
+        # PNG made here first finds a way to bring the client to the front
+        # and times it. If none works, a second session with the pasteboard
+        # test hook (a read on the main thread every 200 ms) stands in, and
+        # says so. A follower stamps each log line with the time it appears,
+        # so both logs and this shell share one clock. Prints times, types,
+        # sizes and the stats lines only. Every copy is made here.
+        timeout-minutes: 8
+        run: |
+          W=$(mktemp -d "$RUNNER_TEMP/f1.XXXXXX")
+          HC=$W/host
+          mkdir -p "$HC"
+          MARK=f1mark$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          # What no log may show: the marker and a 16-byte slice of the middle
+          # of each image made here, as hex. Kept in memory, never printed.
+          LEAKS=("$MARK")
+          leak_image() { # file
+            local n
+            n=$(wc -c <"$1" | tr -d ' ')
+            LEAKS+=("$(od -An -v -tx1 -j $((n / 2)) -N 16 "$1" | tr -d ' \n')")
+          }
+          CLIENT_PID=
+          HOST_PID=
+          FOLLOW_PID=
+          shown_tail() { # file: its last 40 lines, masked, without any line that shows a pattern
+            [ -f "$1" ] || return 0
+            local args=() p
+            for p in "${LEAKS[@]}"; do if [ -n "$p" ]; then args+=(-e "$p"); fi; done
+            echo "--- $(basename "$1"), last 40 lines"
+            tail -n 40 "$1" | LC_ALL=C grep -vaiF "${args[@]}" | LC_ALL=C sed -E "$PAIRING_MASK" || true
+          }
+          finish() {
+            rc=$?
+            if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
+            if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
+            if [ -n "$FOLLOW_PID" ]; then kill "$FOLLOW_PID" 2>/dev/null || true; fi
+            if [ "$rc" != 0 ]; then for f in "$W"/client-*.log "$W"/host-*.log; do shown_tail "$f"; done; fi
+            echo "step time: $SECONDS s"
+            exit $rc
+          }
+          trap finish EXIT
+          die() { echo "FAIL: $*"; exit 1; }
+          now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+          ev() { echo "$1 $(now)" >>"$W/events"; } # name: this shell's wall-clock time of that event
+          lim() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; } # secs cmd...: stopped after secs
+          until_line() { # secs file ERE: until a line of the file matches
+            for _ in $(seq $(($1 * 10))); do grep -qE -- "$3" "$2" 2>/dev/null && return 0; sleep 0.1; done
+            return 1
+          }
+          count() { # file ERE: its matching lines
+            local n
+            n=$(grep -cE -- "$2" "$1" 2>/dev/null) || true
+            echo "${n:-0}"
+          }
+          cat >"$W/png.py" <<'PY'
+          import os, struct, sys, zlib
+          path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          raw = b"".join(b"\0" + os.urandom(3 * w) for _ in range(h))
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+          with open(path, "wb") as f:
+              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+          PY
+          cat >"$W/set.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var pb = $.NSPasteboard.generalPasteboard;
+            pb.clearContents;
+            var data = $.NSData.dataWithContentsOfFile(argv[0]);
+            return pb.setDataForType(data, argv[1]) ? "set" : "refused";
+          }
+          JS
+          cat >"$W/front.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+            return (!app || app.isNil()) ? "none" : String(app.processIdentifier);
+          }
+          JS
+          cat >"$W/act.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var app = argv[0] === "finder"
+              ? $.NSRunningApplication.runningApplicationsWithBundleIdentifier("com.apple.finder").firstObject
+              : $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0], 10));
+            if (!app || app.isNil()) return "none";
+            return app.activateWithOptions(3) ? "asked" : "refused";
+          }
+          JS
+          # Stamps each new line of the logs with the wall-clock time it was
+          # read (every 10 ms): the log's name, that time and the line's own
+          # time only, never the line.
+          cat >"$W/follow.py" <<'PY'
+          import os, re, sys, time
+          out_path, stop_path, specs = sys.argv[1], sys.argv[2], sys.argv[3:]
+          pat = re.compile(rb"^\[\s*(\d+)\.(\d{3})\] ")
+          pos, rest = {}, {}
+          with open(out_path, "a", buffering=1) as out:
+              while True:
+                  last = os.path.exists(stop_path)
+                  for spec in specs:
+                      name, path = spec.split("=", 1)
+                      try:
+                          with open(path, "rb") as f:
+                              f.seek(pos.get(name, 0))
+                              data = f.read()
+                              pos[name] = f.tell()
+                      except OSError:
+                          continue
+                      if not data:
+                          continue
+                      t = time.time()
+                      lines = (rest.get(name, b"") + data).split(b"\n")
+                      rest[name] = lines.pop()
+                      for line in lines:
+                          m = pat.match(line)
+                          if m:
+                              out.write("%s %.3f %d.%s\n" % (name, t, int(m.group(1)), m.group(2).decode()))
+                  if last:
+                      break
+                  time.sleep(0.01)
+          PY
+          # Reads the logs, the stamps and the events; prints times relative
+          # to the start of the block, numbers, and only these lines of the
+          # logs: stats, clipboard (type and size), session ends.
+          cat >"$W/an.py" <<'PY'
+          import re, statistics, sys
+          W, mode, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+          ev = {}
+          for line in open(W + "/events"):
+              k, v = line.split()
+              ev[k] = float(v)
+          diffs = {}
+          for line in open(W + "/stamps"):
+              name, seen, pre = line.split()
+              diffs.setdefault(name, []).append(float(seen) - float(pre))
+          off = {k: min(v) for k, v in diffs.items()}
+          PRE = re.compile(r"^\[\s*(\d+)\.(\d{3})\] (.*)$")
+          def log(name):
+              out = []
+              try:
+                  f = open("%s/%s.log" % (W, name), encoding="utf-8", errors="replace")
+              except OSError:
+                  return out
+              for l in f:
+                  m = PRE.match(l.rstrip("\n"))
+                  if m and name in off:
+                      out.append((int(m.group(1)) + int(m.group(2)) / 1000 + off[name], m.group(3)))
+              return out
+          cl, hl = log("client-" + tag), log("host-" + tag)
+          B0 = ev["block-start"]
+          r = lambda t: "%+8.3f s" % (t - B0)
+          print("mode: %s (%s)" % (mode, "the client brought to the front after the copy" if mode == "focus"
+                else "the test hook's 200 ms read on the main thread, no focus change"))
+          for k, v in sorted(diffs.items()):
+              print("clock of %s: %d lines stamped, follower lag median %.0f ms over its least" %
+                    (k, len(v), 1000 * (statistics.median(v) - min(v))))
+          print("events, relative to the start of the block:")
+          for k, v in sorted(ev.items(), key=lambda kv: kv[1]):
+              print("  %s  %s" % (r(v), k))
+          # Rehearsals: from the activation to the host's line for that copy.
+          lat = None
+          for k in sorted(e for e in ev if e.startswith("act-r")):
+              n = k[len("act-r"):]
+              hits = [t for t, s in log("host-a") if s.startswith("clipboard: received image (PNG, ") and ev[k] <= t <= ev["end-r" + n]]
+              if hits:
+                  lat = hits[0] - ev[k]
+                  print("rehearsal %s: activation to the host's line %.3f s" % (n, lat))
+              else:
+                  print("rehearsal %s: no line at the host" % n)
+          refused = [(t, s) for t, s in cl if t >= B0 - 1 and s.startswith("clipboard: not sent: image (")]
+          B1 = refused[0][0] if refused else None
+          if refused:
+              print("refusal line at %s: %s" % (r(B1), refused[0][1]))
+          else:
+              print("no refusal line after the copy")
+          INT = ev.get("int-" + tag)
+          CS = re.compile(r"^(\d+) fps  ([\d.]+) Mbit/s.*?  decode\+present ([\d.]+) ms(?:  dropped (\d+)  nacks (\d+))?"
+                          r"(?:  duplicates (\d+))?(?:  via relay)?(?:  decoded (\d+)  presented (\d+))?$")
+          stats = []
+          for t, s in cl:
+              m = CS.match(s)
+              if m:
+                  g = m.groups()
+                  stats.append(dict(t=t, s=s, fps=int(g[0]), dp=float(g[2]), dropped=int(g[3] or 0), nacks=int(g[4] or 0),
+                                    pres=None if g[7] is None else int(g[7])))
+          end = B1 if B1 is not None else B0
+          print("client stats lines from 10 s before the block to 15 s after its end (gap: since the line before;"
+                " d: rise since the line before; * overlaps the block):")
+          rows = []
+          for i, st in enumerate(stats):
+              if i == 0 or not (B0 - 10 <= st["t"] <= end + 16):
+                  continue
+              p = stats[i - 1]
+              over = p["t"] < end and st["t"] > B0
+              row = dict(st, gap=st["t"] - p["t"], over=over, ddrop=st["dropped"] - p["dropped"], dnack=st["nacks"] - p["nacks"],
+                         dpres=None if st["pres"] is None or p["pres"] is None else st["pres"] - p["pres"])
+              rows.append(row)
+              print("  %s %s gap %.2f s  d dropped %d  d nacks %d%s   | %s" % (
+                  r(st["t"]), "*" if over else " ", row["gap"], row["ddrop"], row["dnack"],
+                  "" if row["dpres"] is None else "  d presented %d" % row["dpres"], st["s"]))
+          print("host stats lines from 10 s before the block to 15 s after its end (each covers the 5 s before it):")
+          hstats = [(t, s) for t, s in hl if re.match(r"^[\d.]+ fps, ", s)]
+          for t, s in hstats:
+              if B0 - 10 <= t <= end + 20:
+                  print("  %s %s | %s" % (r(t), "*" if t - 5 < end and t > B0 else " ", s))
+          print("clipboard and session lines of both logs:")
+          for name, lines in (("client", cl), ("host", hl)):
+              for t, s in lines:
+                  if s.startswith("clipboard: ") or re.search(r"timed out|lost contact|frames decoded|^session \d+ ended|^pipeline ", s):
+                      print("  %s %-6s | %s" % (r(t), name, s))
+          # The criteria, as numbers; the pass or fail is read from them.
+          print("--- summary")
+          pre = [x for x in rows if B0 - 5 <= x["t"] - x["gap"] and x["t"] <= B0]
+          print("P1 intervals wholly in the 5 s before the block: %d; fps %s; d presented %s" % (
+              len(pre), [x["fps"] for x in pre], [x["dpres"] for x in pre]))
+          if B1 is not None:
+              print("P2 block start to refusal line: %.3f s%s" % (B1 - B0,
+                    "" if lat is None else "; less the rehearsal's %.3f s: %.3f s" % (lat, B1 - B0 - lat)))
+          over = [x for x in rows if x["over"]]
+          print("P4 intervals overlapping the block: %d; fps %s; decode+present ms %s; gaps s %s; d presented %s;"
+                " d dropped %s; d nacks %s" % (len(over), [x["fps"] for x in over], [x["dp"] for x in over],
+                ["%.2f" % x["gap"] for x in over], [x["dpres"] for x in over], [x["ddrop"] for x in over],
+                [x["dnack"] for x in over]))
+          if pre:
+              print("P4 the 5 s before: mean fps %.1f, max decode+present %.1f ms, d dropped %d, d nacks %d" % (
+                  sum(x["fps"] for x in pre) / len(pre), max(x["dp"] for x in pre), sum(x["ddrop"] for x in pre),
+                  sum(x["dnack"] for x in pre)))
+          early = [(t, n, s) for n, lines in (("client", cl), ("host", hl)) for t, s in lines
+                   if re.search(r"timed out|lost contact|frames decoded|^session \d+ ended", s) and (INT is None or t < INT)]
+          print("P3 ends or timeouts before Ctrl+C: %d" % len(early))
+          if B1 is not None:
+              after = [x for x in stats if B1 < x["t"] <= B1 + 10]
+              print("P3 in the 10 s after the refusal: %d client stats lines (largest gap %.2f s), %d host stats lines" % (
+                  len(after), max([x["t"] - y["t"] for x, y in zip(stats[1:], stats) if B1 < x["t"] <= B1 + 10] or [0]),
+                  len([t for t, s in hstats if B1 < t <= B1 + 10])))
+          PY
+
+          # Nothing from the runner's own pasteboard is ever read: a text made
+          # here goes on it before any client starts.
+          printf '%s %s\n' "$MARK" "$(head -c 300 /dev/urandom | base64 | tr -d '\n')" >"$W/t0.txt"
+          pbcopy <"$W/t0.txt"
+          python3 "$W/png.py" "$W/big.png" 8000 4000
+          sips -s format tiff "$W/big.png" --out "$W/big.tiff" >/dev/null || die "sips could not write the TIFF"
+          TIFF_BYTES=$(wc -c <"$W/big.tiff" | tr -d ' ')
+          [ "$TIFF_BYTES" -le $((128 << 20)) ] || die "the TIFF made here is over 128 MiB ($TIFF_BYTES bytes)"
+          leak_image "$W/big.tiff"
+          echo "TIFF made here: $TIFF_BYTES bytes, $(sips -g pixelWidth -g pixelHeight "$W/big.tiff" | awk '/pixel/ { printf "%s ", $2 }')px"
+          pb_set() { # file type
+            [ "$(osascript -l JavaScript "$W/set.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
+          }
+          front() { # the pid of the app in front, or none
+            local p
+            p=$(lim 10 osascript -l JavaScript "$W/front.js" 2>/dev/null) || p=none
+            echo "${p:-none}"
+          }
+          away() { # another app to the front: true when the client is no longer there
+            local p
+            for how in running-app open; do
+              if [ "$how" = open ]; then open -a Finder >/dev/null 2>&1 || true; else lim 10 osascript -l JavaScript "$W/act.js" finder >/dev/null 2>&1 || true; fi
+              for _ in $(seq 8); do
+                p=$(front)
+                if [ "$p" != none ] && [ "$p" != "$CLIENT_PID" ]; then echo "another app in front ($how)"; return 0; fi
+                sleep 0.25
+              done
+            done
+            return 1
+          }
+          act() { # method: asks for the client to come to the front
+            case $1 in
+              running-app) lim 10 osascript -l JavaScript "$W/act.js" "$CLIENT_PID" >/dev/null 2>&1 || true ;;
+              system-events)
+                lim 10 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $CLIENT_PID) to true" >/dev/null 2>&1 || true ;;
+            esac
+          }
+          PAIRED=0
+          start() { # tag hook: host and client over loopback, until both clipboards are on and stats flow
+            HYPERSPACE_TEST_CLIPBOARD=$HC target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45817 --no-upnp --no-dht --config-dir "$W/hostcfg" >"$W/host-$1.log" 2>&1 &
+            HOST_PID=$!
+            for _ in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
+            if [ "$PAIRED" = 0 ]; then
+              target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >"$W/pair.log" 2>&1 || die "pairing failed"
+              PAIRED=1
+            fi
+            if [ "$2" = 1 ]; then
+              HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45817 --config-dir "$W/cc" --stats >"$W/client-$1.log" 2>&1 &
+            else
+              target/release/hyperspace-client 127.0.0.1:45817 --config-dir "$W/cc" --stats >"$W/client-$1.log" 2>&1 &
+            fi
+            CLIENT_PID=$!
+            until_line 20 "$W/host-$1.log" "clipboard: on$" || die "the host's clipboard did not come on"
+            until_line 5 "$W/client-$1.log" "clipboard: on$" || die "the client's clipboard did not come on"
+            until_line 10 "$W/client-$1.log" "\] [0-9]+ fps  " || die "the client printed no stats line"
+          }
+          stop() { # tag: Ctrl+C to the client, then both gone
+            ev "int-$1"
+            kill -INT "$CLIENT_PID" 2>/dev/null || true
+            for _ in $(seq 100); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
+            if kill -0 "$CLIENT_PID" 2>/dev/null; then echo "the client was still running 10 s after Ctrl+C"; fi
+            kill -9 "$CLIENT_PID" 2>/dev/null || true
+            wait "$CLIENT_PID" 2>/dev/null || true
+            CLIENT_PID=
+            for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
+            kill "$HOST_PID" 2>/dev/null || true
+            wait "$HOST_PID" 2>/dev/null || true
+            HOST_PID=
+          }
+          python3 "$W/follow.py" "$W/stamps" "$W/follow-stop" client-a="$W/client-a.log" host-a="$W/host-a.log" \
+            client-b="$W/client-b.log" host-b="$W/host-b.log" &
+          FOLLOW_PID=$!
+
+          start a 0
+          sleep 3
+          echo "in front at the start: $( [ "$(front)" = "$CLIENT_PID" ] && echo the client || echo another app)"
+          # Rehearsal: another app to the front, a small PNG made here copied,
+          # the client asked to the front, and its copy awaited at the host.
+          METHOD=
+          R=0
+          for m in running-app system-events; do
+            R=$((R + 1))
+            if ! away; then echo "rehearsal $R ($m): no other app could be brought to the front"; continue; fi
+            python3 "$W/png.py" "$W/r$R.png" 64 64
+            leak_image "$W/r$R.png"
+            before=$(count "$W/host-a.log" "clipboard: received image \(PNG, ")
+            pb_set "$W/r$R.png" public.png
+            sleep 1
+            ev "act-r$R"
+            act "$m"
+            ok=0
+            for _ in $(seq 50); do
+              if [ "$(count "$W/host-a.log" "clipboard: received image \(PNG, ")" -gt "$before" ]; then ok=1; break; fi
+              sleep 0.1
+            done
+            ev "end-r$R"
+            if [ "$(front)" = "$CLIENT_PID" ]; then where="the client"; else where="another app"; fi
+            if [ "$ok" = 1 ]; then
+              echo "rehearsal $R ($m): the copy reached the host; in front: $where"
+              METHOD=$m
+              break
+            fi
+            echo "rehearsal $R ($m): no copy at the host in 5 s; in front: $where"
+          done
+
+          if [ -n "$METHOD" ]; then
+            MODE=focus
+            TAG=a
+            away || die "no other app could be brought to the front for the TIFF copy"
+            ev copy-start
+            pb_set "$W/big.tiff" public.tiff
+            ev copy-done
+            sleep 12
+            ev block-start
+            act "$METHOD"
+          else
+            MODE=hook
+            TAG=b
+            echo "no way to bring the client to the front worked: a second session, with the test hook, stands in"
+            stop a
+            pbcopy <"$W/t0.txt"
+            start b 1
+            sleep 12
+            ev copy-start
+            pb_set "$W/big.tiff" public.tiff
+            ev block-start
+          fi
+          if until_line 90 "$W/client-$TAG.log" "clipboard: not sent: image \((PNG|TIFF), "; then ev refusal-seen; else echo "no refusal line in 90 s"; fi
+          if [ "$(front)" = "$CLIENT_PID" ]; then echo "in front after the copy: the client"; else echo "in front after the copy: another app"; fi
+          sleep 15
+          stop "$TAG"
+          touch "$W/follow-stop"
+          wait "$FOLLOW_PID" || true
+          FOLLOW_PID=
+
+          # No copied content in any log, before anything of them is printed.
+          LEAK_ARGS=()
+          for p in "${LEAKS[@]}"; do
+            [ -n "$p" ] || die "a leak search pattern is empty"
+            LEAK_ARGS+=(-e "$p")
+          done
+          [ "${#LEAKS[@]}" -ge 2 ] || die "the leak search patterns are missing"
+          for f in "$W"/client-*.log "$W"/host-*.log "$W/pair.log"; do
+            [ -f "$f" ] || continue
+            if LC_ALL=C grep -qaiF "${LEAK_ARGS[@]}" -- "$f"; then die "$(basename "$f") shows copied content"; fi
+          done
+          echo "no copied content in the logs (${#LEAKS[@]} patterns)"
+          python3 "$W/an.py" "$W" "$MODE" "$TAG" 2>&1 | LC_ALL=C sed -E "$PAIRING_MASK" || echo "the analysis failed"
