@@ -367,9 +367,8 @@ impl Board {
         })
     }
 
-    /// The trait's `undelivered`, once it has one: see
-    /// [`State::undelivered`].
-    #[allow(dead_code)] // Wired to Backend::undelivered at the merge.
+    /// [`Backend::undelivered`]: see [`State::undelivered`]. Only locks the
+    /// state for a moment, so it returns at once on the network thread.
     pub fn undelivered_impl(&self) {
         self.shared.undelivered();
     }
@@ -394,6 +393,10 @@ impl Backend for Board {
         drop(st);
         drop(older);
         self.ask(Ask::Write);
+    }
+
+    fn undelivered(&self) {
+        self.undelivered_impl()
     }
 
     fn deactivate(&self) {
