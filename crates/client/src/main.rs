@@ -77,6 +77,9 @@ pub struct Args {
     pub test_input: bool,
     pub test_keyframes: bool,
     pub test_reconnect: bool,
+    /// The test paste's variable is set (session::TEST_PASTE_ENV); only a
+    /// headless client acts on it.
+    pub test_paste: bool,
     /// The relay to fall back on (canonical address), if any.
     pub relay: Option<String>,
     /// The relay entry of the saved pairing string, kept when it is updated.
@@ -87,6 +90,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut dir = config_dir();
     let mut a = Args::defaults();
+    a.test_paste = std::env::var_os(session::TEST_PASTE_ENV).is_some_and(|v| !v.is_empty());
     let mut relay_arg = relay::RelayArg::Unset;
     let mut relay_check: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -242,6 +246,7 @@ impl Args {
             test_input: false,
             test_keyframes: false,
             test_reconnect: false,
+            test_paste: false,
             relay: None,
             pairing_relay: None,
         }
@@ -262,6 +267,9 @@ impl Args {
             cut_first_session: (self.headless && self.test_reconnect)
                 .then_some(std::time::Duration::from_secs(2)),
             clipboard: clipboard::setting(self.no_clipboard),
+            // Headless only too: the Mac app must never press keys on the
+            // PC for a test.
+            test_paste: self.headless && self.test_paste,
         }
     }
 
@@ -333,6 +341,17 @@ mod tests {
         assert_eq!(a.session_options(60).cut_first_session, Some(std::time::Duration::from_secs(2)));
         a.test_reconnect = false;
         assert_eq!(a.session_options(60).cut_first_session, None);
+    }
+
+    #[test]
+    fn the_test_paste_never_reaches_the_window() {
+        let mut a = Args::defaults();
+        assert!(!a.session_options(60).test_paste);
+        a.test_paste = true;
+        a.headless = false;
+        assert!(!a.session_options(60).test_paste);
+        a.headless = true;
+        assert!(a.session_options(60).test_paste);
     }
 
     #[test]
