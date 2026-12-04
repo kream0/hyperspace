@@ -294,13 +294,13 @@ same port: there is nothing to set up.
 - **An image the Mac holds only as TIFF** (no PNG, and no copied file) is
   converted to PNG when the client reads the clipboard, as its window comes
   to the front or as a session starts, before anything of that copy is
-  sent. For a large, detailed image this can take a few seconds, during
-  which the client window does not respond: keys and clicks wait, then reach
-  the PC all together. If the PNG comes out over 16 MiB, it is not sent, and
-  the text of the same copy still goes, if there is any (all from the code;
-  not yet tried on a Mac in use). In a test on a macOS test machine, not a
-  Mac in use, the picture kept coming during such a conversion and the
-  session stayed up.
+  sent. For a large, detailed image this can take a while, during which the
+  client window does not respond: all input waits (keys, clicks, scrolls,
+  pointer moves), then reaches the PC all together. If the PNG comes out
+  over 16 MiB, it is not sent, and the text of the same copy still goes, if
+  there is any (all from the code; not yet tried on a Mac in use). In a test
+  on a macOS test machine, not a Mac in use, the picture kept coming during
+  such a conversion and the session stayed up.
 - **Copies made before connecting:** what the PC's clipboard holds when a
   session starts is not sent (unless it is a copy the previous session cut
   off, see below). The Mac's is, as above: at the start of the session if
@@ -464,8 +464,9 @@ Input waits in three cases, all for the clipboard (see
   out first.
 - A paste on the PC can wait up to 1 s for a copy still on its way.
 - While the client converts an image the Mac holds only as TIFF, which can
-  take a few seconds for a large, detailed image, keys and clicks wait, then
-  reach the PC all together (from the code; not yet tried on a Mac in use).
+  take a while for a large, detailed image, all input waits (keys, clicks,
+  scrolls, pointer moves), then reaches the PC all together (from the code;
+  not yet tried on a Mac in use).
 
 When nothing on screen changes, little is sent: mostly small status and ping
 packets, about five to ten a second each way, and any copy made on either
