@@ -312,9 +312,26 @@ jobs:
             return data.writeToFileAtomically(argv[0], true) ? "saved" : "failed";
           }
           JS
+          # Text with a private marker, set as apps set it: a type with no
+          # data. The marker goes first, so no read ever sees the text alone.
+          cat >"$W/private.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var pb = $.NSPasteboard.generalPasteboard;
+            pb.clearContents;
+            var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+            if (!pb.setDataForType($.NSData.data, argv[1])) return "refused";
+            return pb.setStringForType(text, "public.utf8-plain-text") ? "set" : "refused";
+          }
+          JS
           pb_set() { # file type
             [ "$(osascript -l JavaScript "$W/set.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
           }
+          pb_private() { # file marker
+            [ "$(osascript -l JavaScript "$W/private.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
+          }
+          PRIVATE="clipboard: not sent (marked private by the app)"
+          privs() { grep -cF -- "] $PRIVATE" "$W/client.log" || true; } # lines of the client's log saying so
 
           # A copy made before the session: sent once, when the clipboard comes on.
           mk_text "$W/t0.txt" 3000
@@ -345,6 +362,17 @@ jobs:
           READ_MS=$(grep -E "clipboard: test read text \(65536 bytes\) at [0-9]+ ms$" "$W/client.log" | tail -n 1 | sed -E 's/.* at ([0-9]+) ms$/\1/' || true)
           [ -n "$READ_MS" ] || die "no test read line for the 64 KiB text"
 
+          # Copies marked private (concealed, then transient): never read,
+          # one line each in the client's log, nothing sent.
+          mk_text "$W/p1.txt" 500
+          pb_private "$W/p1.txt" org.nspasteboard.ConcealedType
+          for _ in $(seq 100); do [ "$(privs)" = 1 ] && break; sleep 0.1; done
+          [ "$(privs)" = 1 ] || die "the concealed copy was not taken as private"
+          mk_text "$W/p2.txt" 500
+          pb_private "$W/p2.txt" org.nspasteboard.TransientType
+          for _ in $(seq 100); do [ "$(privs)" = 2 ] && break; sleep 0.1; done
+          [ "$(privs)" = 2 ] || die "the transient copy was not taken as private"
+
           # Host to Mac: text and an image together.
           mk_text "$W/h.txt" 2000
           python3 "$W/png.py" "$W/h.png" 40 30
@@ -371,6 +399,10 @@ jobs:
           n=$(cut -d' ' -f1 "$HC/received" | sort -u | wc -l | tr -d ' ')
           [ "$n" = 4 ] || die "the host recorded $n transfers from the Mac, not 4"
           [ "$(grep -c " $(sha "$W/t0.txt")$" "$HC/received")" = 1 ] || die "the copy made before the session went more than once"
+          [ "$(privs)" = 2 ] || die "a private copy was logged more than once"
+          for f in p1 p2; do
+            if grep -q " $(sha "$W/$f.txt")$" "$HC/received"; then die "a private copy reached the host"; fi
+          done
           [ "$(grep -c "clipboard: sent " "$W/client.log")" = 4 ] || die "the client did not send exactly 4 copies"
           [ "$(grep -c "clipboard: received " "$W/client.log")" = 1 ] || die "the client did not receive exactly 1 copy"
           [ "$(grep -c "clipboard: sent " "$W/host.log")" = 1 ] || die "the host did not send exactly 1 copy"
