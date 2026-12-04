@@ -164,8 +164,7 @@ impl Handler for NetHandler {
 
     fn stats(&mut self, stats: &Stats) {
         if self.print_stats {
-            // TEMPORARY (F1 measurement): running totals; removed in the cleanup commit.
-            log!("{}  decoded {}  presented {}", stats.summary(), self.decoded, self.renderer.presented);
+            log!("{}", stats.summary());
         }
         let _ = self.proxy.send_event(UserEvent::Stats(*stats));
     }
