@@ -374,8 +374,18 @@ impl Tx {
     }
 
     /// Start sending `items`, replacing the transfer in flight, if any.
-    /// Returns the new transfer id, or None when there is nothing to send.
+    /// Returns the new transfer id, or None when there is nothing to send
+    /// or the items are not what [`within_caps`] lets through (an item over
+    /// its cap, or a second item of a kind), which the receiver would
+    /// refuse as damaged.
     pub fn start(&mut self, items: &[Item], now: u64) -> Option<u32> {
+        let sendable = items
+            .iter()
+            .enumerate()
+            .all(|(k, i)| i.len() <= i.cap() && items[..k].iter().all(|o| o.kind() != i.kind()));
+        if !sendable {
+            return None;
+        }
         let payload = encode(items);
         if payload.is_empty() || payload.len() > MAX_TOTAL {
             return None;
@@ -627,20 +637,30 @@ impl Rx {
         if c.id < self.newest {
             return step;
         }
+        // The chunk must make sense on its own before it may raise the
+        // newest id, or replace or allocate a partial transfer.
         let total = c.total as usize;
         let chunk = c.chunk_size as usize;
-        if total == 0 || total > MAX_TOTAL {
+        if total == 0 || !(MIN_CHUNK..=MAX_CHUNK).contains(&chunk) {
+            return step;
+        }
+        let n = total.div_ceil(chunk);
+        if c.index as usize >= n {
+            return step;
+        }
+        let start = c.index as usize * chunk;
+        let want = (total - start).min(chunk);
+        if c.data.len() != want {
+            return step;
+        }
+        if total > MAX_TOTAL {
             self.newest = c.id;
             self.cur = None;
             step.ack = Some(ClipAck { id: c.id, cum: 0, latest: c.index, bits: 0, refused: true });
             return step;
         }
-        if !(MIN_CHUNK..=MAX_CHUNK).contains(&chunk) {
-            return step;
-        }
         if c.id > self.newest {
             self.newest = c.id;
-            let n = total.div_ceil(chunk);
             self.cur = Some(Partial {
                 id: c.id,
                 total,
@@ -654,12 +674,7 @@ impl Rx {
             });
         }
         let Some(p) = self.cur.as_mut() else { return step };
-        if p.id != c.id || p.total != total || p.chunk != chunk || c.index >= p.n {
-            return step;
-        }
-        let start = c.index as usize * chunk;
-        let want = (total - start).min(chunk);
-        if c.data.len() != want {
+        if p.id != c.id || p.total != total || p.chunk != chunk {
             return step;
         }
         if p.has(c.index) {
@@ -678,8 +693,13 @@ impl Rx {
             self.done = Some((p.id, p.n));
             match decode(&p.buf) {
                 Some(items) => {
-                    self.totals.received += 1;
-                    self.totals.bytes += total as u64;
+                    // Received means something this side can put on its
+                    // clipboard: a transfer of kinds a later version added,
+                    // and nothing else, is not counted.
+                    if !items.is_empty() {
+                        self.totals.received += 1;
+                        self.totals.bytes += total as u64;
+                    }
                     step.items = Some(items);
                 }
                 None => step.damaged = Some(total),
@@ -709,10 +729,13 @@ impl Rx {
 
 /// A clipboard the session reads copies from and writes received items to.
 ///
-/// Every method is called from the network thread and must not block: a
-/// platform backend keeps the clipboard on its own thread (the Windows
-/// message-only window, the AppKit main thread) and hands copies and items
-/// across through a slot it locks briefly.
+/// Every method is called from the network thread, which also carries the
+/// video and the input, and must return at once. A platform backend keeps
+/// the clipboard on its own thread (the Windows message-only window, the
+/// AppKit main thread): reading and writing the clipboard, file I/O, image
+/// conversion and hashing all happen there, and copies and items cross
+/// through a slot locked only to move them. [`FileClipboard`], the test
+/// seam, is the one exception: it reads and writes small files inline.
 pub trait Backend: Send + Sync {
     /// The session's clipboard became active (both sides have it on). The
     /// host takes what the clipboard holds now as already seen: only copies
@@ -725,6 +748,12 @@ pub trait Backend: Send + Sync {
     /// Put received items on the local clipboard, and remember the write so
     /// it is not sent back as a copy.
     fn apply(&self, items: Vec<Item>);
+    /// The latest copy taken did not get across: its session ended, or the
+    /// sender gave up on it, before the other side had all of it.
+    /// Re-offer it at the next activate only if the clipboard has not
+    /// changed since that take (a new copy, or an apply, changes it);
+    /// otherwise forget it.
+    fn undelivered(&self) {}
     /// The session ended.
     fn deactivate(&self);
 }
@@ -798,10 +827,13 @@ impl Share {
         self.tx.rate_bps()
     }
 
-    fn report(e: TxEvent) {
+    fn report(&self, e: TxEvent) {
         match e {
             TxEvent::Sent(d) => crate::log!("clipboard: sent {d}"),
-            TxEvent::GaveUp(d) => crate::log!("clipboard: gave up sending {d}: no progress for 15 s"),
+            TxEvent::GaveUp(d) => {
+                crate::log!("clipboard: gave up sending {d}: no progress for 15 s");
+                self.backend.undelivered();
+            }
             TxEvent::Refused(d) => crate::log!("clipboard: the other side refused {d}"),
         }
     }
@@ -822,7 +854,7 @@ impl Share {
             }
         }
         if let Some(e) = self.tx.pump(now, send) {
-            Self::report(e);
+            self.report(e);
         }
     }
 
@@ -846,10 +878,10 @@ impl Share {
 
     pub fn on_ack(&mut self, a: &ClipAck, now: u64, send: &mut dyn FnMut(&[u8])) {
         if let Some(e) = self.tx.on_ack(a, now) {
-            Self::report(e);
+            self.report(e);
         }
         if let Some(e) = self.tx.pump(now, send) {
-            Self::report(e);
+            self.report(e);
         }
     }
 
@@ -876,6 +908,11 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
+        // A transfer still in flight is the latest copy taken (a newer one
+        // replaces it), cut off by the end of the session.
+        if self.tx.busy() {
+            self.backend.undelivered();
+        }
         self.backend.deactivate();
     }
 }
@@ -892,6 +929,10 @@ pub const TEST_ENV: &str = "HYPERSPACE_TEST_CLIPBOARD";
 /// transfer number, the kind, the size and the sha256 of the bytes. The
 /// bytes themselves are never written: a real copy made during a manual
 /// check must not land on disk.
+///
+/// Exempt from the [`Backend`] rule that every method returns at once: it
+/// reads and hashes small files on the network thread. Only the test
+/// variable [`TEST_ENV`] selects it, never normal use.
 pub struct FileClipboard {
     dir: PathBuf,
     pending_copy: bool,
@@ -903,6 +944,13 @@ struct FileState {
     active: bool,
     last_seq: u64,
     last_poll: Option<Instant>,
+    /// The sequence number of the latest copy taken, while it is still what
+    /// the clipboard holds (an apply clears it).
+    taken: Option<u64>,
+    /// The copy `undelivered` named, for the next activate.
+    redo: Option<u64>,
+    /// Send the copy at `last_seq` again at the next take.
+    reoffer: bool,
     transfers: u32,
     lines: String,
 }
@@ -951,8 +999,14 @@ impl Backend for FileClipboard {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         st.active = true;
         st.last_poll = None;
+        let seq = self.read_seq();
+        // A copy the last session did not get across goes again only if
+        // it is still the latest: the sequence has not moved since.
+        st.reoffer = st.redo.take().is_some_and(|r| seq == Some(r));
+        // Only a copy taken in this session can be cut off by its end.
+        st.taken = None;
         if !self.pending_copy {
-            st.last_seq = self.read_seq().unwrap_or(0);
+            st.last_seq = seq.unwrap_or(0);
         }
     }
 
@@ -963,16 +1017,22 @@ impl Backend for FileClipboard {
         }
         st.last_poll = Some(Instant::now());
         let seq = self.read_seq()?;
-        if seq == st.last_seq {
+        let reoffer = std::mem::take(&mut st.reoffer);
+        if seq == st.last_seq && !reoffer {
             return None;
         }
         st.last_seq = seq;
         let items = self.read_items();
+        st.taken = (!items.is_empty()).then_some(seq);
         (!items.is_empty()).then_some(items)
     }
 
     fn apply(&self, items: Vec<Item>) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        // The clipboard now holds what came in: the copy taken before it is
+        // no longer there to re-offer.
+        st.taken = None;
+        st.redo = None;
         st.transfers += 1;
         let n = st.transfers;
         for i in &items {
@@ -986,6 +1046,11 @@ impl Backend for FileClipboard {
         if fs::write(&tmp, st.lines.as_bytes()).is_ok() {
             let _ = fs::rename(&tmp, self.dir.join("received"));
         }
+    }
+
+    fn undelivered(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.redo = st.taken;
     }
 
     fn deactivate(&self) {
@@ -1173,6 +1238,16 @@ mod tests {
         let mut tx = Tx::new(1232, 4_000_000, 0);
         assert_eq!(tx.start(&[], 0), None);
         assert!(!tx.busy());
+        // Tx::start itself refuses what within_caps would drop, so no caller
+        // can send a payload the receiver's decode refuses.
+        assert_eq!(tx.start(&[Item::Text("a".repeat(TEXT_CAP + 1))], 0), None);
+        assert_eq!(tx.start(&[Item::Png(vec![0; PNG_CAP + 1])], 0), None);
+        assert_eq!(tx.start(&[Item::Text("x".into()), Item::Text("y".into())], 0), None);
+        assert_eq!(tx.start(&[Item::Png(vec![1]), Item::Text("x".into()), Item::Png(vec![2])], 0), None);
+        assert!(!tx.busy());
+        let both = [Item::Text("a".repeat(TEXT_CAP)), Item::Png(vec![0; PNG_CAP])];
+        assert_eq!(tx.start(&both, 0), Some(1));
+        assert!(tx.busy());
     }
 
     #[test]
@@ -1430,6 +1505,23 @@ mod tests {
             assert_eq!(rx.on_chunk(&bad), RxStep::default());
         }
         assert_eq!(rx.held(), 1500);
+        // A newer id whose chunk does not fit the shape it declares itself
+        // (index past its last chunk, wrong length, no total, bad chunk
+        // size) is dropped before it may raise the newest id, or replace or
+        // allocate a partial: id 6 carries on below.
+        for bad in [
+            ClipChunk { id: 7, ..ok(3, leaked) },
+            ClipChunk { id: 7, ..ok(2, leaked) },
+            ClipChunk { id: 7, ..ok(0, &leaked[..599]) },
+            ClipChunk { id: 7, total: 0, ..ok(0, leaked) },
+            ClipChunk { id: 7, chunk_size: 535, ..ok(0, &leaked[..535]) },
+            ClipChunk { id: 9, total: (MAX_TOTAL + 1) as u32, ..ok(0, &leaked[..599]) },
+            ClipChunk { id: 9, total: (MAX_TOTAL + 1) as u32, index: u32::MAX, ..ok(0, leaked) },
+        ] {
+            assert_eq!(rx.on_chunk(&bad), RxStep::default());
+            assert_eq!(rx.held(), 1500);
+            assert_eq!(rx.newest, 6);
+        }
         // Final chunk is the remainder (300 bytes); a damaged payload is
         // reported by size, never applied.
         rx.on_chunk(&ClipChunk { id: 6, ..ok(0, leaked) });
@@ -1551,6 +1643,228 @@ mod tests {
             "1 text 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n\
              1 png 3 039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81\n"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transfer_with_nothing_usable_is_not_counted_as_received() {
+        // Only a kind a later version added: decoded, nothing to apply.
+        let later = [9u8, 3, 0, 0, 0, 1, 2, 3];
+        let mut rx = Rx::default();
+        let step = rx.on_chunk(&ClipChunk { id: 1, index: 0, total: 8, chunk_size: 600, data: &later });
+        assert_eq!(step.items, Some(vec![]));
+        assert!(step.ack.is_some());
+        assert_eq!(rx.totals, RxTotals { received: 0, bytes: 0 });
+        // A usable one is counted, with its payload size.
+        let enc = encode(&[Item::Text("abc".into())]);
+        let step = rx.on_chunk(&ClipChunk { id: 2, index: 0, total: enc.len() as u32, chunk_size: 600, data: &enc });
+        assert_eq!(step.items, Some(vec![Item::Text("abc".into())]));
+        assert_eq!(rx.totals, RxTotals { received: 1, bytes: enc.len() as u64 });
+    }
+
+    /// Wire bytes and datagrams sent in one second when the sender gets a
+    /// send opportunity only every `tick` us, each chunk acked at once.
+    fn sent_in_a_second(tick: u64, rate: u64) -> (u64, usize, usize) {
+        let mut tx = Tx::new(1232, rate, 0);
+        let mut rx = Rx::default();
+        tx.start(&[Item::Png(vec![7; 4 << 20])], 0).unwrap();
+        let (mut bytes, mut sent, mut most) = (0u64, 0usize, 0usize);
+        let mut now = tick;
+        while now <= 1_000_000 {
+            let (out, e) = pump(&mut tx, now);
+            assert_eq!(e, None);
+            most = most.max(out.len());
+            for p in &out {
+                assert_eq!(p.len() + DATA_OVERHEAD, 1232);
+                bytes += 1232;
+                sent += 1;
+                if let Some(a) = rx.on_chunk(&chunk_of(p)).ack {
+                    tx.on_ack(&a, now);
+                }
+            }
+            if let Some(a) = rx.tick() {
+                tx.on_ack(&a, now);
+            }
+            now += tick;
+        }
+        assert_eq!(tx.totals.resent, 0);
+        (bytes, sent, most)
+    }
+
+    #[test]
+    fn coarse_timer_ticks_cap_the_rate_at_a_burst_per_tick() {
+        // Windows wakes a timed wait on a 15.6 ms tick unless the process
+        // asks for 1 ms (the host does, at start). The bucket refills by
+        // elapsed time but holds four datagrams, so on 15.6 ms ticks the
+        // sender sends a burst of four per tick: about 2.5 Mbit/s at 1232
+        // bytes, below the configured rate, never above it.
+        for rate in [CLIENT_RATE_BPS, HOST_RATE_MAX_BPS] {
+            let (bytes, sent, most) = sent_in_a_second(15_600, rate);
+            assert_eq!(most, BURST, "{rate}");
+            assert_eq!(sent, 64 * BURST, "{rate}");
+            assert_eq!(bytes * 8, 2_523_136, "{rate}");
+        }
+        // On 1 ms ticks the configured rate holds (plus the first full bucket).
+        for rate in [CLIENT_RATE_BPS, HOST_RATE_MAX_BPS] {
+            let (bytes, _, most) = sent_in_a_second(1_000, rate);
+            assert!(most <= BURST);
+            let bits = bytes * 8;
+            assert!(bits >= rate * 97 / 100 && bits <= rate + cost(BURST * 1232) / 1_000_000, "{rate}: {bits}");
+        }
+    }
+
+    /// A backend that hands out one queued copy and counts the calls.
+    #[derive(Default)]
+    struct Rec {
+        copy: Mutex<Option<Vec<Item>>>,
+        undelivered: std::sync::atomic::AtomicU32,
+    }
+
+    impl Backend for Rec {
+        fn activate(&self) {}
+        fn take_copy(&self) -> Option<Vec<Item>> {
+            self.copy.lock().unwrap().take()
+        }
+        fn apply(&self, _: Vec<Item>) {}
+        fn undelivered(&self) {
+            self.undelivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn deactivate(&self) {}
+    }
+
+    impl Rec {
+        fn with(items: Vec<Item>) -> Arc<Rec> {
+            let r = Arc::new(Rec::default());
+            *r.copy.lock().unwrap() = Some(items);
+            r
+        }
+        fn count(&self) -> u32 {
+            self.undelivered.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_copy_cut_off_or_given_up_is_named_undelivered_once() {
+        let items = || vec![Item::Png(vec![3; 20_000])];
+        // The session ends mid-transfer: named once, at the end.
+        let rec = Rec::with(items());
+        let mut share = Share::start(rec.clone(), 1232, 1_000_000_000, 0);
+        share.poll(0, &mut |_: &[u8]| {});
+        assert_eq!(rec.count(), 0);
+        drop(share);
+        assert_eq!(rec.count(), 1);
+        // Delivered in full: never named.
+        let rec = Rec::with(items());
+        let mut share = Share::start(rec.clone(), 1232, 1_000_000_000, 0);
+        let mut rx = Rx::default();
+        let mut now = 0;
+        loop {
+            let mut out = Vec::new();
+            share.poll(now, &mut |p: &[u8]| out.push(p.to_vec()));
+            if out.is_empty() && share.next_due(now).is_none() {
+                break;
+            }
+            for p in out {
+                if let Some(a) = rx.on_chunk(&chunk_of(&p)).ack {
+                    share.on_ack(&a, now, &mut |_: &[u8]| {});
+                }
+            }
+            if let Some(a) = rx.tick() {
+                share.on_ack(&a, now, &mut |_: &[u8]| {});
+            }
+            now += 1_000;
+            assert!(now < 10_000_000);
+        }
+        assert_eq!(rx.totals.received, 1);
+        drop(share);
+        assert_eq!(rec.count(), 0);
+        // Never acked: named when the sender gives up, not again at the end.
+        let rec = Rec::with(items());
+        let mut share = Share::start(rec.clone(), 1232, 1_000_000_000, 0);
+        let mut now = 0;
+        while now <= GIVE_UP_US + 1_000_000 {
+            share.poll(now, &mut |_: &[u8]| {});
+            now += 20_000;
+        }
+        assert_eq!(share.next_due(now), None, "gave up");
+        assert_eq!(rec.count(), 1);
+        drop(share);
+        assert_eq!(rec.count(), 1);
+    }
+
+    #[test]
+    fn file_seam_offers_a_cut_off_copy_again_only_while_it_is_the_latest() {
+        let dir = std::env::temp_dir().join(format!("hyperspace-clip-redo-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let copy = |text: &str, seq: u32| {
+            fs::write(dir.join("text"), text).unwrap();
+            fs::write(dir.join("seq"), seq.to_string()).unwrap();
+        };
+        let item = |text: &str| Some(vec![Item::Text(text.into())]);
+        let later = |b: &FileClipboard| {
+            std::thread::sleep(FILE_POLL);
+            b.take_copy()
+        };
+        let session = |b: &FileClipboard| {
+            b.deactivate();
+            b.activate();
+        };
+        copy("abc", 1);
+
+        // The client: a cut-off copy still on the pasteboard goes again, once.
+        let client = FileClipboard::new(dir.clone(), true);
+        client.activate();
+        assert_eq!(client.take_copy(), item("abc"));
+        client.undelivered();
+        session(&client);
+        assert_eq!(client.take_copy(), item("abc"));
+        assert_eq!(later(&client), None, "once");
+        // Delivered that time: nothing at the next session.
+        session(&client);
+        assert_eq!(client.take_copy(), None);
+        // A newer copy made in the gap: that one goes (it is pending), and
+        // the cut-off one never.
+        copy("def", 2);
+        assert_eq!(later(&client), item("def"));
+        client.undelivered();
+        client.deactivate();
+        copy("ghi", 3);
+        client.activate();
+        assert_eq!(client.take_copy(), item("ghi"));
+        assert_eq!(later(&client), None);
+        // Something received after the take replaced it: not offered again.
+        copy("jkl", 4);
+        assert_eq!(later(&client), item("jkl"));
+        client.apply(vec![Item::Text("in".into())]);
+        client.undelivered();
+        session(&client);
+        assert_eq!(client.take_copy(), None);
+        // Named undelivered in a later session without a take there: no.
+        client.undelivered();
+        session(&client);
+        assert_eq!(client.take_copy(), None);
+
+        // The host: a cut-off copy still on the clipboard goes again, once.
+        copy("mno", 10);
+        let host = FileClipboard::new(dir.clone(), false);
+        host.activate();
+        assert_eq!(host.take_copy(), None, "there at the start");
+        copy("pqr", 11);
+        assert_eq!(later(&host), item("pqr"));
+        host.undelivered();
+        session(&host);
+        assert_eq!(host.take_copy(), item("pqr"));
+        assert_eq!(later(&host), None, "once");
+        // A copy made on the PC in the gap is content present at the start
+        // of the next session: neither it nor the cut-off one is sent.
+        copy("stu", 12);
+        assert_eq!(later(&host), item("stu"));
+        host.undelivered();
+        host.deactivate();
+        copy("vwx", 13);
+        host.activate();
+        assert_eq!(host.take_copy(), None);
+        assert_eq!(later(&host), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
