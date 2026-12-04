@@ -56,6 +56,8 @@ pub struct Options {
     pub cut_first_session: Option<Duration>,
     /// The clipboard shared in each session, when the host shares it too.
     pub clipboard: Setting,
+    /// Testing, headless only: send the test paste ([`TEST_PASTE_ENV`]).
+    pub test_paste: bool,
 }
 
 /// An established, encrypted path to the host.
@@ -552,11 +554,13 @@ impl Stats {
     }
 }
 
-/// Test hook, set by the end-to-end test only: once the first chunk of the
-/// process's first copy has gone out, the client presses Ctrl+V and then
-/// taps Shift, as someone pasting on the PC straight after copying here
-/// would. The host holds that paste until the copy is in, or says why not.
-const TEST_PASTE_ENV: &str = "HYPERSPACE_TEST_PASTE";
+/// Test hook, set by the end-to-end test only, and acted on by a headless
+/// client only (the Mac app must never press keys on the PC for a test):
+/// once the first chunk of the process's first copy has gone out, the
+/// client presses Ctrl+V and then taps Shift, as someone pasting on the PC
+/// straight after copying here would. The host holds that paste until the
+/// copy is in, or says why not.
+pub const TEST_PASTE_ENV: &str = "HYPERSPACE_TEST_PASTE";
 static TEST_PASTE_SENT: AtomicBool = AtomicBool::new(false);
 /// The keys the hook sends (set 1 scancodes): Ctrl down, V down and up,
 /// Ctrl up, then Shift down and up, which the paste must not overtake.
@@ -569,9 +573,10 @@ const TEST_PASTE_KEYS: [InputEvent; 6] = [
     InputEvent::Key { scancode: 0x2a, down: false },
 ];
 
-/// Whether this session still has the test paste to send.
-fn test_paste_armed() -> bool {
-    !TEST_PASTE_SENT.load(Ordering::Relaxed) && std::env::var_os(TEST_PASTE_ENV).is_some_and(|v| !v.is_empty())
+/// Whether this session still has the test paste to send: `wanted` is
+/// [`Options::test_paste`].
+fn test_paste_armed(wanted: bool) -> bool {
+    wanted && !TEST_PASTE_SENT.load(Ordering::Relaxed)
 }
 
 /// Whether the plain packet `p` is a copy's first chunk.
@@ -799,6 +804,7 @@ fn receive_loop(
     mut relay: Option<&mut Relay>,
     input_blocked: &mut bool,
     clipboard: &Setting,
+    test_paste: bool,
 ) -> Exit {
     let cut_at = cut_after.map(|d| Instant::now() + d);
     let link = &*conn.link;
@@ -834,7 +840,7 @@ fn receive_loop(
         }
     };
     let mut next_clip_tick = start + IDLE_WAIT_US;
-    let mut paste_armed = share.is_some() && test_paste_armed();
+    let mut paste_armed = share.is_some() && test_paste_armed(test_paste);
 
     // Per-interval stats.
     let mut st_start = start;
@@ -1151,6 +1157,7 @@ pub fn run_sessions(
             relay.as_deref_mut(),
             &mut input_blocked,
             &opts.clipboard,
+            opts.test_paste,
         );
         input_flag_session_ended(handler, &mut input_blocked);
         if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
