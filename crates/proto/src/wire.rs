@@ -1,5 +1,7 @@
 //! Datagram layouts. All integers little-endian. First byte is the packet type.
 
+use std::fmt;
+
 use crate::input::InputEvent;
 
 pub const MAGIC: [u8; 4] = *b"HYSP";
@@ -148,7 +150,7 @@ pub const CLIP_ACK_LEN: usize = 30;
 
 /// One chunk of a clipboard transfer. Every chunk but the last carries
 /// exactly `chunk_size` bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClipChunk<'a> {
     /// Transfer id, increasing per session and direction; never 0.
     pub id: u32,
@@ -157,6 +159,20 @@ pub struct ClipChunk<'a> {
     pub total: u32,
     pub chunk_size: u16,
     pub data: &'a [u8],
+}
+
+/// Never the copied bytes: a panic message or a debug line (of the chunk,
+/// or of a `Packet::Clip` holding it) shows their length only.
+impl fmt::Debug for ClipChunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClipChunk")
+            .field("id", &self.id)
+            .field("index", &self.index)
+            .field("total", &self.total)
+            .field("chunk_size", &self.chunk_size)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
 }
 
 /// Acknowledgement of a clipboard transfer.
@@ -772,6 +788,38 @@ mod tests {
         }
         // Types past CLIP_ACK are still unknown.
         assert_eq!(parse(&[17, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn clip_debug_shows_the_length_never_the_bytes() {
+        // Every byte 200 or more, so no run of them can match the id, the
+        // index or a length printed next to them.
+        let data: Vec<u8> = (0..600u32).map(|i| 200 + (i * 13 % 56) as u8).collect();
+        let c = ClipChunk { id: 7, index: 3, total: 9000, chunk_size: 600, data: &data };
+        let mut v = Vec::new();
+        clip(&mut v, &c);
+        let parsed = parse(&v).unwrap();
+        let dec = |b: &[u8]| b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+        let hex = |b: &[u8], upper: bool| {
+            b.iter().map(|x| if upper { format!("{x:02X}") } else { format!("{x:02x}") }).collect::<String>()
+        };
+        for shown in [format!("{c:?}"), format!("{parsed:?}"), format!("{c:#?}"), format!("{:?}", Some(&parsed))] {
+            assert!(shown.contains("ClipChunk"), "{shown}");
+            assert!(shown.contains("data_len: 600"), "{shown}");
+            assert!(shown.contains("id: 7"), "{shown}");
+            for k in (0..data.len() - 4).step_by(37) {
+                let w = &data[k..k + 4];
+                assert!(!shown.contains(&dec(w)), "decimal bytes at {k} in {shown}");
+                assert!(!shown.contains(&hex(w, false)), "hex bytes at {k} in {shown}");
+                assert!(!shown.contains(&hex(w, true)), "hex bytes at {k} in {shown}");
+            }
+            // No run of three numbers of 200 or more, in any rendering.
+            let nums: Vec<u32> = shown
+                .split(|ch: char| !ch.is_ascii_digit())
+                .filter_map(|t| t.parse().ok())
+                .collect();
+            assert!(!nums.windows(3).any(|w| w.iter().all(|&n| (200..256).contains(&n))), "{shown}");
+        }
     }
 
     #[test]
