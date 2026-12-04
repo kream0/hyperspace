@@ -618,8 +618,23 @@ pub struct RxTotals {
 pub struct Rx {
     newest: u32,
     done: Option<(u32, u32)>,
+    /// Whether the transfer in `done` decoded.
+    done_ok: bool,
     cur: Option<Partial>,
     pub totals: RxTotals,
+}
+
+/// Where a transfer from the other side stands, once it has started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// Chunks are still missing.
+    Arriving,
+    /// Complete, and handed to the backend (or nothing in it was usable).
+    Arrived,
+    /// Complete, but it did not decode: dropped.
+    Damaged,
+    /// A newer transfer took its place before it completed.
+    Replaced,
 }
 
 impl Rx {
@@ -691,7 +706,9 @@ impl Rx {
             step.ack = Some(p.ack(c.index));
             let p = self.cur.take().expect("partial present");
             self.done = Some((p.id, p.n));
-            match decode(&p.buf) {
+            let items = decode(&p.buf);
+            self.done_ok = items.is_some();
+            match items {
                 Some(items) => {
                     // Received means something this side can put on its
                     // clipboard: a transfer of kinds a later version added,
@@ -722,6 +739,26 @@ impl Rx {
     /// Bytes held for the partial transfer.
     pub fn held(&self) -> usize {
         self.cur.as_ref().map_or(0, |p| p.buf.len())
+    }
+
+    /// The transfer under way, if one is: some of its chunks are here.
+    pub fn arriving(&self) -> Option<u32> {
+        self.cur.as_ref().map(|p| p.id)
+    }
+
+    /// Where transfer `id`, seen arriving earlier, stands now.
+    pub fn arrival(&self, id: u32) -> Arrival {
+        if self.cur.as_ref().is_some_and(|p| p.id == id) {
+            Arrival::Arriving
+        } else if self.done.is_some_and(|(d, _)| d == id) {
+            if self.done_ok {
+                Arrival::Arrived
+            } else {
+                Arrival::Damaged
+            }
+        } else {
+            Arrival::Replaced
+        }
     }
 }
 
@@ -754,6 +791,12 @@ pub trait Backend: Send + Sync {
     /// changed since that take (a new copy, or an apply, changes it);
     /// otherwise forget it.
     fn undelivered(&self) {}
+    /// Whether every item handed to `apply` is on the clipboard now. A
+    /// backend that writes later, on its own thread, says false until it
+    /// has: a paste on the host waits for that (at most a second).
+    fn settled(&self) -> bool {
+        true
+    }
     /// The session ended.
     fn deactivate(&self);
 }
@@ -895,6 +938,21 @@ impl Share {
     /// When the sender next needs a send opportunity; None when idle.
     pub fn next_due(&self, now: u64) -> Option<u64> {
         self.tx.next_due(now)
+    }
+
+    /// The copy from the other side under way, if any.
+    pub fn arriving(&self) -> Option<u32> {
+        self.rx.arriving()
+    }
+
+    /// Where copy `id` from the other side stands.
+    pub fn arrival(&self, id: u32) -> Arrival {
+        self.rx.arrival(id)
+    }
+
+    /// Whether every copy received is on the local clipboard now.
+    pub fn settled(&self) -> bool {
+        self.backend.settled()
     }
 
     /// Numbers for the session end line, after "clipboard: ".
@@ -1866,5 +1924,50 @@ mod tests {
         assert_eq!(host.take_copy(), None);
         assert_eq!(later(&host), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arrival_follows_a_transfer_until_it_ends() {
+        let mut rx = Rx::default();
+        assert_eq!(rx.arriving(), None);
+        let enc = encode(&[Item::Png(vec![4; 1500])]);
+        fn part(id: u32, index: u32, data: &[u8]) -> ClipChunk<'_> {
+            ClipChunk { id, index, total: 1500 + ITEM_HEADER as u32, chunk_size: 600, data }
+        }
+        rx.on_chunk(&part(3, 0, &enc[..600]));
+        assert_eq!(rx.arriving(), Some(3));
+        assert_eq!(rx.arrival(3), Arrival::Arriving);
+        rx.on_chunk(&part(3, 1, &enc[600..1200]));
+        let step = rx.on_chunk(&part(3, 2, &enc[1200..]));
+        assert!(step.items.is_some());
+        assert_eq!(rx.arriving(), None);
+        assert_eq!(rx.arrival(3), Arrival::Arrived);
+        // A newer one starts (the last one still arrived), then one newer
+        // still replaces it.
+        rx.on_chunk(&part(4, 0, &enc[..600]));
+        assert_eq!(rx.arrival(3), Arrival::Arrived);
+        assert_eq!(rx.arrival(4), Arrival::Arriving);
+        rx.on_chunk(&part(5, 1, &enc[600..1200]));
+        assert_eq!(rx.arriving(), Some(5));
+        assert_eq!(rx.arrival(4), Arrival::Replaced);
+        // Damaged on completion.
+        let bad = vec![0xee; enc.len()];
+        rx.on_chunk(&part(6, 0, &bad[..600]));
+        rx.on_chunk(&part(6, 1, &bad[600..1200]));
+        let step = rx.on_chunk(&part(6, 2, &bad[1200..]));
+        assert_eq!(step.damaged, Some(enc.len()));
+        assert_eq!(rx.arrival(6), Arrival::Damaged);
+        assert_eq!(rx.arrival(5), Arrival::Replaced);
+        // The default backend has nothing left to write.
+        struct Nop;
+        impl Backend for Nop {
+            fn activate(&self) {}
+            fn take_copy(&self) -> Option<Vec<Item>> {
+                None
+            }
+            fn apply(&self, _: Vec<Item>) {}
+            fn deactivate(&self) {}
+        }
+        assert!(Nop.settled());
     }
 }
