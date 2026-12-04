@@ -687,20 +687,23 @@ jobs:
           Write-Host 'clipboard over the PC clipboard: OK'
           exit 0
       - name: Paste during a copy on the PC's own clipboard over loopback
+        # Keep this step the last one that sends input.
         # The host shares this runner's own clipboard. The headless test
         # client copies a 128 KiB text generated here (HYPERSPACE_TEST_CLIPBOARD)
         # and sends Ctrl+V after its first chunk (HYPERSPACE_TEST_PASTE); the
-        # host must hold V until the copy is on the PC's clipboard. The
-        # "held ... (the copy arrived, ...)" line alone cannot tell the real
-        # settled() from the trait's default, which is always true. So a
-        # low-level keyboard hook here notes the clipboard sequence number as
-        # each injected key goes down (it opens no clipboard and passes every
-        # key on), and V must go down after the write. With the default, V
-        # would go out before the write in most runs, not all: the clipboard
-        # thread wakes at least every 20 ms to write, and the real settled()
-        # turns true only once the clipboard is closed again. The text is
-        # compared by sha256 and never printed; only the logs' clipboard and
-        # test lines (type and size) are printed, through PAIRING_MASK.
+        # host must hold V until the copy is on the PC's clipboard. A missing
+        # settled() override is caught every time by the unit test
+        # settled_until_the_thread_is_done_writing in win/clipboard.rs. This
+        # step adds a check on the order: a low-level keyboard hook notes the
+        # clipboard sequence number as each injected key goes down (it opens
+        # no clipboard and passes every key on), and V must go down after the
+        # write. If settled() turned true before CloseClipboard, V would go
+        # out at the host's next 2 ms poll, racing the write, so the check
+        # catches that only sometimes; a green run shows only the real path.
+        # A larger copy is the wrong lever: its estimate goes over the 1 s
+        # hold limit, and then nothing is held. The text is compared by
+        # sha256 and never printed; only the logs' clipboard and test lines
+        # (type and size) are printed, through PAIRING_MASK.
         shell: pwsh
         timeout-minutes: 5
         run: |
@@ -1052,22 +1055,26 @@ jobs:
             if ($hooked) { [Paste]::StopHook() }
           }
 
-          # No log shows copied content: the marker as it is and as a decimal
-          # list (a derived Debug of its UTF-8 bytes or UTF-16 units, and of
-          # its UTF-16 bytes), and a slice from the middle of the text. The
-          # patterns stay in memory and only file names are printed; lines
-          # that show a pattern are not printed either.
+          # No log shows copied content: the marker and a slice from the
+          # middle of the text, each as it is and as a decimal list (a
+          # derived Debug of its UTF-8 bytes or UTF-16 units, and of its
+          # UTF-16 bytes). The patterns stay in memory and only file names
+          # are printed; lines that show a pattern are not printed either.
           function Dec([byte[]]$b) { ($b | ForEach-Object { [string]$_ }) -join ', ' }
           foreach ($m in $marks) {
             $leaks.Add($m)
             $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($m))))
             $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($m))))
           }
-          foreach ($s in $slices) { $leaks.Add($s) }
+          foreach ($s in $slices) {
+            $leaks.Add($s)
+            $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($s))))
+            $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($s))))
+          }
           # The search proves something only with every pattern there and
           # none empty, and with a search that finds what it looks for.
           $empty = @($leaks | Where-Object { -not $_ }).Count
-          if ($empty -ne 0 -or $leaks.Count -ne (3 * $marks.Count + $slices.Count) -or
+          if ($empty -ne 0 -or $leaks.Count -ne (3 * $marks.Count + 3 * $slices.Count) -or
               ($ranAll -and ($marks.Count -ne 1 -or $slices.Count -ne 1)) -or
               (Dec ([byte[]](1, 22, 255))) -ne '1, 22, 255' -or -not (Has-Leak 'x 0A1B y' '0a1b')) {
             $fail.Add('the leak search patterns are missing or empty, so the search proves nothing')
