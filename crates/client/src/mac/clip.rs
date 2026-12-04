@@ -31,8 +31,8 @@ use winit::event_loop::EventLoopProxy;
 const T_TEXT: &str = "public.utf8-plain-text";
 const T_PNG: &str = "public.png";
 const T_TIFF: &str = "public.tiff";
-/// Types a Finder copy (or a promise of files) puts on the pasteboard. Its
-/// images are icons, so only its text (the names) is sent.
+/// Types a copy of files (or a promise of files) puts on the pasteboard.
+/// Its images are icons, so only its text (the names) is sent.
 const T_FILES: [&str; 3] = ["public.file-url", "NSFilenamesPboardType", "com.apple.pasteboard.promised-file-url"];
 /// NSBitmapImageFileTypePNG.
 const PNG_FILE_TYPE: usize = 4;
@@ -696,7 +696,7 @@ mod tests {
                 other => panic!("a TIFF copy read as {other:?}"),
             }
 
-            // A Finder-like copy: names and icons; only the names are sent.
+            // A copy of files: names and icons; only the names are sent.
             let _: isize = unsafe { msg_send![pb, clearContents] };
             let names = random_text(40);
             let ok: bool = unsafe { msg_send![pb, setString: &*ns("file:///private/tmp/hs-test"), forType: &*ns(T_FILES[0])] };

@@ -371,7 +371,11 @@ jobs:
           CLIENT_PID=
           [ "$RC" = 0 ] || [ "$RC" = 130 ] || die "the client exited with $RC after Ctrl+C"
           for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
-          [ "$(cat "$W/client.log" "$W/host.log" | grep -c "$MARK" || true)" = 0 ] || die "a log holds copied text"
+          # Nothing copied in any log: the text's marker, as text or as
+          # decimal bytes, nor a PNG or TIFF as bytes, hex or base64.
+          for leak in "$MARK" "112, 98, 109, 97, 114, 107" "137, 80, 78, 71" "73, 73, 42, 0" "77, 77, 0, 42" 89504e47 89504E47 iVBORw0KGgo; do
+            if grep -qF -- "$leak" "$W/client.log" "$W/host.log"; then die "a log holds copied content"; fi
+          done
 
           echo "Mac to host (made here; the sink's lines are below):"
           shasum -a 256 "$W/t0.txt" "$W/a.png" "$W/b.tiff" "$W/t64.txt"
