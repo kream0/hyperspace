@@ -1081,6 +1081,16 @@ fn pretty(addr: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_clipboard_ticks_every_20_ms() {
+        // The receiver's pending ack goes out at least this often, and the
+        // sender's retransmit timers (first 300 ms, floor 150 ms) rely on it.
+        assert_eq!(CLIP_TICK_US, 20_000);
+        assert_eq!(READ_TIMEOUT, Duration::from_millis(20));
+        assert_eq!(PASTE_HOLD_US, 1_000_000);
+        assert_eq!(PASTE_HOLD_CAP, 4096);
+    }
+
     fn key(scancode: u16, down: bool) -> InputEvent {
         InputEvent::Key { scancode, down }
     }
