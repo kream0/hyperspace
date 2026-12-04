@@ -20,9 +20,16 @@ pub fn setting(no_clipboard: bool, view_only: bool) -> Setting {
     }
 }
 
-/// The PC's own clipboard. None is wired in yet, so every session says
-/// "clipboard: not available" and its WELCOME leaves the clipboard bit
-/// clear. The Windows clipboard plugs in here.
+/// The PC's own clipboard: on Windows, its clipboard thread (Unavailable
+/// if that cannot start).
+#[cfg(windows)]
+fn system() -> Setting {
+    crate::win::clipboard::start()
+}
+
+/// Other systems have no clipboard backend: every session says "clipboard:
+/// not available" and its WELCOME leaves the clipboard bit clear.
+#[cfg(not(windows))]
 fn system() -> Setting {
     Setting::Unavailable
 }
