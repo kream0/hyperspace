@@ -5,8 +5,12 @@
 //! socket; the network thread receives, decodes and presents. A frame never
 //! crosses a thread boundary between arriving and being shown.
 
+mod clip;
 mod render;
 mod video;
+
+// The pasteboard as the sessions' clipboard, once `run` has set it up.
+pub(crate) use clip::installed as clipboard;
 
 use crate::keymap::{scancode, EXT, SC_CAPS, SC_RCTRL};
 use crate::session::{self, Exit, Handler, InputTx, Stats};
@@ -75,6 +79,8 @@ enum UserEvent {
     /// closed window does. The frames asked for arriving does not send it:
     /// that session ends on its own.
     Stop,
+    /// The clipboard asks the main thread to read or write the pasteboard.
+    Clip(clip::Ask),
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
@@ -209,6 +215,9 @@ struct Running {
     caps: bool,
     /// A local shortcut was used while Command was held.
     mask_win: bool,
+    /// A copy was just read from the pasteboard: the next input waits until
+    /// it is on its way, so a paste that follows finds it on the PC.
+    clip_wait: bool,
 }
 
 struct App {
@@ -236,6 +245,9 @@ pub fn run(args: &Args) -> i32 {
             return 1;
         }
     };
+    // The pasteboard, for the sessions' clipboard: set up here, on the main
+    // thread, before any session starts.
+    clip::install(event_loop.create_proxy());
     // A signal then stops the window as closing it does: the same deadline
     // closes it even if the network thread never reports back. It waits for
     // SIGNALLED, not STOP: the frames asked for set STOP too, and that run
@@ -361,6 +373,7 @@ impl App {
             fallback_video: (w.width as u32, w.height as u32),
             caps: caps_lock_on(),
             mask_win: false,
+            clip_wait: false,
         })
     }
 }
@@ -458,6 +471,18 @@ impl Running {
     }
 
     fn on_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent, cmd_as_ctrl: bool) {
+        if self.clip_wait
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::CursorMoved { .. }
+            )
+        {
+            self.clip_wait = false;
+            clip::wait_sent();
+        }
         match event {
             WindowEvent::CloseRequested => self.begin_stop(el),
             WindowEvent::Resized(size) => {
@@ -475,8 +500,14 @@ impl Running {
                     self.shared.redraw.store(true, Ordering::Relaxed);
                 }
             }
-            WindowEvent::Focused(false) => self.release_all(),
-            WindowEvent::Focused(true) => self.sync_caps(),
+            WindowEvent::Focused(false) => {
+                self.clip_wait = false;
+                self.release_all();
+            }
+            WindowEvent::Focused(true) => {
+                self.clip_wait = clip::focus_gained();
+                self.sync_caps();
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y, w, h) = self.video_rect();
@@ -655,6 +686,11 @@ impl ApplicationHandler<UserEvent> for App {
             // Runs in full even though STOP is already set: begin_stop
             // checks only whether a stop is under way.
             UserEvent::Stop => r.begin_stop(el),
+            UserEvent::Clip(ask) => {
+                if clip::on_ask(ask, r.window.has_focus()) {
+                    r.clip_wait = true;
+                }
+            }
         }
     }
 
