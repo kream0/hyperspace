@@ -152,9 +152,9 @@ pub fn decode(mut b: &[u8]) -> Option<Vec<Item>> {
 
 // ---- transfer constants -------------------------------------------------------
 //
-// Modelled before they were written (20 ms ticks, RTT 2/30/80 ms, loss
-// 0/2/10 %, a 5 Mbit/s path carrying 3 Mbit/s of video): the added queue
-// stays under 8 ms. The tests pin each value.
+// Modelled before they were written (scratchpad models clip040/model3.py,
+// eval12.py and eval14.py: wake ticks, RTT, loss, jitter, and a path shared
+// with video). The tests pin each value.
 
 /// In-flight window, in chunks: start, floor, ceiling.
 pub const START_WINDOW: u32 = 8;
@@ -162,7 +162,7 @@ pub const MIN_WINDOW: u32 = 2;
 pub const MAX_WINDOW: u32 = 64;
 /// Once per smoothed RTT: the window grows by one while the queueing delay
 /// (smoothed RTT minus the smallest RTT of the transfer) is under the first
-/// value, and halves when it is over the second.
+/// value, and halves when it is over the second (see [`thresholds`]).
 pub const GROW_BELOW_US: u64 = 10_000;
 pub const HALVE_ABOVE_US: u64 = 20_000;
 /// Retransmit timeout: before the first RTT sample, then max(2 x smoothed
@@ -178,8 +178,14 @@ pub const REORDER: u32 = 3;
 /// Chunks the ack bitmap covers after its cumulative index; the sender never
 /// runs further ahead than this.
 pub const SPAN: u32 = 128;
-/// Most datagrams sent per send opportunity; also the pacing bucket depth.
+/// The pacing bucket depth, in datagrams: what a sender woken every
+/// millisecond sends at most at once, and what it may send after a pause.
 pub const BURST: usize = 4;
+/// While the sender is held back by the bucket alone, the bucket also holds
+/// the tokens of the time since its last refill, up to this long: a sender
+/// woken only on a coarse timer tick (15.6 ms on Windows) still reaches its
+/// rate, in one burst per tick.
+pub const COARSE_WAKE_US: u64 = 16_000;
 /// The receiver acks every second new chunk, at once on a gap, a duplicate
 /// or completion, and on its tick when a chunk is still unacked.
 pub const ACK_EVERY: u32 = 2;
@@ -187,17 +193,20 @@ pub const ACK_EVERY: u32 = 2;
 /// session datagram carry.
 pub const MIN_CHUNK: usize = MIN_DATAGRAM - DATA_OVERHEAD - CLIP_HEADER_LEN;
 pub const MAX_CHUNK: usize = MAX_DATAGRAM - DATA_OVERHEAD - CLIP_HEADER_LEN;
-/// Pacing: host to client follows a quarter of the video target, within
-/// these bounds; client to host is fixed.
-pub const HOST_RATE_MIN_BPS: u64 = 1_000_000;
-pub const HOST_RATE_MAX_BPS: u64 = 8_000_000;
-pub const CLIENT_RATE_BPS: u64 = 4_000_000;
+/// Pacing, host to client and client to host: a fixed rate. The window
+/// above yields to the video when the path queues.
+pub const HOST_RATE_BPS: u64 = 8_000_000;
+pub const CLIENT_RATE_BPS: u64 = 8_000_000;
 /// `latest` of an ack sent on the receiver's tick, not on a chunk.
 pub const NO_INDEX: u32 = u32::MAX;
+/// Transfers the session end line describes one by one: the latest ones.
+pub const LISTED_TRANSFERS: usize = 8;
 
-/// Host to client pacing rate for a video target.
-pub fn host_rate_bps(video_kbps: u32) -> u64 {
-    (video_kbps as u64 * 1000 / 4).clamp(HOST_RATE_MIN_BPS, HOST_RATE_MAX_BPS)
+/// The queueing delay thresholds (grow below, halve above) for a transfer
+/// whose smallest RTT is `min_rtt` (us).
+pub fn thresholds(min_rtt: u64) -> (u64, u64) {
+    let _ = min_rtt;
+    (GROW_BELOW_US, HALVE_ABOVE_US)
 }
 
 /// Chunk payload that fills a session datagram once sealed.
@@ -240,6 +249,14 @@ struct Transfer {
     backoff: u32,
     last_progress: u64,
     desc: String,
+    /// For the session end line: when it started, its RTT samples (us),
+    /// its halvings, and its time at [`MIN_WINDOW`] (since when, if it is
+    /// there now).
+    started: u64,
+    samples: Vec<u32>,
+    halvings: u32,
+    at_min_since: Option<u64>,
+    at_min_us: u64,
 }
 
 impl Transfer {
@@ -312,6 +329,36 @@ pub struct TxTotals {
     pub resent: u64,
 }
 
+/// How one transfer acked in full went: numbers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferStats {
+    pub bytes: u64,
+    /// From its start to its last ack.
+    pub us: u64,
+    /// Smallest and median RTT sample (us); None without a sample.
+    pub rtt: Option<(u32, u32)>,
+    /// Share of its time with the window at [`MIN_WINDOW`], in percent.
+    pub at_min_pct: u32,
+    pub halvings: u32,
+}
+
+impl fmt::Display for TransferStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes in {} ms (", self.bytes, self.us / 1000)?;
+        match self.rtt {
+            Some((min, med)) => write!(f, "rtt min {} median {} ms", ms1(min as u64), ms1(med as u64))?,
+            None => f.write_str("no rtt samples")?,
+        }
+        write!(f, ", {}% at window {MIN_WINDOW}, {} halvings)", self.at_min_pct, self.halvings)
+    }
+}
+
+/// Microseconds as milliseconds with one decimal, rounded.
+fn ms1(us: u64) -> String {
+    let tenths = (us + 50) / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 /// Sending side of one session: the transfer in flight, newer copies
 /// replacing it, and the pacing bucket.
 pub struct Tx {
@@ -321,35 +368,54 @@ pub struct Tx {
     rate_bps: u64,
     tokens: u64,
     last_refill: u64,
+    /// The last pump stopped for want of tokens, with a chunk to send.
+    limited: bool,
+    thresholds: fn(u64) -> (u64, u64),
     buf: Vec<u8>,
     pub totals: TxTotals,
+    /// The latest transfers acked in full, at most [`LISTED_TRANSFERS`],
+    /// and how many before them are not listed.
+    pub listed: Vec<TransferStats>,
+    pub unlisted: u32,
 }
 
 impl Tx {
     /// `datagram` is the session datagram size; every CLIP sealed fits it.
     pub fn new(datagram: usize, rate_bps: u64, now: u64) -> Tx {
         let datagram = datagram.clamp(MIN_DATAGRAM, MAX_DATAGRAM);
-        let mut tx = Tx {
+        Tx {
             next_id: 0,
             cur: None,
             datagram,
             rate_bps: rate_bps.max(1),
-            tokens: 0,
+            tokens: cost(BURST * datagram),
             last_refill: now,
+            limited: false,
+            thresholds,
             buf: Vec::with_capacity(datagram),
             totals: TxTotals::default(),
-        };
-        tx.tokens = tx.depth();
-        tx
+            listed: Vec::new(),
+            unlisted: 0,
+        }
     }
 
-    fn depth(&self) -> u64 {
-        cost(BURST * self.datagram)
+    /// The bucket depth at `now`: [`BURST`] datagrams, or, while the
+    /// bucket alone holds the sender back, the tokens of the time since the
+    /// last refill (up to [`COARSE_WAKE_US`]) plus one datagram, if more.
+    /// After a pause (nothing to send, or the window full) it is [`BURST`]
+    /// again: no burst builds up while the sender waits.
+    fn depth(&self, now: u64) -> u64 {
+        let base = cost(BURST * self.datagram);
+        if !self.limited {
+            return base;
+        }
+        let gap = now.saturating_sub(self.last_refill).min(COARSE_WAKE_US);
+        base.max(self.rate_bps.saturating_mul(gap).saturating_add(cost(self.datagram)))
     }
 
     fn tokens_at(&self, now: u64) -> u64 {
         let add = self.rate_bps.saturating_mul(now.saturating_sub(self.last_refill));
-        self.tokens.saturating_add(add).min(self.depth())
+        self.tokens.saturating_add(add).min(self.depth(now))
     }
 
     fn refill(&mut self, now: u64) {
@@ -359,13 +425,11 @@ impl Tx {
         }
     }
 
-    pub fn set_rate(&mut self, rate_bps: u64, now: u64) {
-        self.refill(now);
-        self.rate_bps = rate_bps.max(1);
-    }
-
-    pub fn rate_bps(&self) -> u64 {
-        self.rate_bps
+    /// The transfer in flight ended: the bucket is back to its plain depth
+    /// at the next refill.
+    fn ended(&mut self) -> Option<Transfer> {
+        self.limited = false;
+        self.cur.take()
     }
 
     /// A transfer is in flight.
@@ -414,27 +478,37 @@ impl Tx {
             backoff: 0,
             last_progress: now,
             desc: describe(items),
+            started: now,
+            samples: Vec::new(),
+            halvings: 0,
+            at_min_since: None,
+            at_min_us: 0,
         });
         Some(self.next_id)
     }
 
-    /// One send opportunity: fires due timers, then sends up to [`BURST`]
-    /// chunks the window and the pacing bucket allow. Returns the event
-    /// when the transfer was given up.
+    /// One send opportunity: fires due timers, then sends the chunks the
+    /// window and the pacing bucket allow. Returns the event when the
+    /// transfer was given up.
     pub fn pump(&mut self, now: u64, send: &mut dyn FnMut(&[u8])) -> Option<TxEvent> {
         self.refill(now);
-        let t = self.cur.as_mut()?;
+        let Some(t) = self.cur.as_mut() else {
+            self.limited = false;
+            return None;
+        };
         if now.saturating_sub(t.last_progress) >= GIVE_UP_US {
-            let t = self.cur.take()?;
+            let t = self.ended()?;
             return Some(TxEvent::GaveUp(t.desc));
         }
         t.check_timers(now);
-        for _ in 0..BURST {
+        let mut limited = false;
+        loop {
             let Some(j) = t.next_to_send() else { break };
             let k = j as usize;
             let len = t.chunk_len(j);
             let c = cost(len + CLIP_HEADER_LEN + DATA_OVERHEAD);
             if self.tokens < c {
+                limited = true;
                 break;
             }
             self.tokens -= c;
@@ -463,6 +537,7 @@ impl Tx {
             );
             send(&self.buf);
         }
+        self.limited = limited;
         None
     }
 
@@ -492,7 +567,7 @@ impl Tx {
             return None;
         }
         if a.refused {
-            let t = self.cur.take()?;
+            let t = self.ended()?;
             return Some(TxEvent::Refused(t.desc));
         }
         let latest_open = a.latest < t.next_new && t.state[a.latest as usize] != ACKED;
@@ -523,6 +598,7 @@ impl Tx {
                 Some(old) => (7 * old + s) / 8,
             });
             t.min_rtt = t.min_rtt.min(s);
+            t.samples.push(s.min(u32::MAX as u64) as u32);
         }
         for j in t.cum..t.next_new {
             let k = j as usize;
@@ -534,26 +610,63 @@ impl Tx {
         if let Some(s) = t.srtt {
             if now >= t.next_adjust {
                 let q = s.saturating_sub(t.min_rtt);
-                if q < GROW_BELOW_US {
+                let (grow, halve) = (self.thresholds)(t.min_rtt);
+                if q < grow {
                     t.window = (t.window + 1).min(MAX_WINDOW);
-                } else if q > HALVE_ABOVE_US {
+                } else if q > halve {
                     t.window = (t.window / 2).max(MIN_WINDOW);
+                    t.halvings += 1;
                 }
                 t.next_adjust = now + s;
+                match (t.window <= MIN_WINDOW, t.at_min_since) {
+                    (true, None) => t.at_min_since = Some(now),
+                    (false, Some(since)) => {
+                        t.at_min_us += now - since;
+                        t.at_min_since = None;
+                    }
+                    _ => {}
+                }
             }
         }
         if t.cum == t.n {
-            let t = self.cur.take()?;
+            let t = self.ended()?;
             self.totals.sent += 1;
             self.totals.bytes += t.payload.len() as u64;
+            self.record(&t, now);
             return Some(TxEvent::Sent(t.desc));
         }
         None
     }
 
+    /// Keeps the numbers of transfer `t`, acked in full at `now`.
+    fn record(&mut self, t: &Transfer, now: u64) {
+        let us = now.saturating_sub(t.started);
+        let at_min = t.at_min_us + t.at_min_since.map_or(0, |since| now.saturating_sub(since));
+        let mut samples = t.samples.clone();
+        samples.sort_unstable();
+        let rtt = samples.first().map(|&min| (min, samples[(samples.len() - 1) / 2]));
+        if self.listed.len() == LISTED_TRANSFERS {
+            self.listed.remove(0);
+            self.unlisted += 1;
+        }
+        self.listed.push(TransferStats {
+            bytes: t.payload.len() as u64,
+            us,
+            rtt,
+            at_min_pct: if us == 0 { 0 } else { (at_min.min(us) * 100 / us) as u32 },
+            halvings: t.halvings,
+        });
+    }
+
     #[cfg(test)]
     fn window(&self) -> Option<u32> {
         self.cur.as_ref().map(|t| t.window)
+    }
+
+    #[cfg(test)]
+    fn with_thresholds(mut self, f: fn(u64) -> (u64, u64)) -> Tx {
+        self.thresholds = f;
+        self
     }
 
     #[cfg(test)]
@@ -572,6 +685,8 @@ struct Partial {
     buf: Vec<u8>,
     have: Vec<u64>,
     got: u32,
+    /// Payload bytes received so far.
+    bytes: u64,
     cum: u32,
     unacked: u32,
 }
@@ -684,6 +799,7 @@ impl Rx {
                 buf: vec![0; total],
                 have: vec![0; n.div_ceil(64)],
                 got: 0,
+                bytes: 0,
                 cum: 0,
                 unacked: 0,
             });
@@ -699,6 +815,7 @@ impl Rx {
         p.buf[start..start + want].copy_from_slice(c.data);
         p.have[(c.index / 64) as usize] |= 1 << (c.index % 64);
         p.got += 1;
+        p.bytes += want as u64;
         while p.cum < p.n && p.has(p.cum) {
             p.cum += 1;
         }
@@ -746,6 +863,12 @@ impl Rx {
         self.cur.as_ref().map(|p| p.id)
     }
 
+    /// The transfer under way: its id, total size, chunks and payload bytes
+    /// received so far.
+    pub fn progress(&self) -> Option<(u32, u64, u32, u64)> {
+        self.cur.as_ref().map(|p| (p.id, p.total as u64, p.got, p.bytes))
+    }
+
     /// Where transfer `id`, seen arriving earlier, stands now.
     pub fn arrival(&self, id: u32) -> Arrival {
         if self.cur.as_ref().is_some_and(|p| p.id == id) {
@@ -791,9 +914,10 @@ pub trait Backend: Send + Sync {
     /// changed since that take (a new copy, or an apply, changes it);
     /// otherwise forget it.
     fn undelivered(&self) {}
-    /// Whether every item handed to `apply` is on the clipboard now. A
-    /// backend that writes later, on its own thread, says false until it
-    /// has: a paste on the host waits for that (at most a second).
+    /// True when every item passed to apply is on the system clipboard.
+    /// A backend that writes later, on its own thread, says false until it
+    /// has. The host holds a paste until then (at most a second), polling
+    /// this from the network thread: it must never block.
     fn settled(&self) -> bool {
         true
     }
@@ -848,26 +972,31 @@ impl Setting {
 
 // ---- one session ----------------------------------------------------------------
 
+/// A copy from the other side that is not on the local clipboard yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    pub id: u32,
+    /// Payload bytes still to come (0: all here, not written yet).
+    pub left: u64,
+    /// Estimated time until the last of them is here, in us.
+    pub est_us: u64,
+}
+
 /// The clipboard of one session whose clipboard is active.
 pub struct Share {
     backend: Arc<dyn Backend>,
     tx: Tx,
     rx: Rx,
+    /// The transfer from the other side under way: its id, when its first
+    /// chunk came, and the payload bytes here then.
+    first: Option<(u32, u64, u64)>,
 }
 
 impl Share {
     pub fn start(backend: Arc<dyn Backend>, datagram: usize, rate_bps: u64, now: u64) -> Share {
         backend.activate();
         crate::log!("clipboard: on");
-        Share { backend, tx: Tx::new(datagram, rate_bps, now), rx: Rx::default() }
-    }
-
-    pub fn set_rate(&mut self, rate_bps: u64, now: u64) {
-        self.tx.set_rate(rate_bps, now);
-    }
-
-    pub fn rate_bps(&self) -> u64 {
-        self.tx.rate_bps()
+        Share { backend, tx: Tx::new(datagram, rate_bps, now), rx: Rx::default(), first: None }
     }
 
     fn report(&self, e: TxEvent) {
@@ -901,8 +1030,13 @@ impl Share {
         }
     }
 
-    pub fn on_chunk(&mut self, c: &ClipChunk, send: &mut dyn FnMut(&[u8])) {
+    pub fn on_chunk(&mut self, c: &ClipChunk, now: u64, send: &mut dyn FnMut(&[u8])) {
         let step = self.rx.on_chunk(c);
+        if let Some((id, _, _, bytes)) = self.rx.progress() {
+            if self.first.map_or(true, |(f, _, _)| f != id) {
+                self.first = Some((id, now, bytes));
+            }
+        }
         if let Some(a) = step.ack {
             send(&wire::clip_ack(&a));
         }
@@ -940,9 +1074,27 @@ impl Share {
         self.tx.next_due(now)
     }
 
-    /// The copy from the other side under way, if any.
-    pub fn arriving(&self) -> Option<u32> {
-        self.rx.arriving()
+    /// The copy from the other side that is not on the local clipboard yet,
+    /// if any: still arriving, or complete and not written yet. The time
+    /// left is estimated from the rate it has arrived at so far, at most
+    /// `pace_bps` (the sender's pace), or `pace_bps` before its second
+    /// chunk.
+    pub fn incoming(&self, now: u64, pace_bps: u64) -> Option<Incoming> {
+        let Some((id, total, got, bytes)) = self.rx.progress() else {
+            return match self.rx.done {
+                Some((id, _)) if self.rx.done_ok && !self.backend.settled() => Some(Incoming { id, left: 0, est_us: 0 }),
+                _ => None,
+            };
+        };
+        let mut rate = pace_bps.max(1);
+        if let Some((f, at, before)) = self.first {
+            if f == id && got >= 2 && now > at {
+                let seen = bytes.saturating_sub(before).saturating_mul(8_000_000) / (now - at);
+                rate = rate.min(seen.max(1));
+            }
+        }
+        let left = total.saturating_sub(bytes);
+        Some(Incoming { id, left, est_us: left.saturating_mul(8_000_000) / rate })
     }
 
     /// Where copy `id` from the other side stands.
@@ -955,12 +1107,22 @@ impl Share {
         self.backend.settled()
     }
 
-    /// Numbers for the session end line, after "clipboard: ".
+    /// Numbers for the session end line, after "clipboard: ": the totals,
+    /// then each transfer sent in full (the latest [`LISTED_TRANSFERS`]).
     pub fn totals(&self) -> String {
-        format!(
+        let mut line = format!(
             "{} sent ({} bytes), {} received ({} bytes), {} chunks resent",
             self.tx.totals.sent, self.tx.totals.bytes, self.rx.totals.received, self.rx.totals.bytes, self.tx.totals.resent
-        )
+        );
+        if !self.tx.listed.is_empty() {
+            let each: Vec<String> = self.tx.listed.iter().map(|t| t.to_string()).collect();
+            line.push_str("; sent ");
+            line.push_str(&each.join(", "));
+            if self.tx.unlisted > 0 {
+                line.push_str(&format!(", {} earlier not listed", self.tx.unlisted));
+            }
+        }
+        line
     }
 }
 
@@ -1470,6 +1632,10 @@ mod tests {
             tx.on_ack(&ClipAck { id: 1, cum: last + 1, latest: last, bits: 0, refused: false }, now);
         }
         assert_eq!(tx.window(), Some(MIN_WINDOW));
+        // Counted for the session end line.
+        let t = tx.cur.as_ref().unwrap();
+        assert!(t.halvings >= 2, "{}", t.halvings);
+        assert!(t.at_min_since.is_some());
     }
 
     #[test]
@@ -1489,11 +1655,32 @@ mod tests {
         assert_eq!(pump(&mut tx, 150_000).0.len(), 4);
         assert!(pump(&mut tx, 150_001).0.is_empty());
         assert_eq!(tx.next_due(150_001), Some(150_000 + 9_856));
-        assert_eq!(host_rate_bps(3_000), 1_000_000);
-        assert_eq!(host_rate_bps(20_000), 5_000_000);
-        assert_eq!(host_rate_bps(32_000), 8_000_000);
-        assert_eq!(host_rate_bps(100_000), 8_000_000);
-        assert_eq!(host_rate_bps(0), 1_000_000);
+    }
+
+    #[test]
+    fn the_bucket_covers_a_coarse_tick_only_while_it_holds_the_sender_back() {
+        let mut tx = Tx::new(1232, 8_000_000, 0);
+        tx.start(&[Item::Png(vec![1; 300 * 1192])], 0);
+        tx.cur.as_mut().unwrap().window = MAX_WINDOW;
+        // Four at once, then held back by the bucket alone.
+        assert_eq!(pump(&mut tx, 0).0.len(), BURST);
+        // 15.6 ms later: the tokens of the whole gap (12.66 datagrams).
+        assert_eq!(pump(&mut tx, 15_600).0.len(), 12);
+        // A longer gap: 16 ms of tokens plus one datagram at most (13.98).
+        assert_eq!(pump(&mut tx, 55_600).0.len(), 13);
+        // The window full: one goes, and the bucket no longer holds the
+        // sender back.
+        tx.cur.as_mut().unwrap().window = 30;
+        assert_eq!(pump(&mut tx, 60_000).0.len(), 1);
+        // After that pause, a 40 ms gap gives four datagrams, not 16 ms.
+        tx.cur.as_mut().unwrap().window = MAX_WINDOW;
+        assert_eq!(pump(&mut tx, 100_000).0.len(), BURST);
+        // A transfer that ends leaves no burst for the next one.
+        let a = ClipAck { id: 1, cum: 0, latest: 0, bits: 0, refused: true };
+        assert!(tx.on_ack(&a, 100_000).is_some());
+        tx.start(&[Item::Png(vec![2; 300 * 1192])], 1_100_000);
+        tx.cur.as_mut().unwrap().window = MAX_WINDOW;
+        assert_eq!(pump(&mut tx, 1_100_000).0.len(), BURST);
     }
 
     #[test]
@@ -1720,18 +1907,27 @@ mod tests {
         assert_eq!(rx.totals, RxTotals { received: 1, bytes: enc.len() as u64 });
     }
 
+    /// A link the coarse tick test puts the sender's bursts on, bit/s.
+    const LINK_BPS: u64 = 20_000_000;
+
     /// Wire bytes and datagrams sent in one second when the sender gets a
-    /// send opportunity only every `tick` us, each chunk acked at once.
-    fn sent_in_a_second(tick: u64, rate: u64) -> (u64, usize, usize) {
+    /// send opportunity only every `tick` us, each chunk acked at once; the
+    /// most sent at one opportunity; and the longest queue (us) the bursts
+    /// build on a [`LINK_BPS`] link, which video behind them waits for.
+    fn sent_in_a_second(tick: u64, rate: u64) -> (u64, usize, usize, u64) {
         let mut tx = Tx::new(1232, rate, 0);
         let mut rx = Rx::default();
         tx.start(&[Item::Png(vec![7; 4 << 20])], 0).unwrap();
         let (mut bytes, mut sent, mut most) = (0u64, 0usize, 0usize);
+        let (mut backlog, mut last, mut queue) = (0u64, 0u64, 0u64);
         let mut now = tick;
         while now <= 1_000_000 {
             let (out, e) = pump(&mut tx, now);
             assert_eq!(e, None);
             most = most.max(out.len());
+            backlog = backlog.saturating_sub((now - last) * LINK_BPS / 1_000_000) + out.len() as u64 * 1232 * 8;
+            last = now;
+            queue = queue.max(backlog * 1_000_000 / LINK_BPS);
             for p in &out {
                 assert_eq!(p.len() + DATA_OVERHEAD, 1232);
                 bytes += 1232;
@@ -1746,29 +1942,308 @@ mod tests {
             now += tick;
         }
         assert_eq!(tx.totals.resent, 0);
-        (bytes, sent, most)
+        (bytes, sent, most, queue)
     }
 
     #[test]
-    fn coarse_timer_ticks_cap_the_rate_at_a_burst_per_tick() {
+    fn coarse_timer_ticks_still_reach_the_rate_in_one_burst_per_tick() {
+        assert_eq!(HOST_RATE_BPS, 8_000_000);
+        assert_eq!(CLIENT_RATE_BPS, 8_000_000);
+        assert_eq!(COARSE_WAKE_US, 16_000);
+        let dg = cost(1232);
         // Windows wakes a timed wait on a 15.6 ms tick unless the process
-        // asks for 1 ms (the host does, at start). The bucket refills by
-        // elapsed time but holds four datagrams, so on 15.6 ms ticks the
-        // sender sends a burst of four per tick: about 2.5 Mbit/s at 1232
-        // bytes, below the configured rate, never above it.
-        for rate in [CLIENT_RATE_BPS, HOST_RATE_MAX_BPS] {
-            let (bytes, sent, most) = sent_in_a_second(15_600, rate);
-            assert_eq!(most, BURST, "{rate}");
-            assert_eq!(sent, 64 * BURST, "{rate}");
-            assert_eq!(bytes * 8, 2_523_136, "{rate}");
+        // asks for 1 ms (the host does, at start). While the bucket alone
+        // holds the sender back, it refills for the whole gap, up to 16 ms,
+        // so on 15.6 ms ticks the rate holds, in one burst per tick of at
+        // most 16 ms of tokens plus a datagram. Never above the rate (plus
+        // the first full bucket).
+        for rate in [4_000_000, HOST_RATE_BPS] {
+            let (bytes, _, most, queue) = sent_in_a_second(15_600, rate);
+            let bits = bytes * 8;
+            assert!(bits >= rate * 90 / 100 && bits <= rate + cost(BURST * 1232) / 1_000_000, "{rate}: {bits}");
+            assert!(most > BURST && most as u64 <= (rate * COARSE_WAKE_US + dg) / dg, "{rate}: {most}");
+            // The queue such a burst adds ahead of the video: its bits on
+            // the link.
+            assert!(queue <= (rate * COARSE_WAKE_US + dg) / LINK_BPS, "{rate}: {queue} us");
+            println!("15.6 ms ticks, {rate} bit/s: {bits} bits in a second, bursts up to {most}, queue up to {queue} us");
         }
-        // On 1 ms ticks the configured rate holds (plus the first full bucket).
-        for rate in [CLIENT_RATE_BPS, HOST_RATE_MAX_BPS] {
-            let (bytes, _, most) = sent_in_a_second(1_000, rate);
+        // On 1 ms ticks: four at most at a time, the rate held, and the
+        // queue of four datagrams.
+        for rate in [4_000_000, HOST_RATE_BPS] {
+            let (bytes, _, most, queue) = sent_in_a_second(1_000, rate);
             assert!(most <= BURST);
             let bits = bytes * 8;
             assert!(bits >= rate * 97 / 100 && bits <= rate + cost(BURST * 1232) / 1_000_000, "{rate}: {bits}");
+            assert!(queue <= cost(BURST * 1232) / LINK_BPS, "{rate}: {queue} us");
+            println!("1 ms ticks, {rate} bit/s: {bits} bits in a second, bursts up to {most}, queue up to {queue} us");
         }
+    }
+
+    #[test]
+    fn the_end_line_lists_each_transfer_sent_with_its_rtt_and_window() {
+        assert_eq!(ms1(0), "0.0");
+        assert_eq!(ms1(1_949), "1.9");
+        assert_eq!(ms1(1_950), "2.0");
+        assert_eq!(ms1(123_456), "123.5");
+        let t = TransferStats { bytes: 10, us: 1_500, rtt: None, at_min_pct: 40, halvings: 3 };
+        assert_eq!(t.to_string(), "10 bytes in 1 ms (no rtt samples, 40% at window 2, 3 halvings)");
+        // A clean 2 ms path: every sample is 2 ms, the window never at its floor.
+        let items = vec![Item::Png(vec![5; 50_000])];
+        let total = encode(&items).len() as u64;
+        let (_, _, end, tx) = run_channel(&items, 1232, 8_000_000, CLEAN);
+        assert_eq!(tx.listed.len(), 1);
+        let t = tx.listed[0];
+        assert_eq!((t.bytes, t.us, t.rtt, t.at_min_pct, t.halvings), (total, end, Some((2_000, 2_000)), 0, 0));
+        assert_eq!(
+            t.to_string(),
+            format!("{total} bytes in {} ms (rtt min 2.0 median 2.0 ms, 0% at window 2, 0 halvings)", end / 1000)
+        );
+        // Through a Share: the totals, then the latest eight transfers.
+        let mut share = Share::start(Arc::new(Rec::default()), 1232, 1_000_000_000, 0);
+        assert_eq!(share.totals(), "0 sent (0 bytes), 0 received (0 bytes), 0 chunks resent");
+        let mut rx = Rx::default();
+        let mut now = 0;
+        for k in 0..10u8 {
+            share.tx.start(&[Item::Png(vec![k; 3000])], now);
+            while share.tx.busy() {
+                let mut out = Vec::new();
+                share.poll(now, &mut |p: &[u8]| out.push(p.to_vec()));
+                now += 1_000;
+                for p in out {
+                    if let Some(a) = rx.on_chunk(&chunk_of(&p)).ack {
+                        share.on_ack(&a, now, &mut |_: &[u8]| {});
+                    }
+                }
+                assert!(now < 1_000_000);
+            }
+        }
+        let one = "3005 bytes in 1 ms (rtt min 1.0 median 1.0 ms, 0% at window 2, 0 halvings)";
+        let mut want = format!("10 sent (30050 bytes), 0 received (0 bytes), 0 chunks resent; sent {one}");
+        for _ in 1..LISTED_TRANSFERS {
+            want.push_str(&format!(", {one}"));
+        }
+        want.push_str(", 2 earlier not listed");
+        assert_eq!(share.totals(), want);
+    }
+
+    /// The bottleneck of [`run_path`], bit/s.
+    const PATH_BPS: u64 = 100_000_000;
+
+    /// A one-way delay that wanders between points drawn 0..`j` us, one
+    /// every max(10 ms, `j`): it moves at most 1 ms per ms and never
+    /// reorders, like a relayed path.
+    struct Wander {
+        rng: Rng,
+        j: u64,
+        period: u64,
+        pts: Vec<u64>,
+        last: u64,
+    }
+
+    impl Wander {
+        fn new(seed: u64, j: u64) -> Wander {
+            let mut rng = Rng(seed);
+            for _ in 0..8 {
+                rng.next();
+            }
+            Wander { rng, j, period: j.max(10_000), pts: Vec::new(), last: 0 }
+        }
+
+        fn point(&mut self, k: usize) -> u64 {
+            while self.pts.len() <= k {
+                let v = if self.j == 0 { 0 } else { self.rng.next() % self.j };
+                self.pts.push(v);
+            }
+            self.pts[k]
+        }
+
+        /// When something sent into the delay at `t` comes out.
+        fn deliver(&mut self, t: u64) -> u64 {
+            let k = (t / self.period) as usize;
+            let f = t - k as u64 * self.period;
+            let (a, b) = (self.point(k), self.point(k + 1));
+            let at = (t + (a * (self.period - f) + b * f) / self.period).max(self.last);
+            self.last = at;
+            at
+        }
+    }
+
+    const TO_RX: u8 = 0;
+    const TO_TX: u8 = 1;
+    const WAKE: u8 = 2;
+    const RX_TICK: u8 = 3;
+
+    /// One transfer over a path on a simulated clock: see [`run_path`].
+    struct PathSim {
+        tx: Tx,
+        rx: Rx,
+        rtt: u64,
+        fwd: Wander,
+        rev: Wander,
+        ev: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64, u8, Vec<u8>)>>,
+        seq: u64,
+        link_free: u64,
+        wake_at: u64,
+    }
+
+    impl PathSim {
+        fn push(&mut self, t: u64, kind: u8, p: Vec<u8>) {
+            self.seq += 1;
+            self.ev.push(std::cmp::Reverse((t, self.seq, kind, p)));
+        }
+
+        /// A send opportunity at `t`, then the next wake: false when the
+        /// sender gave up.
+        fn opportunity(&mut self, t: u64) -> bool {
+            let (out, e) = pump(&mut self.tx, t);
+            for p in out {
+                let start = t.max(self.link_free);
+                self.link_free = start + (p.len() + DATA_OVERHEAD + 28) as u64 * 8_000_000 / PATH_BPS;
+                let at = self.fwd.deliver(self.link_free + self.rtt / 2);
+                self.push(at, TO_RX, p);
+            }
+            if matches!(e, Some(TxEvent::GaveUp(_))) {
+                return false;
+            }
+            if let Some(due) = self.tx.next_due(t) {
+                let next = (t + 1_000).max(due.min(t + 20_000));
+                if next < self.wake_at || self.wake_at <= t {
+                    self.wake_at = next;
+                    self.push(next, WAKE, Vec::new());
+                }
+            }
+            true
+        }
+    }
+
+    /// Sends `size` bytes at 8 Mbit/s with the window thresholds `thr`
+    /// over a path: a FIFO bottleneck of [`PATH_BPS`], then half the RTT
+    /// plus a [`Wander`] of `wander` us; acks take half the RTT plus their
+    /// own wander. The receiver ticks every 20 ms; the sender wakes on
+    /// each ack and at its next due time (1 to 20 ms later). Returns the
+    /// time the last ack came (None: given up) and the sender.
+    fn run_path(size: usize, rtt: u64, wander: u64, seed: u64, thr: fn(u64) -> (u64, u64)) -> (Option<u64>, Tx) {
+        let mut sim = PathSim {
+            tx: Tx::new(1232, 8_000_000, 0).with_thresholds(thr),
+            rx: Rx::default(),
+            rtt,
+            fwd: Wander::new(seed, wander),
+            rev: Wander::new(seed + 1000, wander),
+            ev: std::collections::BinaryHeap::new(),
+            seq: 0,
+            link_free: 0,
+            wake_at: 0,
+        };
+        sim.tx.start(&[Item::Png(vec![9; size])], 0).unwrap();
+        sim.push(0, WAKE, Vec::new());
+        sim.push(20_000, RX_TICK, Vec::new());
+        while let Some(std::cmp::Reverse((t, _, kind, p))) = sim.ev.pop() {
+            assert!(t < 600_000_000, "still running after 600 s");
+            match kind {
+                TO_RX => {
+                    if let Some(a) = sim.rx.on_chunk(&chunk_of(&p)).ack {
+                        let at = sim.rev.deliver(t + rtt / 2);
+                        sim.push(at, TO_TX, wire::clip_ack(&a).to_vec());
+                    }
+                }
+                RX_TICK => {
+                    if let Some(a) = sim.rx.tick() {
+                        let at = sim.rev.deliver(t + rtt / 2);
+                        sim.push(at, TO_TX, wire::clip_ack(&a).to_vec());
+                    }
+                    if sim.tx.busy() {
+                        sim.push(t + 20_000, RX_TICK, Vec::new());
+                    }
+                }
+                TO_TX => {
+                    sim.tx.on_ack(&ack_of(&p), t);
+                    if !sim.tx.busy() {
+                        return (Some(t), sim.tx);
+                    }
+                    if !sim.opportunity(t) {
+                        return (None, sim.tx);
+                    }
+                }
+                _ => {
+                    if t == sim.wake_at && !sim.opportunity(t) {
+                        return (None, sim.tx);
+                    }
+                }
+            }
+        }
+        (None, sim.tx)
+    }
+
+    #[test]
+    fn a_transfer_completes_over_a_path_at_10_30_and_100_ms() {
+        for rtt in [10_000, 30_000, 100_000] {
+            let (end, tx) = run_path(1 << 20, rtt, 0, 1, thresholds);
+            let end = end.expect("completed");
+            assert_eq!(tx.totals.resent, 0, "{rtt}");
+            assert_eq!(tx.listed.len(), 1, "{rtt}");
+            let t = tx.listed[0];
+            assert_eq!(t.us, end);
+            assert!(t.rtt.unwrap().0 as u64 >= rtt, "{rtt}: {t}");
+            println!("rtt {} ms, no jitter: {t}", rtt / 1000);
+        }
+        // Under a wandering delay, it completes too.
+        let (end, tx) = run_path(1 << 20, 100_000, 30_000, 1, thresholds);
+        assert!(end.is_some());
+        println!("rtt 100 ms, wander 30 ms: {}", tx.listed[0]);
+    }
+
+    /// Chunk `j` of `payload` as transfer `id` sends it, 1192 bytes a chunk.
+    fn part_of(id: u32, payload: &[u8], j: usize) -> ClipChunk<'_> {
+        let c = 1192;
+        let data = &payload[j * c..((j + 1) * c).min(payload.len())];
+        ClipChunk { id, index: j as u32, total: payload.len() as u32, chunk_size: c as u16, data }
+    }
+
+    #[test]
+    fn the_time_left_of_a_copy_coming_in_is_estimated_at_most_at_the_pace() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rec = Arc::new(Rec::default());
+        let mut share = Share::start(rec.clone(), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        assert_eq!(share.incoming(0, pace), None);
+        let big = encode(&[Item::Png(vec![6; 2_000_000])]);
+        let total = big.len() as u64;
+        // One chunk here: the pace.
+        share.on_chunk(&part_of(1, &big, 0), 1_000_000, &mut sink);
+        let left = total - 1192;
+        assert_eq!(share.incoming(1_000_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / pace }));
+        // The second 100 us later: faster than the pace, so still the pace,
+        // and over a second left (the host does not hold a paste then).
+        share.on_chunk(&part_of(1, &big, 1), 1_000_100, &mut sink);
+        let left = total - 2 * 1192;
+        let est = share.incoming(1_000_100, pace).unwrap();
+        assert_eq!(est, Incoming { id: 1, left, est_us: left * 8_000_000 / pace });
+        assert!(est.est_us > 1_000_000, "{est:?}");
+        // Slower than the pace: the rate seen since the first chunk, two
+        // chunks in 100 ms.
+        share.on_chunk(&part_of(1, &big, 2), 1_100_000, &mut sink);
+        let left = total - 3 * 1192;
+        let seen = 2 * 1192 * 8_000_000 / 100_000;
+        assert_eq!(seen, 190_720);
+        assert_eq!(share.incoming(1_100_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / seen }));
+        // A newer copy, complete but not on the clipboard yet: nothing left
+        // to come, still incoming.
+        rec.unsettled.store(true, Relaxed);
+        let small = encode(&[Item::Text("x".repeat(3000))]);
+        for j in 0..3 {
+            share.on_chunk(&part_of(2, &small, j), 1_200_000, &mut sink);
+        }
+        assert_eq!(share.incoming(1_200_000, pace), Some(Incoming { id: 2, left: 0, est_us: 0 }));
+        rec.unsettled.store(false, Relaxed);
+        assert_eq!(share.incoming(1_200_000, pace), None);
+        // A damaged one: nothing to wait for.
+        rec.unsettled.store(true, Relaxed);
+        let bad = vec![0xee; small.len()];
+        for j in 0..3 {
+            share.on_chunk(&part_of(3, &bad, j), 1_300_000, &mut sink);
+        }
+        assert_eq!(share.incoming(1_300_000, pace), None);
     }
 
     /// A backend that hands out one queued copy and counts the calls.
@@ -1776,6 +2251,7 @@ mod tests {
     struct Rec {
         copy: Mutex<Option<Vec<Item>>>,
         undelivered: std::sync::atomic::AtomicU32,
+        unsettled: std::sync::atomic::AtomicBool,
     }
 
     impl Backend for Rec {
@@ -1786,6 +2262,9 @@ mod tests {
         fn apply(&self, _: Vec<Item>) {}
         fn undelivered(&self) {
             self.undelivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn settled(&self) -> bool {
+            !self.unsettled.load(std::sync::atomic::Ordering::Relaxed)
         }
         fn deactivate(&self) {}
     }

@@ -12,7 +12,7 @@
 use crate::focus::{self, FocusWatch};
 use crate::inject::{new_injector, Injector};
 use crate::pipeline::{self, Config, Control, Sink, StreamInfo, StreamRequest};
-use hyperspace_proto::clip::{self, Arrival, Setting, Share};
+use hyperspace_proto::clip::{self, Arrival, Incoming, Setting, Share};
 use hyperspace_proto::clock::now_us;
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::Fragmenter;
@@ -55,7 +55,12 @@ const READ_TIMEOUT: Duration = Duration::from_millis(20);
 /// How often the clipboard's pending ack goes out.
 const CLIP_TICK_US: u64 = 20_000;
 /// The longest a paste on the PC waits for the copy coming from the client.
+/// A paste whose copy is not estimated to be here by then is not held at
+/// all: a hold that runs out only delays the old copy.
 const PASTE_HOLD_US: u64 = 1_000_000;
+/// The lines one copy's paste chords get, held or not. A paste key held
+/// down repeats, so past this one line says the rest are not logged.
+const PASTE_LINES: u32 = 8;
 /// The most input events held behind a paste: a 1000 Hz mouse moving for
 /// the whole hold sends 1000, so this is room to spare. Past it the hold
 /// ends early.
@@ -392,9 +397,6 @@ struct Session {
     client_cursor_serial: u32,
     /// The session's clipboard, when both sides share it.
     clip: Option<Share>,
-    /// The video bitrate in kbit/s (0: not known yet), which sets the
-    /// clipboard's pace.
-    video_kbps: u32,
     /// The stream has started, so the client has its WELCOME: copies made on
     /// this side are sent from then on.
     streaming: bool,
@@ -614,13 +616,13 @@ impl Server {
                 }
                 // A paste while a copy from the client is arriving waits
                 // for it (clipboard_turn lets it go).
-                let arriving = s.clip.as_ref().and_then(Share::arriving);
                 let now = now_us();
+                let incoming = s.clip.as_ref().and_then(|c| c.incoming(now, clip::CLIENT_RATE_BPS));
                 let (focus, injector) = (&mut s.focus, &mut s.injector);
                 let mut land = |ev: InputEvent| deliver(&mut *focus, &mut **injector, ev);
                 for (seq, ev) in evs.iter() {
                     if s.input_rx.accept(seq) {
-                        if let Some(line) = s.hold.offer(ev, arriving, now, &mut land) {
+                        for line in s.hold.offer(ev, incoming, now, &mut land) {
                             log!("{line}");
                         }
                     }
@@ -652,18 +654,13 @@ impl Server {
                     if info.max_bitrate_kbps != 0 {
                         let kbps = kbps.clamp(500.min(info.max_bitrate_kbps), info.max_bitrate_kbps);
                         s.ctl.bitrate_kbps.store(kbps, Ordering::Relaxed);
-                        // The clipboard keeps its pace a quarter of the video's.
-                        s.video_kbps = kbps;
-                        if let Some(share) = s.clip.as_mut() {
-                            share.set_rate(clip::host_rate_bps(kbps), now_us());
-                        }
                     }
                 }
             }
             Packet::Clip(c) => {
                 if let Some(share) = s.clip.as_mut() {
                     let shared = &s.shared;
-                    share.on_chunk(&c, &mut |p: &[u8]| shared.send(p));
+                    share.on_chunk(&c, now_us(), &mut |p: &[u8]| shared.send(p));
                 }
             }
             Packet::ClipAck(a) => {
@@ -739,10 +736,8 @@ impl Server {
             if h.bitrate_kbps == 0 { "auto".to_string() } else { format!("{} kbit/s", h.bitrate_kbps) },
             h.codecs
         );
-        // The pace until the stream says its bitrate: the one asked for.
-        let video_kbps = if self.cfg.bitrate_kbps != 0 { self.cfg.bitrate_kbps } else { h.bitrate_kbps };
         let clip = match self.clipboard.negotiate(h.features, "client") {
-            Ok(backend) => Some(Share::start(backend, datagram, clip::host_rate_bps(video_kbps), now_us())),
+            Ok(backend) => Some(Share::start(backend, datagram, clip::HOST_RATE_BPS, now_us())),
             Err(line) => {
                 log!("{line}");
                 None
@@ -776,7 +771,6 @@ impl Server {
             applied_rect: None,
             client_cursor_serial: 0,
             clip,
-            video_kbps,
             streaming: false,
             next_clip_tick: 0,
             hold: PasteHold::default(),
@@ -792,24 +786,21 @@ impl Server {
             if let Some(share) = s.clip.as_mut() {
                 let now = now_us();
                 let (focus, injector) = (&mut s.focus, &mut s.injector);
-                let released = s.hold.check(
+                let was_held = s.hold.held.is_some();
+                let lines = s.hold.check(
                     |id| share.arrival(id),
                     share.settled(),
                     now,
                     &mut |ev: InputEvent| deliver(&mut *focus, &mut **injector, ev),
                 );
-                if let Some(line) = released {
+                for line in lines {
                     log!("{line}");
+                }
+                if was_held && s.hold.held.is_none() {
                     s.shared.input_blocked.store(s.focus.input_blocked(), Ordering::Relaxed);
                 }
-                if !s.streaming {
-                    if let Some(info) = *s.shared.info.lock().unwrap() {
-                        s.streaming = true;
-                        if info.bitrate_kbps != 0 && info.bitrate_kbps != s.video_kbps {
-                            s.video_kbps = info.bitrate_kbps;
-                            share.set_rate(clip::host_rate_bps(info.bitrate_kbps), now);
-                        }
-                    }
+                if !s.streaming && s.shared.info.lock().unwrap().is_some() {
+                    s.streaming = true;
                 }
                 let shared = &s.shared;
                 let mut send = |p: &[u8]| shared.send(p);
@@ -904,7 +895,7 @@ impl Server {
                 s.shared.send(&wire::bye(reason));
             }
         }
-        if let Some(line) = s.hold.end(now_us()) {
+        for line in s.hold.end(now_us()) {
             log!("{line}");
         }
         // Never leave a key or button held down on the host.
@@ -968,14 +959,65 @@ fn modifier_bit(scancode: u16) -> u8 {
     }
 }
 
+/// A paste chord. Chords are matched by scancode, the key's place on the
+/// keyboard, not by the letter it types: with a PC layout that moves V
+/// (Dvorak puts it where US QWERTY has the full stop), Ctrl+V is not seen
+/// as a paste and never held, and Ctrl with the key at QWERTY V's place
+/// is held as if it were one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chord {
+    CtrlV,
+    ShiftInsert,
+    WinV,
+}
+
+impl Chord {
+    /// Its name in log lines, the only key data a line carries.
+    fn class(self) -> &'static str {
+        match self {
+            Chord::CtrlV => "ctrl-v",
+            Chord::ShiftInsert => "shift-insert",
+            Chord::WinV => "win-v",
+        }
+    }
+}
+
+/// A paste chord in the hold on, for its line when the hold ends.
+struct Seen {
+    chord: Chord,
+    /// When it came (us).
+    at: u64,
+    /// The copy's bytes still to come then, and the time they were
+    /// estimated to take (us).
+    left: u64,
+    est_us: u64,
+}
+
+impl Seen {
+    fn line(&self, what: &str) -> String {
+        format!(
+            "clipboard: paste ({}) during a copy: {what}, {} bytes left, estimated {} ms",
+            self.chord.class(),
+            self.left,
+            // Rounded up: a chord not held was estimated past the limit.
+            self.est_us.saturating_add(999) / 1000
+        )
+    }
+}
+
+/// Says a copy's paste chords past [`PASTE_LINES`] get no line.
+const NOT_LOGGED: &str = "clipboard: further paste chords during that copy are not logged";
+
 /// Holds a paste on the PC while the copy the client sends is still
 /// arriving, so that the paste gets the new copy, not the one before. A
-/// paste chord (V down with Ctrl or the Windows key held, Insert down with
-/// Shift held) seen during a transfer from the client waits, and every
-/// input event after it waits behind it, in order. They go to the PC when
-/// the copy is on the clipboard, a newer copy replaces it, it arrives
-/// damaged, a second passes, or the queue is full. Input acks are not
-/// affected: an event is acked when it arrives, held or not.
+/// paste chord (Ctrl+V, Win+V, Shift+Insert) seen during a transfer from
+/// the client waits, and every input event after it waits behind it, in
+/// order. They go to the PC when the copy is on the clipboard, a newer
+/// copy replaces it, it arrives damaged, a second passes, or the queue is
+/// full. A chord whose copy is estimated to need more than that second is
+/// not held. Input acks are not affected: an event is acked when it
+/// arrives, held or not. Each chord seen during a transfer gets one line,
+/// up to [`PASTE_LINES`] per copy.
 #[derive(Default)]
 struct PasteHold {
     /// Modifier keys down, as the client's key events say, in order.
@@ -983,63 +1025,105 @@ struct PasteHold {
     /// The transfer waited for, and when the hold began (us).
     held: Option<(u32, u64)>,
     queue: VecDeque<InputEvent>,
+    /// The hold's chords that get a line.
+    chords: Vec<Seen>,
+    /// A chord of the hold went past [`PASTE_LINES`].
+    cut: bool,
+    /// The copy whose chords were counted last, and how many there were.
+    counted: Option<(u32, u32)>,
 }
 
 impl PasteHold {
     /// One new input event from the client. It goes to `out` at once,
-    /// unless a hold is on or it is a paste chord while `arriving` names a
-    /// copy under way. Returns the hold's line when the queue filled up.
-    fn offer(&mut self, ev: InputEvent, arriving: Option<u32>, now: u64, out: &mut dyn FnMut(InputEvent)) -> Option<String> {
-        let chord = self.track(&ev);
-        if self.held.is_none() {
-            match arriving {
-                Some(id) if chord => self.held = Some((id, now)),
-                _ => {
+    /// unless a hold is on or it is a paste chord while `incoming` names a
+    /// copy under way that should be here within [`PASTE_HOLD_US`].
+    /// Returns the lines to log: a chord not held, or the hold's lines when
+    /// the queue filled up.
+    fn offer(&mut self, ev: InputEvent, incoming: Option<Incoming>, now: u64, out: &mut dyn FnMut(InputEvent)) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(chord) = self.track(&ev) {
+            // The copy this chord comes during: the one held for, else the
+            // one coming in.
+            if let Some(id) = self.held.map(|(id, _)| id).or(incoming.map(|i| i.id)) {
+                let (left, est_us) = incoming.map_or((0, 0), |i| (i.left, i.est_us));
+                let seen = Seen { chord, at: now, left, est_us };
+                let n = self.count(id);
+                if self.held.is_none() && est_us > PASTE_HOLD_US {
+                    // It would run out before the copy is here.
                     out(ev);
-                    return None;
+                    if n <= PASTE_LINES {
+                        lines.push(seen.line("not held"));
+                    } else if n == PASTE_LINES + 1 {
+                        lines.push(NOT_LOGGED.to_string());
+                    }
+                    return lines;
+                }
+                if self.held.is_none() {
+                    self.held = Some((id, now));
+                }
+                if n <= PASTE_LINES {
+                    self.chords.push(seen);
+                } else if n == PASTE_LINES + 1 {
+                    self.cut = true;
                 }
             }
         }
+        if self.held.is_none() {
+            out(ev);
+            return lines;
+        }
         self.queue.push_back(ev);
         if self.queue.len() >= PASTE_HOLD_CAP {
-            return self.release("queue full", now, out);
+            lines.extend(self.release("queue full", now, out));
         }
-        None
+        lines
     }
 
-    /// Follows the modifier keys; true when `ev` is a paste chord.
-    fn track(&mut self, ev: &InputEvent) -> bool {
-        let InputEvent::Key { scancode, down } = *ev else { return false };
+    /// Counts a chord during copy `id`: its number in that copy, from 1.
+    fn count(&mut self, id: u32) -> u32 {
+        let n = match self.counted {
+            Some((c, n)) if c == id => n + 1,
+            _ => 1,
+        };
+        self.counted = Some((id, n));
+        n
+    }
+
+    /// Follows the modifier keys; the paste chord `ev` makes, if any.
+    fn track(&mut self, ev: &InputEvent) -> Option<Chord> {
+        let InputEvent::Key { scancode, down } = *ev else { return None };
         let bit = modifier_bit(scancode);
         if down {
             self.mods |= bit;
         } else {
             self.mods &= !bit;
+            return None;
         }
-        down && match scancode {
-            SC_V => self.mods & (MOD_CTRL | MOD_WIN) != 0,
-            SC_INSERT => self.mods & MOD_SHIFT != 0,
-            _ => false,
+        match scancode {
+            SC_V if self.mods & MOD_CTRL != 0 => Some(Chord::CtrlV),
+            SC_V if self.mods & MOD_WIN != 0 => Some(Chord::WinV),
+            SC_INSERT if self.mods & MOD_SHIFT != 0 => Some(Chord::ShiftInsert),
+            _ => None,
         }
     }
 
     /// Ends the hold if its copy is on the clipboard (`settled`), will not
     /// come, or time is up: the held events go to `out`, in order. Returns
-    /// the hold's line.
+    /// the hold's lines.
     fn check(
         &mut self,
         arrival: impl Fn(u32) -> Arrival,
         settled: bool,
         now: u64,
         out: &mut dyn FnMut(InputEvent),
-    ) -> Option<String> {
-        let (id, since) = self.held?;
+    ) -> Vec<String> {
+        let Some((id, since)) = self.held else { return Vec::new() };
         let why = match arrival(id) {
             Arrival::Arrived if settled => "the copy arrived",
             Arrival::Damaged => "the copy arrived damaged",
             Arrival::Replaced => "a newer copy replaced it",
             _ if now.saturating_sub(since) >= PASTE_HOLD_US => "time limit",
-            _ => return None,
+            _ => return Vec::new(),
         };
         self.release(why, now, out)
     }
@@ -1050,25 +1134,42 @@ impl PasteHold {
         Some((since + PASTE_HOLD_US).min(now + PASTE_SETTLE_POLL_US))
     }
 
-    fn release(&mut self, why: &str, now: u64, out: &mut dyn FnMut(InputEvent)) -> Option<String> {
-        let (_, since) = self.held.take()?;
+    fn release(&mut self, why: &str, now: u64, out: &mut dyn FnMut(InputEvent)) -> Vec<String> {
+        if self.held.take().is_none() {
+            return Vec::new();
+        }
         let n = self.queue.len();
         for ev in self.queue.drain(..) {
             out(ev);
         }
-        Some(format!("clipboard: held a paste for {} ms ({why}, {n} input events)", now.saturating_sub(since) / 1000))
+        self.lines(&format!("{why}, {n} input events"), now)
     }
 
     /// The session ended with a paste held: its events are dropped, and the
     /// session's release of every key and button lifts what went before.
-    fn end(&mut self, now: u64) -> Option<String> {
-        let (_, since) = self.held.take()?;
+    fn end(&mut self, now: u64) -> Vec<String> {
+        if self.held.take().is_none() {
+            return Vec::new();
+        }
         let n = self.queue.len();
         self.queue.clear();
-        Some(format!(
-            "clipboard: held a paste for {} ms (the session ended, {n} input events dropped)",
-            now.saturating_sub(since) / 1000
-        ))
+        self.lines(&format!("the session ended, {n} input events dropped"), now)
+    }
+
+    /// One line per chord of the hold that just ended.
+    fn lines(&mut self, what: &str, now: u64) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .chords
+            .drain(..)
+            .map(|s| {
+                let ms = now.saturating_sub(s.at) / 1000;
+                s.line(&format!("held {ms} ms ({what})"))
+            })
+            .collect();
+        if std::mem::take(&mut self.cut) {
+            lines.push(NOT_LOGGED.to_string());
+        }
+        lines
     }
 }
 
@@ -1100,16 +1201,19 @@ mod tests {
     const SHIFT: u16 = 0x2a;
     const WIN: u16 = 0x15b;
 
+    /// Copy 3 on its way: 50000 bytes to come in about 200 ms.
+    const SOON: Option<Incoming> = Some(Incoming { id: 3, left: 50_000, est_us: 200_000 });
+
     /// Offers `evs` at `now`; what goes through lands in `out`.
-    fn offer_all(h: &mut PasteHold, evs: &[InputEvent], arriving: Option<u32>, now: u64, out: &mut Vec<InputEvent>) -> Vec<String> {
+    fn offer_all(h: &mut PasteHold, evs: &[InputEvent], incoming: Option<Incoming>, now: u64, out: &mut Vec<InputEvent>) -> Vec<String> {
         let mut lines = Vec::new();
         for &ev in evs {
-            lines.extend(h.offer(ev, arriving, now, &mut |e: InputEvent| out.push(e)));
+            lines.extend(h.offer(ev, incoming, now, &mut |e: InputEvent| out.push(e)));
         }
         lines
     }
 
-    fn check(h: &mut PasteHold, a: Arrival, settled: bool, now: u64, out: &mut Vec<InputEvent>) -> Option<String> {
+    fn check(h: &mut PasteHold, a: Arrival, settled: bool, now: u64, out: &mut Vec<InputEvent>) -> Vec<String> {
         h.check(
             |id| {
                 assert_eq!(id, 3);
@@ -1127,27 +1231,30 @@ mod tests {
         let mut out = Vec::new();
         let t0 = 5_000_000;
         let mouse = InputEvent::MouseAbs { x: 100, y: 200 };
-        assert!(offer_all(&mut h, &[key(CTRL, true)], Some(3), t0, &mut out).is_empty());
+        assert!(offer_all(&mut h, &[key(CTRL, true)], SOON, t0, &mut out).is_empty());
         assert_eq!(out, vec![key(CTRL, true)]);
         // Ctrl+V while copy 3 arrives: it and everything after it wait.
         let after = [key(SC_V, true), mouse, key(SC_V, false), key(CTRL, false), key(0x1e, true)];
-        assert!(offer_all(&mut h, &after, Some(3), t0, &mut out).is_empty());
+        assert!(offer_all(&mut h, &after, SOON, t0, &mut out).is_empty());
         assert_eq!(out.len(), 1);
         assert_eq!(h.next_due(t0), Some(t0 + PASTE_SETTLE_POLL_US));
-        assert_eq!(check(&mut h, Arrival::Arriving, true, t0 + 100_000, &mut out), None);
+        assert!(check(&mut h, Arrival::Arriving, true, t0 + 100_000, &mut out).is_empty());
         // Complete, but not on the clipboard yet: still waiting.
-        assert_eq!(check(&mut h, Arrival::Arrived, false, t0 + 200_000, &mut out), None);
+        assert!(check(&mut h, Arrival::Arrived, false, t0 + 200_000, &mut out).is_empty());
         assert_eq!(out.len(), 1);
-        let line = check(&mut h, Arrival::Arrived, true, t0 + 250_000, &mut out);
-        assert_eq!(line.as_deref(), Some("clipboard: held a paste for 250 ms (the copy arrived, 5 input events)"));
+        let lines = check(&mut h, Arrival::Arrived, true, t0 + 250_000, &mut out);
+        assert_eq!(
+            lines,
+            ["clipboard: paste (ctrl-v) during a copy: held 250 ms (the copy arrived, 5 input events), 50000 bytes left, estimated 200 ms"]
+        );
         let mut all = vec![key(CTRL, true)];
         all.extend(after);
         assert_eq!(out, all, "the same events, in the same order");
         // Nothing held now: the next event goes straight through.
         assert_eq!(h.next_due(t0 + 250_000), None);
-        assert!(offer_all(&mut h, &[key(0x30, true)], Some(3), t0, &mut out).is_empty());
+        assert!(offer_all(&mut h, &[key(0x30, true)], SOON, t0, &mut out).is_empty());
         assert_eq!(out.last(), Some(&key(0x30, true)));
-        assert_eq!(check(&mut h, Arrival::Arrived, true, t0 + 300_000, &mut out), None);
+        assert!(check(&mut h, Arrival::Arrived, true, t0 + 300_000, &mut out).is_empty());
     }
 
     #[test]
@@ -1162,70 +1269,157 @@ mod tests {
             vec![key(SC_INSERT, true)],
             vec![key(CTRL, true), key(SC_INSERT, true)],
             vec![key(CTRL, true), key(CTRL, false), key(SC_V, true)],
+            vec![key(WIN, true), key(WIN, false), key(SC_V, true)],
             vec![key(CTRL, true), key(SC_V, false)],
         ];
         for evs in not_paste {
             let mut h = PasteHold::default();
             let mut out = Vec::new();
-            assert!(offer_all(&mut h, &evs, Some(3), 0, &mut out).is_empty());
+            assert!(offer_all(&mut h, &evs, SOON, 0, &mut out).is_empty());
             assert_eq!(out, evs, "{evs:?}");
             assert_eq!(h.next_due(0), None, "{evs:?}");
         }
-        // A paste: Ctrl+V (either Ctrl), Win+V, Shift+Insert, Ctrl+Shift+V.
+        // A paste: Ctrl+V (either Ctrl), Win+V (either Windows key),
+        // Shift+Insert (either Shift), and Ctrl+Shift+V. The line names the
+        // chord's class and no other key.
         let paste = [
-            vec![key(CTRL, true), key(SC_V, true)],
-            vec![key(RCTRL, true), key(SC_V, true)],
-            vec![key(WIN, true), key(SC_V, true)],
-            vec![key(0x15c, true), key(SC_V, true)],
-            vec![key(SHIFT, true), key(SC_INSERT, true)],
-            vec![key(0x36, true), key(SC_INSERT, true)],
-            vec![key(CTRL, true), key(SHIFT, true), key(SC_V, true)],
+            (vec![key(CTRL, true), key(SC_V, true)], "ctrl-v"),
+            (vec![key(RCTRL, true), key(SC_V, true)], "ctrl-v"),
+            (vec![key(WIN, true), key(SC_V, true)], "win-v"),
+            (vec![key(0x15c, true), key(SC_V, true)], "win-v"),
+            (vec![key(SHIFT, true), key(SC_INSERT, true)], "shift-insert"),
+            (vec![key(0x36, true), key(SC_INSERT, true)], "shift-insert"),
+            (vec![key(CTRL, true), key(SHIFT, true), key(SC_V, true)], "ctrl-v"),
+            (vec![key(WIN, true), key(CTRL, true), key(SC_V, true)], "ctrl-v"),
         ];
-        for evs in paste {
+        for (evs, class) in paste {
             let mut h = PasteHold::default();
             let mut out = Vec::new();
-            assert!(offer_all(&mut h, &evs, Some(3), 0, &mut out).is_empty());
+            assert!(offer_all(&mut h, &evs, SOON, 0, &mut out).is_empty());
             assert_eq!(out, evs[..evs.len() - 1], "{evs:?}");
             assert!(h.next_due(0).is_some(), "{evs:?}");
+            let lines = h.end(20_000);
+            assert_eq!(
+                lines,
+                [format!(
+                    "clipboard: paste ({class}) during a copy: held 20 ms (the session ended, 1 input events dropped), 50000 bytes left, estimated 200 ms"
+                )],
+                "{evs:?}"
+            );
         }
     }
 
     #[test]
     fn without_a_copy_arriving_a_paste_is_never_held() {
         // Clipboard off, or a client older than 0.4.0, or nothing arriving:
-        // no transfer to wait for.
+        // no transfer to wait for, and no line.
         let mut h = PasteHold::default();
         let mut out = Vec::new();
         let evs = [key(CTRL, true), key(SC_V, true), key(SC_V, false), key(CTRL, false)];
         assert!(offer_all(&mut h, &evs, None, 0, &mut out).is_empty());
         assert_eq!(out, evs);
         assert_eq!(h.next_due(0), None);
-        assert_eq!(h.end(0), None);
+        assert!(h.end(0).is_empty());
+    }
+
+    #[test]
+    fn a_paste_whose_copy_cannot_be_here_within_the_limit_is_not_held() {
+        // Estimated past the limit: the chord goes through at once, with
+        // a line, since a hold that runs out only delays the old copy.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        let late = Some(Incoming { id: 3, left: 5_000_000, est_us: PASTE_HOLD_US + 1 });
+        let evs = [key(CTRL, true), key(SC_V, true), key(SC_V, false), key(CTRL, false)];
+        let lines = offer_all(&mut h, &evs, late, 0, &mut out);
+        assert_eq!(lines, ["clipboard: paste (ctrl-v) during a copy: not held, 5000000 bytes left, estimated 1001 ms"]);
+        assert_eq!(out, evs);
+        assert_eq!(h.next_due(0), None);
+        // Right at the limit, it is held.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        let just = Some(Incoming { id: 3, left: 1_000_000, est_us: PASTE_HOLD_US });
+        assert!(offer_all(&mut h, &evs, just, 0, &mut out).is_empty());
+        assert_eq!(out, evs[..1]);
+        assert_eq!(h.next_due(0), Some(PASTE_SETTLE_POLL_US));
+        // Here in full but not on the clipboard yet: held until it is.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        let unwritten = Some(Incoming { id: 3, left: 0, est_us: 0 });
+        assert!(offer_all(&mut h, &evs, unwritten, 0, &mut out).is_empty());
+        assert!(check(&mut h, Arrival::Arrived, false, 3_000, &mut out).is_empty());
+        assert_eq!(
+            check(&mut h, Arrival::Arrived, true, 8_000, &mut out),
+            ["clipboard: paste (ctrl-v) during a copy: held 8 ms (the copy arrived, 3 input events), 0 bytes left, estimated 0 ms"]
+        );
+        assert_eq!(out, evs);
+    }
+
+    #[test]
+    fn each_paste_chord_during_a_copy_gets_one_line_up_to_a_limit() {
+        let repeat = |n: usize| {
+            let mut evs = vec![key(CTRL, true)];
+            evs.extend((0..n).map(|_| key(SC_V, true)));
+            evs
+        };
+        // Not held: one line each, PASTE_LINES of them, then one more
+        // saying the rest are not logged.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        let late = Some(Incoming { id: 3, left: 9_000_000, est_us: 9_000_000 });
+        let lines = offer_all(&mut h, &repeat(PASTE_LINES as usize + 5), late, 0, &mut out);
+        assert_eq!(lines.len(), PASTE_LINES as usize + 1);
+        assert!(lines[..PASTE_LINES as usize].iter().all(|l| l.ends_with("not held, 9000000 bytes left, estimated 9000 ms")));
+        assert_eq!(lines.last().map(String::as_str), Some(NOT_LOGGED));
+        assert_eq!(out.len(), PASTE_LINES as usize + 6);
+        // A newer copy counts again.
+        let later = Some(Incoming { id: 4, left: 9_000_000, est_us: 9_000_000 });
+        assert_eq!(offer_all(&mut h, &[key(SC_V, true)], later, 0, &mut out).len(), 1);
+        // Held: each chord's line gives the time it waited, at the end.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        assert!(offer_all(&mut h, &repeat(1), SOON, 0, &mut out).is_empty());
+        assert!(offer_all(&mut h, &[key(SC_V, false), key(SC_V, true)], SOON, 100_000, &mut out).is_empty());
+        let lines = check(&mut h, Arrival::Arrived, true, 300_000, &mut out);
+        let held = |ms: u32| {
+            format!("clipboard: paste (ctrl-v) during a copy: held {ms} ms (the copy arrived, 3 input events), 50000 bytes left, estimated 200 ms")
+        };
+        assert_eq!(lines, [held(300), held(200)]);
+        // Held past the limit of lines: the rest are not logged.
+        let mut h = PasteHold::default();
+        let mut out = Vec::new();
+        assert!(offer_all(&mut h, &repeat(PASTE_LINES as usize + 3), SOON, 0, &mut out).is_empty());
+        let lines = check(&mut h, Arrival::Replaced, false, 40_000, &mut out);
+        assert_eq!(lines.len(), PASTE_LINES as usize + 1);
+        assert_eq!(lines.last().map(String::as_str), Some(NOT_LOGGED));
+        assert_eq!(out.len(), PASTE_LINES as usize + 4);
     }
 
     #[test]
     fn a_hold_ends_at_the_time_limit_a_newer_copy_or_a_damaged_one() {
         let t0 = 1_000;
         let start = |h: &mut PasteHold, out: &mut Vec<InputEvent>| {
-            offer_all(h, &[key(CTRL, true), key(SC_V, true), key(SC_V, false)], Some(3), t0, out);
+            offer_all(h, &[key(CTRL, true), key(SC_V, true), key(SC_V, false)], SOON, t0, out);
         };
         let mut h = PasteHold::default();
         let mut out = Vec::new();
         start(&mut h, &mut out);
         assert_eq!(h.next_due(t0 + 999_000), Some(t0 + PASTE_HOLD_US));
-        assert_eq!(check(&mut h, Arrival::Arriving, true, t0 + PASTE_HOLD_US - 1, &mut out), None);
+        assert!(check(&mut h, Arrival::Arriving, true, t0 + PASTE_HOLD_US - 1, &mut out).is_empty());
         // Complete but never on the clipboard: the limit still ends it.
         assert_eq!(
-            check(&mut h, Arrival::Arrived, false, t0 + PASTE_HOLD_US, &mut out).as_deref(),
-            Some("clipboard: held a paste for 1000 ms (time limit, 2 input events)")
+            check(&mut h, Arrival::Arrived, false, t0 + PASTE_HOLD_US, &mut out),
+            ["clipboard: paste (ctrl-v) during a copy: held 1000 ms (time limit, 2 input events), 50000 bytes left, estimated 200 ms"]
         );
         assert_eq!(out, vec![key(CTRL, true), key(SC_V, true), key(SC_V, false)]);
         for (a, why) in [(Arrival::Replaced, "a newer copy replaced it"), (Arrival::Damaged, "the copy arrived damaged")] {
             let mut h = PasteHold::default();
             let mut out = Vec::new();
             start(&mut h, &mut out);
-            let line = check(&mut h, a, false, t0 + 40_000, &mut out).unwrap();
-            assert_eq!(line, format!("clipboard: held a paste for 40 ms ({why}, 2 input events)"));
+            let lines = check(&mut h, a, false, t0 + 40_000, &mut out);
+            assert_eq!(
+                lines,
+                [format!("clipboard: paste (ctrl-v) during a copy: held 40 ms ({why}, 2 input events), 50000 bytes left, estimated 200 ms")]
+            );
             assert_eq!(out.len(), 3);
         }
     }
@@ -1234,13 +1428,18 @@ mod tests {
     fn a_full_queue_ends_the_hold_early() {
         let mut h = PasteHold::default();
         let mut out = Vec::new();
-        offer_all(&mut h, &[key(CTRL, true), key(SC_V, true)], Some(3), 0, &mut out);
+        offer_all(&mut h, &[key(CTRL, true), key(SC_V, true)], SOON, 0, &mut out);
         let moves: Vec<InputEvent> = (0..PASTE_HOLD_CAP as i16 - 2).map(|i| InputEvent::MouseRel { dx: i, dy: 1 }).collect();
-        assert!(offer_all(&mut h, &moves, Some(3), 10_000, &mut out).is_empty());
+        assert!(offer_all(&mut h, &moves, SOON, 10_000, &mut out).is_empty());
         assert_eq!(out.len(), 1);
         let last = InputEvent::Wheel { dx: 0, dy: 120 };
-        let lines = offer_all(&mut h, &[last], Some(3), 30_000, &mut out);
-        assert_eq!(lines, vec![format!("clipboard: held a paste for 30 ms (queue full, {PASTE_HOLD_CAP} input events)")]);
+        let lines = offer_all(&mut h, &[last], SOON, 30_000, &mut out);
+        assert_eq!(
+            lines,
+            [format!(
+                "clipboard: paste (ctrl-v) during a copy: held 30 ms (queue full, {PASTE_HOLD_CAP} input events), 50000 bytes left, estimated 200 ms"
+            )]
+        );
         assert_eq!(out.len(), 1 + PASTE_HOLD_CAP);
         assert_eq!(out[1], key(SC_V, true));
         assert_eq!(out[2..out.len() - 1], moves[..]);
@@ -1252,10 +1451,10 @@ mod tests {
     fn a_session_end_drops_a_held_paste() {
         let mut h = PasteHold::default();
         let mut out = Vec::new();
-        offer_all(&mut h, &[key(SHIFT, true), key(SC_INSERT, true), key(SC_INSERT, false)], Some(3), 0, &mut out);
+        offer_all(&mut h, &[key(SHIFT, true), key(SC_INSERT, true), key(SC_INSERT, false)], SOON, 0, &mut out);
         assert_eq!(
-            h.end(70_000).as_deref(),
-            Some("clipboard: held a paste for 70 ms (the session ended, 2 input events dropped)")
+            h.end(70_000),
+            ["clipboard: paste (shift-insert) during a copy: held 70 ms (the session ended, 2 input events dropped), 50000 bytes left, estimated 200 ms"]
         );
         assert_eq!(out, vec![key(SHIFT, true)]);
         assert_eq!(h.next_due(70_000), None);

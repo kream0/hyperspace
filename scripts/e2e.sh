@@ -762,6 +762,10 @@ clip_until() { # secs file ERE [count]: until the file has count (default 1) mat
   done
   return 1
 }
+# A session's clipboard totals end with each transfer sent in full, by
+# numbers only: bytes, time, round trips, time at the smallest window.
+CLIP_STAT='[0-9]+ bytes in [0-9]+ ms \((rtt min [0-9]+\.[0-9] median [0-9]+\.[0-9] ms|no rtt samples), [0-9]+% at window 2, [0-9]+ halvings\)'
+CLIP_SENT="; sent $CLIP_STAT(, $CLIP_STAT)*(, [0-9]+ earlier not listed)?"
 clip_count() { # file ERE: how many lines match
   grep -cE -- "$2" "$1" 2>/dev/null || true
 }
@@ -893,9 +897,9 @@ clip_session() { # name host-text host-image client-text client-image secs clien
   expect "$LOGS/$name.client.log" "clipboard: received $hs$" "the received line (type and size)"
   expect "$LOGS/$name.client.log" "clipboard: sent $cs$" "the sent line (type and size)"
   expect "$LOGS/$name.host.log" "clipboard: received $cs$" "the received line (type and size)"
-  expect "$LOGS/$name.host.log" "; clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent$" \
+  expect "$LOGS/$name.host.log" "; clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent; sent $CLIP_STAT$" \
     "the clipboard totals on the end line"
-  expect "$LOGS/$name.client.log" "clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent$" \
+  expect "$LOGS/$name.client.log" "clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent; sent $CLIP_STAT$" \
     "the session's clipboard totals"
   # Each copy recorded once, and nothing else.
   cmp -s "$LOGS/$name.host.want" "$LOGS/$name-host/received" 2>/dev/null \
@@ -927,8 +931,8 @@ if command -v python3 >/dev/null; then
   start_forwarder "$LOGS/clip-loss.forward.log" 45983 45984 10 || ERRS+="  clip-loss.forward.log: the forwarder did not start"$'\n'
   clip_direct_host clip-loss 45984
   clip_session clip-loss 16384 1048576 16384 1048576 40 127.0.0.1:45983 --config-dir "$LOGS/cc-clip-loss"
-  expect "$LOGS/clip-loss.host.log" "; clipboard: 1 sent .*, [1-9][0-9]* chunks resent$" "chunks resent by the host"
-  expect "$LOGS/clip-loss.client.log" "clipboard: 1 sent .*, [1-9][0-9]* chunks resent$" "chunks resent by the client"
+  expect "$LOGS/clip-loss.host.log" "; clipboard: 1 sent .*, [1-9][0-9]* chunks resent$CLIP_SENT$" "chunks resent by the host"
+  expect "$LOGS/clip-loss.client.log" "clipboard: 1 sent .*, [1-9][0-9]* chunks resent$CLIP_SENT$" "chunks resent by the client"
   stop_pid $HOST_PID
   stop_pid $FWD_PID
   echo "$((SECONDS - T)) s"
@@ -1058,9 +1062,9 @@ expect "$LOGS/$N.client.log" "test: dropped the session without a goodbye" "the 
 expect "$LOGS/$N.host.log" "new client .* replaces " "the second session replacing the first"
 [ "$(clip_count "$LOGS/$N.client.log" "clipboard: on$")" = 2 ] || ERRS+="  $N.client.log: not two sessions with the clipboard on"$'\n'
 # Each session counts its own transfers: one sent and one received in each.
-[ "$(clip_count "$LOGS/$N.client.log" "clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent$")" = 2 ] \
+[ "$(clip_count "$LOGS/$N.client.log" "clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent; sent $CLIP_STAT$")" = 2 ] \
   || ERRS+="  $N.client.log: not one sent and one received in each session"$'\n'
-[ "$(clip_count "$LOGS/$N.host.log" "; clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent$")" = 2 ] \
+[ "$(clip_count "$LOGS/$N.host.log" "; clipboard: 1 sent \([0-9]+ bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent; sent $CLIP_STAT$")" = 2 ] \
   || ERRS+="  $N.host.log: not one sent and one received in each session"$'\n'
 cmp -s "$LOGS/$N.host.want" "$LOGS/$N-host/received" 2>/dev/null \
   || ERRS+="  $N-host/received: not exactly the client's two copies, once each"$'\n'
@@ -1076,9 +1080,10 @@ T=$SECONDS
 N=clip-cut
 clip_host $N 45989 "relay: connected to" --config-dir "$RHOST" --relay "ws://127.0.0.1:$CLIP_RELAY_PORT"
 rpair cc-$N "$CLIP_PAIR"
-# About 2 MiB at the client's 4 Mbit/s takes over 4 s, and --test-reconnect
-# cuts the first session 2 s in: mid-transfer. The host makes no copy.
-clip_make "$LOGS/$N-client" 8192 2097152
+# About 6 MiB at the client's pace of 8 Mbit/s takes over 6 s, and
+# --test-reconnect cuts the first session 2 s in: mid-transfer. The host
+# makes no copy.
+clip_make "$LOGS/$N-client" 8192 6291456
 clip_want "$LOGS/$N-client" 1 >"$LOGS/$N.host.want"
 clip_seq "$LOGS/$N-client" 1
 clip_client $N --no-lookup --config-dir "$LOGS/cc-$N" --test-reconnect
@@ -1091,7 +1096,7 @@ fi
 clip_stop
 [ "$RC" = 0 ] || ERRS+="  client exited with $RC"$'\n'
 clip_until 10 "$LOGS/$N.host.log" "session [0-9]+ ended" 2 || ERRS+="  $N.host.log: the two sessions did not end"$'\n'
-cs=$(clip_says 8192 2097152)
+cs=$(clip_says 8192 6291456)
 expect "$LOGS/$N.client.log" "CLIENT OK" "CLIENT OK"
 expect "$LOGS/$N.client.log" "test: dropped the session without a goodbye" "the dropped first session"
 expect "$LOGS/$N.host.log" "new client .* replaces " "the second session replacing the first"
@@ -1099,7 +1104,7 @@ expect "$LOGS/$N.host.log" "new client .* replaces " "the second session replaci
 # second, once, and the host sent nothing.
 [ "$(clip_count "$LOGS/$N.client.log" "[]] clipboard: 0 sent \(0 bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
   || ERRS+="  $N.client.log: not one session that sent nothing"$'\n'
-[ "$(clip_count "$LOGS/$N.client.log" "[]] clipboard: 1 sent \([0-9]+ bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
+[ "$(clip_count "$LOGS/$N.client.log" "[]] clipboard: 1 sent \([0-9]+ bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent; sent $CLIP_STAT$")" = 1 ] \
   || ERRS+="  $N.client.log: not one session that sent the copy"$'\n'
 [ "$(clip_count "$LOGS/$N.host.log" "; clipboard: 0 sent \(0 bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
   || ERRS+="  $N.host.log: not one session that received nothing"$'\n'

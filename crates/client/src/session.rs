@@ -897,7 +897,7 @@ fn receive_loop(
                     }
                     Some(Packet::Clip(c)) => {
                         if let Some(share) = share.as_mut() {
-                            share.on_chunk(&c, &mut |p: &[u8]| link.send(p));
+                            share.on_chunk(&c, now_us(), &mut |p: &[u8]| link.send(p));
                         }
                     }
                     Some(Packet::ClipAck(a)) => {
