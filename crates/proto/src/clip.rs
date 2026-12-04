@@ -2377,6 +2377,33 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_kib_in_before_100_ms_still_goes_by_the_pace() {
+        // The time floor on its own: 14 chunks since the first (16688
+        // bytes, past the byte floor) 50 ms in. The rate seen then is under
+        // the pace, but the estimate stays at the pace until 100 ms have
+        // passed since the first chunk.
+        let mut share = Share::start(Arc::new(Rec::default()), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        let copy = encode(&[Item::Png(vec![5; 2_000_000])]);
+        let t0 = 1_000_000;
+        share.on_chunk(&part_of(1, &copy, 0), t0, &mut sink);
+        for j in 1..15 {
+            share.on_chunk(&part_of(1, &copy, j), t0 + 50_000, &mut sink);
+        }
+        assert!(14 * 1192 >= SEEN_RATE_AFTER_BYTES);
+        let left = copy.len() as u64 - 15 * 1192;
+        for after in [50_000, SEEN_RATE_AFTER_US - 1] {
+            assert!(14 * 1192 * 8_000_000 / after < pace, "{after} us");
+            assert_eq!(share.incoming(t0 + after, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / pace }), "{after} us");
+        }
+        // At 100 ms, the rate seen since the first chunk.
+        let seen = 14 * 1192 * 8_000_000 / SEEN_RATE_AFTER_US;
+        assert_eq!(seen, 1_335_040);
+        assert_eq!(share.incoming(t0 + SEEN_RATE_AFTER_US, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / seen }));
+    }
+
+    #[test]
     fn a_slow_path_seen_over_a_long_span_still_skips() {
         // A 512 KiB copy coming at 1 Mbit/s, a chunk every 9536 us. At the
         // pace it would be in within a second; seen over 500 ms and 52
