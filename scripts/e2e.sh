@@ -742,6 +742,14 @@ end_case relay-k "$LOGS/relay-k1.client.log" "$LOGS/relay-k2.client.log" "$LOGS/
 # pace, 8 Mbit/s (a --file host has no bitrate of its own).
 CLIP_T0=$SECONDS
 CLIP_MARK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+clip_decimal() { # [od-args] [file]: bytes (stdin without a file) as a derived Debug shows them: "1, 22, 255"
+  od -An -v -tu1 "$@" | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? ", " : ""), $i }'
+}
+# What no file but the copies may hold, searched for at the end: the marker
+# as it is and as a decimal list, and from each image a 16-byte slice of its
+# middle, as hex and as a decimal list. Kept in memory only, never printed.
+CLIP_PATTERNS=("$CLIP_MARK" "$(printf '%s' "$CLIP_MARK" | clip_decimal)")
+CLIP_IMAGES=0
 CLIP_RELAY_PORT=47816
 CLIP_PAIR="hs1.$KEY.$DEAD,relay=ws://127.0.0.1:$CLIP_RELAY_PORT/v1"
 
@@ -770,6 +778,9 @@ clip_make() { # dir text-bytes image-bytes: a copy's files (0 bytes: no such ite
   fi
   if [ "$3" -gt 0 ]; then
     { printf '\211PNG\r\n\032\n'; head -c $(($3 - 8)) /dev/urandom; } >"$d/image.png"
+    CLIP_PATTERNS+=("$(od -An -v -tx1 -j $(($3 / 2)) -N 16 "$d/image.png" | tr -d ' \n')")
+    CLIP_PATTERNS+=("$(clip_decimal -j $(($3 / 2)) -N 16 "$d/image.png")")
+    CLIP_IMAGES=$((CLIP_IMAGES + 1))
   fi
 }
 clip_seq() { # dir n: the files in dir are now copy n (written whole, then renamed)
@@ -817,10 +828,11 @@ clip_host() { # name port ready-ERE host-args...: a host sharing the seam in $LO
   HOST_PID=$!
   clip_until 10 "$LOGS/$name.host.log" "$ready" || ERRS+="  $name.host.log: no \"$ready\" within 10 s"$'\n'
 }
-clip_direct_host() { # name port: a direct host (--once), and a client config paired with it in $LOGS/cc-<name>
+clip_direct_host() { # name port [host-args...]: a direct host (--once), and a client config paired with it in $LOGS/cc-<name>
   local name=$1 port=$2
+  shift 2
   rm -f "$HOSTCFG/pairing.txt"
-  clip_host "$name" "$port" "listening" --once --config-dir "$HOSTCFG"
+  clip_host "$name" "$port" "listening" --once --config-dir "$HOSTCFG" "$@"
   for _ in $(seq 50); do [ -s "$HOSTCFG/pairing.txt" ] && break; sleep 0.1; done
   if [ -s "$HOSTCFG/pairing.txt" ]; then
     "$BIN/hyperspace-client" pair "$(cat "$HOSTCFG/pairing.txt")" --config-dir "$LOGS/cc-$name" >/dev/null \
@@ -950,6 +962,33 @@ stop_pid $HOST_PID
 echo "$((SECONDS - T)) s"
 end_case clip-off "$LOGS/clip-off.client.log" "$LOGS/clip-off.host.log"
 
+echo "=== clip-host-off (--no-clipboard on the host: both sides say it is off, and nothing is sent)"
+T=$SECONDS
+N=clip-host-off
+clip_direct_host $N 45988 --no-clipboard
+clip_make "$LOGS/$N-host" 4096 0
+clip_seq "$LOGS/$N-host" 1
+clip_make "$LOGS/$N-client" 4096 0
+clip_seq "$LOGS/$N-client" 1
+clip_client $N 127.0.0.1:45988 --config-dir "$LOGS/cc-$N" --frames 60
+for _ in $(seq 300); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
+clip_stop
+[ "$RC" = 0 ] || ERRS+="  client exited with $RC"$'\n'
+clip_until 10 "$LOGS/$N.host.log" "session [0-9]+ ended" || ERRS+="  $N.host.log: the session did not end"$'\n'
+expect "$LOGS/$N.client.log" "CLIENT OK" "CLIENT OK"
+expect "$LOGS/$N.host.log" "clipboard: off \(--no-clipboard\)$" "the host's off line"
+expect "$LOGS/$N.client.log" "clipboard: off \(not shared by the host\)$" "the client's off line"
+reject "$LOGS/$N.client.log" "clipboard: on$" "the clipboard on"
+reject "$LOGS/$N.host.log" "clipboard: on$" "the clipboard on"
+reject "$LOGS/$N.host.log" "; clipboard: " "clipboard totals on the end line"
+reject "$LOGS/$N.client.log" "clipboard: [0-9]+ sent" "the session's clipboard totals"
+[ ! -e "$LOGS/$N-host/received" ] || ERRS+="  $N-host: the host recorded a copy"$'\n'
+[ ! -e "$LOGS/$N-client/received" ] || ERRS+="  $N-client: the client recorded a copy"$'\n'
+grep -h "clipboard: " "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
+stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"
+
 echo "=== clip-relay (about 4 MiB from the host and 1 MiB back, through the relay, which drops none of it)"
 T=$SECONDS
 start_relay "$LOGS/clip.relay.log" $CLIP_RELAY_PORT "$LOGS/relay.allow" || true
@@ -1029,6 +1068,57 @@ cmp -s "$LOGS/$N.client.want" "$LOGS/$N-client/received" 2>/dev/null \
   || ERRS+="  $N-client/received: not exactly the host's two copies, once each"$'\n'
 grep -h -E "clipboard: |test: dropped|replaces" "$LOGS/$N.client.log" "$LOGS/$N.host.log" | grep -v "fps " || true
 stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log" "$LOGS/clip.relay.log"
+
+echo "=== clip-cut (a client copy cut off by the session's end goes again in the next session, once)"
+T=$SECONDS
+N=clip-cut
+clip_host $N 45989 "relay: connected to" --config-dir "$RHOST" --relay "ws://127.0.0.1:$CLIP_RELAY_PORT"
+rpair cc-$N "$CLIP_PAIR"
+# About 2 MiB at the client's 4 Mbit/s takes over 4 s, and --test-reconnect
+# cuts the first session 2 s in: mid-transfer. The host makes no copy.
+clip_make "$LOGS/$N-client" 8192 2097152
+clip_want "$LOGS/$N-client" 1 >"$LOGS/$N.host.want"
+clip_seq "$LOGS/$N-client" 1
+clip_client $N --no-lookup --config-dir "$LOGS/cc-$N" --test-reconnect
+if clip_until 20 "$LOGS/$N.host.log" "clipboard: on$" 2; then
+  clip_wait 30 "$LOGS/$N.host.want" "$LOGS/$N-host/received" "the host (second session)"
+  clip_until 5 "$LOGS/$N.client.log" "clipboard: sent " || ERRS+="  $N.client.log: no \"clipboard: sent\" line"$'\n'
+else
+  ERRS+="  $N.host.log: no second session with the clipboard on within 20 s"$'\n'
+fi
+clip_stop
+[ "$RC" = 0 ] || ERRS+="  client exited with $RC"$'\n'
+clip_until 10 "$LOGS/$N.host.log" "session [0-9]+ ended" 2 || ERRS+="  $N.host.log: the two sessions did not end"$'\n'
+cs=$(clip_says 8192 2097152)
+expect "$LOGS/$N.client.log" "CLIENT OK" "CLIENT OK"
+expect "$LOGS/$N.client.log" "test: dropped the session without a goodbye" "the dropped first session"
+expect "$LOGS/$N.host.log" "new client .* replaces " "the second session replacing the first"
+# Nothing got across in the first session; the copy went whole in the
+# second, once, and the host sent nothing.
+[ "$(clip_count "$LOGS/$N.client.log" "[]] clipboard: 0 sent \(0 bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
+  || ERRS+="  $N.client.log: not one session that sent nothing"$'\n'
+[ "$(clip_count "$LOGS/$N.client.log" "[]] clipboard: 1 sent \([0-9]+ bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
+  || ERRS+="  $N.client.log: not one session that sent the copy"$'\n'
+[ "$(clip_count "$LOGS/$N.host.log" "; clipboard: 0 sent \(0 bytes\), 0 received \(0 bytes\), [0-9]+ chunks resent$")" = 1 ] \
+  || ERRS+="  $N.host.log: not one session that received nothing"$'\n'
+[ "$(clip_count "$LOGS/$N.host.log" "; clipboard: 0 sent \(0 bytes\), 1 received \([0-9]+ bytes\), [0-9]+ chunks resent$")" = 1 ] \
+  || ERRS+="  $N.host.log: not one session that received the copy"$'\n'
+# In that order: the session that sent nothing came first. Timing alone
+# would let the copy finish in the first session and pass the counts above.
+[ "$(clip_count "$LOGS/$N.client.log" "clipboard: on$")" = 2 ] || ERRS+="  $N.client.log: not two sessions with the clipboard on"$'\n'
+[ "$(grep -m1 -oE -- "clipboard: [0-9]+ sent" "$LOGS/$N.client.log" || true)" = "clipboard: 0 sent" ] \
+  || ERRS+="  $N.client.log: the first session did not end with the copy still unsent"$'\n'
+[ "$(grep -m1 -oE -- "; clipboard: [0-9]+ sent \([0-9]+ bytes\), [0-9]+ received" "$LOGS/$N.host.log" || true)" \
+  = "; clipboard: 0 sent (0 bytes), 0 received" ] || ERRS+="  $N.host.log: the first session received something"$'\n'
+[ "$(clip_count "$LOGS/$N.client.log" "clipboard: sent $cs$")" = 1 ] || ERRS+="  $N.client.log: not one \"sent\" line for the copy"$'\n'
+[ "$(clip_count "$LOGS/$N.host.log" "clipboard: received $cs$")" = 1 ] || ERRS+="  $N.host.log: not one \"received\" line for the copy"$'\n'
+cmp -s "$LOGS/$N.host.want" "$LOGS/$N-host/received" 2>/dev/null \
+  || ERRS+="  $N-host/received: not exactly the client's copy, once"$'\n'
+[ ! -e "$LOGS/$N-client/received" ] || ERRS+="  $N-client: the client recorded a copy"$'\n'
+grep -h -E "clipboard: |test: dropped|replaces" "$LOGS/$N.client.log" "$LOGS/$N.host.log" | grep -v "fps " || true
+stop_pid $HOST_PID
 stop_pid $CLIP_RELAY_PID
 echo "$((SECONDS - T)) s"
 end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log" "$LOGS/clip.relay.log"
@@ -1048,18 +1138,29 @@ else
   echo "no client said the PC refuses the remote mouse and keyboard ($(ls "$LOGS"/*client.log | wc -l) client logs)"
 fi
 
-# No copied text in any file but the copies themselves: the marker that
-# starts each text is in no log, no record of what was received, nothing.
-leaked=$(grep -rlF --exclude=text -- "$CLIP_MARK" "$LOGS" || true)
+# No copied content in any file but the copies themselves: the marker that
+# starts each text, and a slice of each image, as text, hex or a decimal
+# list, is in no log, no record of what was received, nothing. Hex is
+# matched in either case. Only file names are ever printed, never a pattern.
+# The cases make at least 9 images (11 with the loss case's forwarder).
+clip_args=()
+clip_empty=0
+for p in "${CLIP_PATTERNS[@]}"; do
+  [ -n "$p" ] || clip_empty=$((clip_empty + 1))
+  clip_args+=(-e "$p")
+done
+leaked=$(grep -rliF --exclude=text --exclude=image.png "${clip_args[@]}" -- "$LOGS" || true)
+scanned=$(find "$LOGS" -type f ! -name text ! -name image.png | wc -l)
 if [ -n "$leaked" ]; then
-  echo "FAILED: copied text found outside the copies:"
+  echo "FAILED: copied content found outside the copies:"
   for f in $leaked; do echo "  ${f#"$LOGS"/}"; done
   CHECKS_FAILED+=" clipboard-content"
-elif ! grep -qF -- "$CLIP_MARK" "$LOGS/clip-direct-client/text"; then
-  echo "FAILED: the copies do not carry the marker, so the search proves nothing"
+elif [ "$clip_empty" != 0 ] || [ "${#CLIP_PATTERNS[@]}" != $((2 + 2 * CLIP_IMAGES)) ] || [ "$CLIP_IMAGES" -lt 9 ] \
+  || ! grep -qF -- "$CLIP_MARK" "$LOGS/clip-direct-client/text"; then
+  echo "FAILED: the search patterns are missing or empty, or the copies do not carry the marker, so the search proves nothing"
   CHECKS_FAILED+=" clipboard-content"
 else
-  echo "the copied text is in no log ($(ls "$LOGS"/*.log | wc -l) logs, and every other file but the copies)"
+  echo "no copied content outside the copies: $scanned files scanned ($(ls "$LOGS"/*.log | wc -l) logs), $((2 + 2 * CLIP_IMAGES)) patterns ($CLIP_IMAGES images)"
 fi
 
 FAILED=
