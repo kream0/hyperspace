@@ -86,8 +86,14 @@ struct Book {
     /// The pasteboard after this client last wrote received items to it.
     written: Option<isize>,
     /// The last copy dealt with but not sent: marked private by its app,
-    /// its types not listed, or all it held left out (see [`Skip`]).
+    /// its types not listed once its data was read, or all it held left
+    /// out (see [`Skip`]).
     passed: Option<isize>,
+    /// The last copy whose types were not listed at the first look, before
+    /// any of its data was read: its line is logged once. Not in
+    /// [`Book::wants`]: such a copy is not dealt with, and each read looks
+    /// at its types again, which costs that look only.
+    unlisted: Option<isize>,
 }
 
 impl Book {
@@ -172,16 +178,41 @@ impl State {
     }
 
     /// The pasteboard at `count` holds a copy not to send: marked private
-    /// by its app, its types not listed, or all it holds left out. It is
-    /// dealt with, never read again, and a copy still waiting (older) is
-    /// dropped (given back). False when it was dealt with already, or the
-    /// session's clipboard went off meanwhile.
+    /// by its app, its types not listed once its data was read, or all it
+    /// holds left out. It is dealt with, never read again, and a copy still
+    /// waiting (older) is dropped (given back). False when it was dealt
+    /// with already, or the session's clipboard went off meanwhile.
     fn pass(&mut self, count: isize) -> (bool, Dropped) {
         if !self.active || !self.book.wants(count, None) {
             return (false, (None, None));
         }
         self.book.passed = Some(count);
         (true, (self.slot.take(), None))
+    }
+
+    /// The pasteboard at `count` gave no list of its types at the first
+    /// look, so none of its data was read. It is not dealt with: the next
+    /// read looks at its types again, and sends it only if both of that
+    /// read's looks list them. A copy still waiting (older) is dropped
+    /// (given back), as by [`State::pass`]. True the first time for that
+    /// count, when its line is to be logged.
+    fn unlisted(&mut self, count: isize) -> (bool, Dropped) {
+        if !self.active || !self.book.wants(count, None) {
+            return (false, (None, None));
+        }
+        let new = self.book.unlisted != Some(count);
+        self.book.unlisted = Some(count);
+        (new, (self.slot.take(), None))
+    }
+
+    /// [`State::pass`] for a copy whose types were not listed at the second
+    /// look, once its data was read: dealt with, never read again. True
+    /// when its line is to be logged: not when an earlier read logged it
+    /// at its first look.
+    fn pass_unlisted(&mut self, count: isize) -> (bool, Dropped) {
+        let logged = self.book.unlisted == Some(count);
+        let (new, dropped) = self.pass(count);
+        (new && !logged, dropped)
     }
 
     /// The latest copy taken did not get across: its session ended, or the
@@ -253,7 +284,16 @@ impl Shared {
         let (items, skips, why) = match found {
             Found::Copy(items, skips) => (items, skips, None),
             Found::Private => (Vec::new(), Vec::new(), Some("marked private by the app")),
-            Found::Unlisted => (Vec::new(), Vec::new(), Some("its types could not be read")),
+            Found::Unlisted { read } => {
+                let mut st = self.lock();
+                let (new, dropped) = if read { st.pass_unlisted(count) } else { st.unlisted(count) };
+                drop(st);
+                drop(dropped);
+                if new {
+                    log!("clipboard: not sent (its types could not be read)");
+                }
+                return false;
+            }
         };
         if items.is_empty() {
             if skips.is_empty() && why.is_none() {
@@ -536,8 +576,10 @@ enum Found {
     Copy(Vec<Item>, Vec<Skip>),
     /// Its app marked it private: nothing of it is sent.
     Private,
-    /// Its types could not be listed: nothing of it is sent.
-    Unlisted,
+    /// Its types could not be listed: nothing of it is sent. `read`: at
+    /// the second look, once its data was read (then it is dealt with);
+    /// else at the first, before any (then the next read looks again).
+    Unlisted { read: bool },
 }
 
 /// The image to send for a pasteboard holding these types: PNG as is, else
@@ -655,7 +697,8 @@ fn is_private(types: &[String]) -> bool {
 /// The copy on the pasteboard: its text, and its image as PNG, with the
 /// items left out. Private or Unlisted when its app marked it private or
 /// its types could not be listed: then, if that was so at the first look,
-/// only its types were looked at, and no data was read.
+/// only its types were looked at, and no data was read (Unlisted says
+/// which look it was).
 fn read_copy(pb: &AnyObject) -> Found {
     read_copy_with(pb, |pb, _| types(pb))
 }
@@ -664,7 +707,7 @@ fn read_copy(pb: &AnyObject) -> Found {
 /// before any data is read, and again after (1). Tests add a marker there,
 /// or lose the list.
 fn read_copy_with(pb: &AnyObject, mut look: impl FnMut(&AnyObject, u8) -> Option<Vec<String>>) -> Found {
-    let Some(listed) = look(pb, 0) else { return Found::Unlisted };
+    let Some(listed) = look(pb, 0) else { return Found::Unlisted { read: false } };
     if is_private(&listed) {
         return Found::Private;
     }
@@ -685,7 +728,7 @@ fn read_copy_with(pb: &AnyObject, mut look: impl FnMut(&AnyObject, u8) -> Option
     // marker added after this second look is not seen: the copy still goes
     // out, as read without it.
     match look(pb, 1) {
-        None => Found::Unlisted,
+        None => Found::Unlisted { read: true },
         Some(t) if is_private(&t) => Found::Private,
         Some(_) => Found::Copy(items, skips),
     }
@@ -843,7 +886,7 @@ mod tests {
         assert!(st.should_read(6));
         assert!(st.put(6, item()).0);
         assert_eq!(st.take(), Some(item()));
-        assert_eq!(st.book, Book { sent: Some(6), written: None, passed: None });
+        assert_eq!(st.book, Book { sent: Some(6), written: None, passed: None, unlisted: None });
 
         // A write drops an older copy still waiting, and its own change
         // count is never read as a copy; the copy after it is.
@@ -1388,11 +1431,11 @@ mod tests {
                 looks += 1;
                 None
             });
-            assert!(got == Found::Unlisted);
+            assert!(got == Found::Unlisted { read: false });
             assert_eq!(looks, 1);
             // No list at the second look: what was read is dropped.
             let got = read_copy_with(pb, |pb, look| if look == 0 { types(pb) } else { None });
-            assert!(got == Found::Unlisted);
+            assert!(got == Found::Unlisted { read: true });
             // The control.
             assert!(read_copy_with(pb, |pb, _| types(pb)) == copy(vec![Item::Text(to_lf(text))]));
         })
@@ -1425,9 +1468,10 @@ mod tests {
             assert!(!sh.lock().should_read(count), "{skip}");
             assert!(!sh.lock().pass(count).0, "{skip}");
         }
-        // Its types not listed: the same, and an older copy waiting is dropped.
+        // Its types not listed once its data was read: the same, and an
+        // older copy waiting is dropped.
         assert!(sh.found(10, copy(png(1)), false));
-        assert!(!sh.found(11, Found::Unlisted, false));
+        assert!(!sh.found(11, Found::Unlisted { read: true }, false));
         assert!(!sh.lock().unsent());
         assert!(sh.take_copy().is_none());
         assert!(!sh.lock().should_read(11));
@@ -1442,5 +1486,151 @@ mod tests {
         assert!(sh.take_copy() == Some(png(2)));
         assert!(!sh.lock().should_read(13));
         assert!(sh.lock().should_read(14));
+    }
+
+    #[test]
+    fn a_copy_not_listed_before_any_read_is_looked_at_again_and_logged_once() {
+        let png = |b: u8| vec![Item::Png(vec![b])];
+        let sh = Shared::default();
+        // Off: nothing is recorded.
+        assert!(!sh.found(2, Found::Unlisted { read: false }, false));
+        assert_eq!(sh.lock().book, Book::default());
+        sh.activate();
+        // No list at the first look: an older copy waiting is dropped, but
+        // this one is not dealt with: the next read looks again.
+        assert!(sh.found(3, copy(png(1)), false));
+        assert!(!sh.found(4, Found::Unlisted { read: false }, false));
+        assert!(!sh.lock().unsent());
+        assert!(sh.take_copy().is_none());
+        assert_eq!(sh.lock().book.unlisted, Some(4));
+        assert!(sh.lock().should_read(4));
+        assert!(!sh.found(4, Found::Unlisted { read: false }, false));
+        assert!(sh.lock().should_read(4));
+        // Both looks of a later read list its types: it goes, once.
+        assert!(sh.found(4, copy(png(2)), false));
+        assert!(sh.take_copy() == Some(png(2)));
+        assert!(!sh.lock().should_read(4));
+        // No list at the first look, then none at the second look of a
+        // later read: dealt with, never read again.
+        assert!(!sh.found(5, Found::Unlisted { read: false }, false));
+        assert!(sh.lock().should_read(5));
+        assert!(!sh.found(5, Found::Unlisted { read: true }, false));
+        assert_eq!(sh.lock().book.passed, Some(5));
+        assert!(!sh.lock().should_read(5));
+        // Its line is logged once per copy: at the first look that lost the
+        // list, not again at that look of a later read, nor at a second look.
+        assert!(sh.lock().unlisted(6).0);
+        assert!(!sh.lock().unlisted(6).0);
+        assert!(!sh.lock().pass_unlisted(6).0);
+        assert!(!sh.lock().should_read(6));
+        // Lost at the second look only: its line, once.
+        assert!(sh.lock().pass_unlisted(7).0);
+        assert!(!sh.lock().pass_unlisted(7).0);
+        assert!(!sh.lock().should_read(7));
+        // A newer copy is read as usual.
+        assert!(sh.lock().should_read(8));
+    }
+
+    /// An uncompressed TIFF of 8-bit RGB and unassociated alpha,
+    /// little-endian, one strip.
+    fn tiff_rgba(w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
+        let entries = 14u16;
+        let bps = 8 + 2 + 12 * u32::from(entries) + 4;
+        let (xres, yres) = (bps + 8, bps + 16);
+        let pixels = yres + 8;
+        let table: [(u16, u16, u32, u32); 14] = [
+            (256, 3, 1, u32::from(w)),
+            (257, 3, 1, u32::from(h)),
+            (258, 3, 4, bps),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, pixels),
+            (277, 3, 1, 4),
+            (278, 3, 1, u32::from(h)),
+            (279, 4, 1, u32::try_from(rgba.len()).unwrap()),
+            (282, 5, 1, xres),
+            (283, 5, 1, yres),
+            (284, 3, 1, 1),
+            (296, 3, 1, 2),
+            (338, 3, 1, 2),
+        ];
+        let mut v = b"II".to_vec();
+        v.extend_from_slice(&42u16.to_le_bytes());
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&entries.to_le_bytes());
+        for (tag, ty, count, val) in table {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&ty.to_le_bytes());
+            v.extend_from_slice(&count.to_le_bytes());
+            v.extend_from_slice(&val.to_le_bytes());
+        }
+        v.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            v.extend_from_slice(&8u16.to_le_bytes());
+        }
+        for _ in 0..2 {
+            v.extend_from_slice(&72u32.to_le_bytes());
+            v.extend_from_slice(&1u32.to_le_bytes());
+        }
+        assert_eq!(v.len() as u32, pixels);
+        v.extend_from_slice(rgba);
+        v
+    }
+
+    /// What a TIFF-only copy costs the main thread: tiff_to_png (the limits
+    /// in force) on TIFFs made here, noise (PNG's worst case) and flat, at
+    /// 8 to 32 million pixels, 4 bytes a pixel. Prints pixel counts, sizes
+    /// and times only. The pasteboard fetch is not timed. A measurement,
+    /// run by its own CI step.
+    #[test]
+    #[ignore = "a measurement: its CI step runs it with --ignored --nocapture"]
+    fn tiff_to_png_timing() {
+        let made = |w: u16, h: u16, noise: bool| -> Vec<u8> {
+            let mut px = vec![0u8; usize::from(w) * usize::from(h) * 4];
+            let mut x = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+            for p in px.chunks_exact_mut(4) {
+                if noise {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    p[..3].copy_from_slice(&x.to_le_bytes()[..3]);
+                } else {
+                    p[..3].copy_from_slice(&[200, 120, 40]);
+                }
+                p[3] = 255;
+            }
+            tiff_rgba(w, h, &px)
+        };
+        let convert = |t: &[u8]| -> (u128, Result<usize, Skip>) {
+            autoreleasepool(|_| {
+                let data = NSData::with_bytes(t);
+                let start = Instant::now();
+                let r = tiff_to_png(&data).map(|p| p.len());
+                (start.elapsed().as_millis(), r)
+            })
+        };
+        // A small one first: the format loads, and the first row does not
+        // pay for loading the codecs.
+        let small = made(64, 48, true);
+        assert_eq!(tiff_header::size(&small), Some((64, 48)));
+        assert!(convert(&small).1.is_ok(), "a small RGBA TIFF made here was not made PNG");
+        println!("tiff timing: TIFFs made here, 8-bit RGBA, uncompressed, with the limits in force; two runs each");
+        for (w, h) in [(4000u16, 2000u16), (4000, 4000), (6000, 4000), (8000, 4000)] {
+            for noise in [true, false] {
+                let t = made(w, h, noise);
+                let (ms1, r) = convert(&t);
+                let (ms2, _) = convert(&t);
+                let out = match r {
+                    Ok(n) => format!("PNG {n} bytes out"),
+                    Err(s) => format!("refused: {s}"),
+                };
+                let kind = if noise { "noise" } else { "flat" };
+                println!(
+                    "tiff timing: {} px, {kind}, {} bytes in: {out}; {ms1} ms, then {ms2} ms",
+                    u32::from(w) * u32::from(h),
+                    t.len()
+                );
+            }
+        }
     }
 }
