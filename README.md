@@ -319,7 +319,7 @@ same port: there is nothing to set up.
   of pasting. Paste with `Control+V`, or start the client with
   `--cmd-as-ctrl` so that `Cmd+V` pastes (see
   [Client shortcuts](#client-shortcuts)).
-- **Pasting right after copying:** copies are sent at up to 8 Mbit/s in each
+- **Pasting right after copying:** copies are sent at about 8 Mbit/s in each
   direction, next to the video, so a large image takes a while to arrive.
   If you paste on the PC from the keyboard (`Ctrl+V`, `Shift+Insert` or
   `Win+V`) while a copy from the Mac is still on its way, the host holds
