@@ -141,6 +141,414 @@ jobs:
           grep -q "connected through the relay" relay-host.log || status=1
           kill $HOST_PID $RELAY_PID 2>/dev/null || true
           exit $status
+      - name: Clipboard on the PC's own clipboard over loopback
+        # The host shares this runner's own clipboard; the headless test
+        # client shares files (HYPERSPACE_TEST_CLIPBOARD). Every copy is made
+        # here at run time and compared by size and sha256 only: no copy is
+        # printed, and no log may show the random markers the texts carry.
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+
+          public static class Clip {
+              [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
+              [DllImport("user32.dll", SetLastError = true)] static extern bool CloseClipboard();
+              [DllImport("user32.dll", SetLastError = true)] static extern bool EmptyClipboard();
+              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetClipboardData(uint fmt, IntPtr mem);
+              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr GetClipboardData(uint fmt);
+              [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint fmt);
+              [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern uint RegisterClipboardFormatW(string name);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              static extern IntPtr CreateWindowExW(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h,
+                  IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+              [DllImport("user32.dll", SetLastError = true)] static extern bool DestroyWindow(IntPtr wnd);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr mem);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalUnlock(IntPtr mem);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern UIntPtr GlobalSize(IntPtr mem);
+              [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalFree(IntPtr mem);
+
+              static bool Open(IntPtr owner) {
+                  for (int i = 0; i < 100; i++) {
+                      if (OpenClipboard(owner)) return true;
+                      Thread.Sleep(20);
+                  }
+                  return false;
+              }
+
+              // Sets a copy as an app does: owned by a message-only window of its
+              // own, which goes once the copy is set. "" when done, else what failed.
+              static string Set(uint[] fmts, byte[][] data) {
+                  IntPtr wnd = CreateWindowExW(0, "STATIC", null, 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                  if (wnd == IntPtr.Zero) return "no window (error " + Marshal.GetLastWin32Error() + ")";
+                  try {
+                      if (!Open(wnd)) return "the clipboard stayed busy";
+                      try {
+                          if (!EmptyClipboard()) return "EmptyClipboard failed";
+                          for (int i = 0; i < fmts.Length; i++) {
+                              IntPtr mem = GlobalAlloc(2, new UIntPtr((uint)Math.Max(1, data[i].Length)));
+                              if (mem == IntPtr.Zero) return "GlobalAlloc failed";
+                              IntPtr p = GlobalLock(mem);
+                              Marshal.Copy(data[i], 0, p, data[i].Length);
+                              GlobalUnlock(mem);
+                              if (SetClipboardData(fmts[i], mem) == IntPtr.Zero) {
+                                  GlobalFree(mem);
+                                  return "SetClipboardData failed for format " + fmts[i];
+                              }
+                          }
+                      } finally { CloseClipboard(); }
+                  } finally { DestroyWindow(wnd); }
+                  return "";
+              }
+
+              public static string SetOne(uint fmt, byte[] data) {
+                  return Set(new uint[] { fmt }, new byte[][] { data });
+              }
+
+              public static string SetTwo(uint fmt1, byte[] data1, uint fmt2, byte[] data2) {
+                  return Set(new uint[] { fmt1, fmt2 }, new byte[][] { data1, data2 });
+              }
+
+              // The whole block a format holds, or null.
+              public static byte[] Get(uint fmt) {
+                  if (!Open(IntPtr.Zero)) return null;
+                  try {
+                      IntPtr mem = GetClipboardData(fmt);
+                      if (mem == IntPtr.Zero) return null;
+                      int n = (int)GlobalSize(mem).ToUInt64();
+                      IntPtr p = GlobalLock(mem);
+                      if (p == IntPtr.Zero) return null;
+                      try {
+                          byte[] b = new byte[n];
+                          Marshal.Copy(p, b, 0, n);
+                          return b;
+                      } finally { GlobalUnlock(mem); }
+                  } finally { CloseClipboard(); }
+              }
+
+              public static bool Has(uint fmt) { return IsClipboardFormatAvailable(fmt); }
+
+              static uint[] crcTable;
+
+              static uint Crc(byte[] b) {
+                  if (crcTable == null) {
+                      crcTable = new uint[256];
+                      for (uint n = 0; n < 256; n++) {
+                          uint c = n;
+                          for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                          crcTable[n] = c;
+                      }
+                  }
+                  uint crc = 0xFFFFFFFFu;
+                  foreach (byte x in b) crc = crcTable[(crc ^ x) & 0xFF] ^ (crc >> 8);
+                  return crc ^ 0xFFFFFFFFu;
+              }
+
+              static void Be(Stream s, uint v) {
+                  s.WriteByte((byte)(v >> 24)); s.WriteByte((byte)(v >> 16)); s.WriteByte((byte)(v >> 8)); s.WriteByte((byte)v);
+              }
+
+              static void Chunk(Stream s, string type, byte[] data) {
+                  Be(s, (uint)data.Length);
+                  byte[] td = new byte[4 + data.Length];
+                  for (int i = 0; i < 4; i++) td[i] = (byte)type[i];
+                  Buffer.BlockCopy(data, 0, td, 4, data.Length);
+                  s.Write(td, 0, td.Length);
+                  Be(s, Crc(td));
+              }
+
+              // A PNG of w x h RGBA pixels (rows top-down), stored without compression.
+              public static byte[] Png(int w, int h, byte[] rgba) {
+                  var raw = new MemoryStream();
+                  for (int y = 0; y < h; y++) { raw.WriteByte(0); raw.Write(rgba, y * w * 4, w * 4); }
+                  byte[] r = raw.ToArray();
+                  var z = new MemoryStream();
+                  z.WriteByte(0x78); z.WriteByte(0x01);
+                  int off = 0;
+                  while (off < r.Length) {
+                      int n = Math.Min(65535, r.Length - off);
+                      z.WriteByte((byte)(off + n == r.Length ? 1 : 0));
+                      z.WriteByte((byte)n); z.WriteByte((byte)(n >> 8));
+                      z.WriteByte((byte)(~n)); z.WriteByte((byte)(~n >> 8));
+                      z.Write(r, off, n);
+                      off += n;
+                  }
+                  uint a = 1, b = 0;
+                  foreach (byte x in r) { a = (a + x) % 65521; b = (b + a) % 65521; }
+                  Be(z, (b << 16) | a);
+                  var ihdr = new MemoryStream();
+                  Be(ihdr, (uint)w); Be(ihdr, (uint)h);
+                  ihdr.Write(new byte[] { 8, 6, 0, 0, 0 }, 0, 5);
+                  var s = new MemoryStream();
+                  s.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, 0, 8);
+                  Chunk(s, "IHDR", ihdr.ToArray());
+                  Chunk(s, "IDAT", z.ToArray());
+                  Chunk(s, "IEND", new byte[0]);
+                  return s.ToArray();
+              }
+
+              // A packed 24-bit CF_DIB, rows bottom-up and padded, of w x h BGR pixels (rows top-down).
+              public static byte[] Dib24(int w, int h, byte[] bgr) {
+                  int stride = (w * 3 + 3) & ~3;
+                  byte[] d = new byte[40 + stride * h];
+                  BitConverter.GetBytes(40).CopyTo(d, 0);
+                  BitConverter.GetBytes(w).CopyTo(d, 4);
+                  BitConverter.GetBytes(h).CopyTo(d, 8);
+                  BitConverter.GetBytes((short)1).CopyTo(d, 12);
+                  BitConverter.GetBytes((short)24).CopyTo(d, 14);
+                  BitConverter.GetBytes(stride * h).CopyTo(d, 20);
+                  for (int y = 0; y < h; y++) Buffer.BlockCopy(bgr, y * w * 3, d, 40 + (h - 1 - y) * stride, w * 3);
+                  return d;
+              }
+
+              // "" when a CF_DIBV5 holds exactly these RGBA pixels, else what differs (never a pixel value).
+              public static string CheckV5(byte[] v, int w, int h, byte[] rgba) {
+                  if (v == null || v.Length < 124) return "no bitmap";
+                  int size = BitConverter.ToInt32(v, 0), vw = BitConverter.ToInt32(v, 4), vh = BitConverter.ToInt32(v, 8);
+                  int bpp = BitConverter.ToInt16(v, 14), comp = BitConverter.ToInt32(v, 16);
+                  if (size != 124 || vw != w || Math.Abs(vh) != h || bpp != 32 || comp != 3)
+                      return "header " + size + ", " + vw + " x " + vh + ", " + bpp + " bpp, compression " + comp;
+                  if (BitConverter.ToUInt32(v, 52) != 0xFF000000u) return "no alpha mask";
+                  if (v.Length < 124 + w * h * 4) return "short bitmap (" + v.Length + " bytes)";
+                  int bad = 0;
+                  for (int y = 0; y < h; y++) {
+                      int row = vh > 0 ? h - 1 - y : y;
+                      for (int x = 0; x < w; x++) {
+                          int s = 124 + (row * w + x) * 4, d = (y * w + x) * 4;
+                          if (v[s] != rgba[d + 2] || v[s + 1] != rgba[d + 1] || v[s + 2] != rgba[d] || v[s + 3] != rgba[d + 3]) bad++;
+                      }
+                  }
+                  return bad == 0 ? "" : bad + " of " + (w * h) + " pixels differ";
+              }
+          }
+          '@
+
+          function Read-Shared([string]$path) {
+            if (-not (Test-Path -LiteralPath $path)) { return '' }
+            try {
+              $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+              $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+              try { return [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)).ReadToEnd() }
+              finally { $fs.Dispose() }
+            } catch { return '' }
+          }
+          function Hide([string]$text) { [regex]::Replace($text, '\bhs1\.\S+', 'hs1.<masked by the test>') }
+          function Sha([byte[]]$b) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() }
+          function Mark { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
+          function New-Text([string]$mark) {
+            $rand = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(2400))
+            "$mark first line`r`nsecond line " + [char]0xE9 + ' ' + [char]::ConvertFromUtf32(0x1F600) + "`r`n$rand`r`nlast line"
+          }
+          function Count-Lines([string]$path, [string]$pattern) {
+            @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -match $pattern }).Count
+          }
+          function Wait-Log([string]$path, [string]$pattern, [int]$count, [int]$limitMs) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $limitMs) {
+              if ((Count-Lines $path $pattern) -ge $count) { return $true }
+              Start-Sleep -Milliseconds 20
+            }
+            return ((Count-Lines $path $pattern) -ge $count)
+          }
+          # Waits for the client to record transfer n, and checks its line
+          # (n, kind, size and sha256: no content).
+          function Wait-Sink([int]$n, [string]$want, [string]$what, [Diagnostics.Stopwatch]$sw) {
+            $lines = @()
+            for ($i = 0; $i -lt 750 -and $lines.Count -eq 0; $i++) {
+              $lines = @(((Read-Shared $received) -split "`n") | Where-Object { $_ -match "^$n " })
+              if ($lines.Count -eq 0) { Start-Sleep -Milliseconds 20 }
+            }
+            $ms = $sw.ElapsedMilliseconds
+            if ($lines.Count -eq 0) { $fail.Add("${what}: the client recorded no transfer $n within 15 s"); return }
+            $line = $lines[0].Trim()
+            if ($lines.Count -ne 1 -or $line -notmatch $want) { $fail.Add("${what}: the client recorded '$($lines -join ' | ')', expected '$want'") }
+            Write-Host "${what}: at the client after $ms ms, recorded as '$line'"
+          }
+
+          $fail = [Collections.Generic.List[string]]::new()
+          $marks = [Collections.Generic.List[string]]::new()
+          $procs = [Collections.Generic.List[Diagnostics.Process]]::new()
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $root = (Get-Location).Path
+          $bin = Join-Path $root 'target\release'
+          $work = Join-Path $env:RUNNER_TEMP 'clip-pc'
+          $seam = Join-Path $work 'client'
+          New-Item -ItemType Directory -Force -Path $seam | Out-Null
+          $hostOut = Join-Path $work 'host.out'
+          $hostErr = Join-Path $work 'host.err'
+          $cliOut = Join-Path $work 'client.out'
+          $cliErr = Join-Path $work 'client.err'
+          $pairOut = Join-Path $work 'pair.out'
+          $pairErr = Join-Path $work 'pair.err'
+          $received = Join-Path $seam 'received'
+          $fmtPng = [Clip]::RegisterClipboardFormatW('PNG')
+          $private = @(
+            @('ExcludeClipboardContentFromMonitorProcessing', [Clip]::RegisterClipboardFormatW('ExcludeClipboardContentFromMonitorProcessing')),
+            @('Clipboard Viewer Ignore', [Clip]::RegisterClipboardFormatW('Clipboard Viewer Ignore')),
+            @('CanIncludeInClipboardHistory=0', [Clip]::RegisterClipboardFormatW('CanIncludeInClipboardHistory')),
+            @('CanUploadToCloudClipboard=0', [Clip]::RegisterClipboardFormatW('CanUploadToCloudClipboard'))
+          )
+          $fmtCloud = [Clip]::RegisterClipboardFormatW('CanUploadToCloudClipboard')
+
+          try {
+            # The host uses this runner's own clipboard: it starts before the
+            # test seam's variable is set, and only the client gets it.
+            $hostArgs = "--file `"$root\testdata\testsrc_720p.h264`" --bitrate 32 --once --port 45815 --no-upnp --no-dht --config-dir `"$work\hostcfg`""
+            $procs.Add((Start-Process -FilePath "$bin\hyperspace-host.exe" -ArgumentList $hostArgs -WorkingDirectory $root `
+              -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr -NoNewWindow -PassThru))
+
+            # On the PC's clipboard before the session: never sent.
+            $m0 = Mark; $marks.Add($m0)
+            $pre = New-Text $m0
+            $r = [Clip]::SetOne(13, [Text.Encoding]::Unicode.GetBytes($pre + [char]0))
+            if ($r) { $fail.Add("setting the copy made before the session: $r") }
+            $preSha = Sha ([Text.Encoding]::UTF8.GetBytes($pre.Replace("`r`n", "`n")))
+
+            $pairFile = Join-Path $work 'hostcfg\pairing.txt'
+            for ($i = 0; $i -lt 100 -and -not ((Test-Path $pairFile) -and (Get-Item $pairFile).Length -gt 0); $i++) { Start-Sleep -Milliseconds 200 }
+            $pairing = (Get-Content -Raw $pairFile).Trim()
+            $pp = Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "pair `"$pairing`" --config-dir `"$work\clientcfg`"" `
+              -RedirectStandardOutput $pairOut -RedirectStandardError $pairErr -NoNewWindow -PassThru -Wait
+            $pairing = $null
+            if ($pp.ExitCode -ne 0) { throw 'the client could not pair' }
+
+            $env:HYPERSPACE_TEST_CLIPBOARD = $seam
+            $procs.Add((Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "127.0.0.1:45815 --config-dir `"$work\clientcfg`" --headless" `
+              -WorkingDirectory $root -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -NoNewWindow -PassThru))
+            Remove-Item Env:HYPERSPACE_TEST_CLIPBOARD
+            if (-not (Wait-Log $hostErr 'clipboard: on$' 1 30000)) { throw 'the host never said "clipboard: on"' }
+
+            # PC -> client: text (CRLF on the PC, LF at the client).
+            $m1 = Mark; $marks.Add($m1)
+            $t1 = New-Text $m1
+            $b1 = [Text.Encoding]::UTF8.GetBytes($t1.Replace("`r`n", "`n"))
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = [Clip]::SetOne(13, [Text.Encoding]::Unicode.GetBytes($t1 + [char]0))
+            if ($r) { $fail.Add("setting text: $r") }
+            Wait-Sink 1 ('^1 text ' + $b1.Length + ' ' + (Sha $b1) + '$') 'PC text copy' $sw
+
+            # PC -> client: an image as "PNG", sent as it is.
+            $rgba2 = [Security.Cryptography.RandomNumberGenerator]::GetBytes(200 * 150 * 4)
+            $png2 = [Clip]::Png(200, 150, $rgba2)
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = [Clip]::SetOne($fmtPng, $png2)
+            if ($r) { $fail.Add("setting a PNG: $r") }
+            Wait-Sink 2 ('^2 png ' + $png2.Length + ' ' + (Sha $png2) + '$') 'PC PNG copy' $sw
+
+            # PC -> client: a 24-bit bitmap only, converted to PNG by the host.
+            $dib3 = [Clip]::Dib24(63, 47, [Security.Cryptography.RandomNumberGenerator]::GetBytes(63 * 47 * 3))
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = [Clip]::SetOne(8, $dib3)
+            if ($r) { $fail.Add("setting a bitmap: $r") }
+            Wait-Sink 3 '^3 png [1-9][0-9]* [0-9a-f]{64}$' 'PC bitmap copy' $sw
+
+            # Copies an app marks private are not sent.
+            $k = 0
+            foreach ($p in $private) {
+              $k++
+              $mk = Mark; $marks.Add($mk)
+              $r = [Clip]::SetTwo(13, [Text.Encoding]::Unicode.GetBytes((New-Text $mk) + [char]0), $p[1], [byte[]]::new(4))
+              if ($r) { $fail.Add("setting a copy marked $($p[0]): $r") }
+              if (Wait-Log $hostErr 'clipboard: not sent: the app that made the copy marked it private$' $k 5000) {
+                Write-Host "PC copy marked $($p[0]): not sent"
+              } else {
+                $fail.Add("a copy marked $($p[0]): no ""marked it private"" line within 5 s")
+              }
+            }
+
+            # Client -> PC: text and an image with alpha, from the seam.
+            $m5 = Mark; $marks.Add($m5)
+            $t5 = (New-Text $m5).Replace("`r`n", "`n")
+            $rgba5 = [Security.Cryptography.RandomNumberGenerator]::GetBytes(90 * 70 * 4)
+            $png5 = [Clip]::Png(90, 70, $rgba5)
+            [IO.File]::WriteAllBytes((Join-Path $seam 'text'), [Text.Encoding]::UTF8.GetBytes($t5))
+            [IO.File]::WriteAllBytes((Join-Path $seam 'image.png'), $png5)
+            [IO.File]::WriteAllText((Join-Path $seam 'seq.tmp'), '1')
+            $wantText = Sha ([Text.Encoding]::UTF8.GetBytes($t5.Replace("`n", "`r`n")))
+            $seq0 = [Clip]::GetClipboardSequenceNumber()
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            Move-Item -Force (Join-Path $seam 'seq.tmp') (Join-Path $seam 'seq')
+            $gotText = ''
+            $changedMs = -1
+            while ($sw.ElapsedMilliseconds -lt 15000) {
+              if ([Clip]::GetClipboardSequenceNumber() -ne $seq0) {
+                if ($changedMs -lt 0) { $changedMs = $sw.ElapsedMilliseconds }
+                $b = [Clip]::Get(13)
+                if ($b) {
+                  $s = [Text.Encoding]::Unicode.GetString($b)
+                  $z = $s.IndexOf([char]0)
+                  if ($z -ge 0) { $s = $s.Substring(0, $z) }
+                  $gotText = Sha ([Text.Encoding]::UTF8.GetBytes($s))
+                  if ($gotText -eq $wantText) { break }
+                }
+              }
+              Start-Sleep -Milliseconds 20
+            }
+            Write-Host "client copy: on the PC's clipboard after $changedMs ms; text (CRLF) sha256 $gotText, expected $wantText"
+            if ($gotText -ne $wantText) { $fail.Add("client text: the PC's clipboard text does not match") }
+            $b = [Clip]::Get($fmtPng)
+            $gotPng = ''
+            if ($b -and $b.Length -ge $png5.Length) {
+              $c = [byte[]]::new($png5.Length)
+              [Array]::Copy($b, $c, $png5.Length)
+              $gotPng = Sha $c
+            }
+            Write-Host "client copy: ""PNG"" sha256 $gotPng, expected $(Sha $png5) ($($png5.Length) bytes)"
+            if ($gotPng -ne (Sha $png5)) { $fail.Add('client image: the PC''s "PNG" does not match') }
+            $v5 = [Clip]::CheckV5([Clip]::Get(17), 90, 70, $rgba5)
+            if ($v5) { $fail.Add("client image: the PC's bitmap: $v5") } else { Write-Host 'client copy: the PC''s bitmap (CF_DIBV5) holds the same 90 x 70 pixels' }
+            $cloud = [Clip]::Get($fmtCloud)
+            if ($cloud -and $cloud.Length -ge 4 -and [BitConverter]::ToUInt32($cloud, 0) -eq 0) {
+              Write-Host 'client copy: marked CanUploadToCloudClipboard=0 on the PC'
+            } else {
+              $fail.Add('client copy: not marked CanUploadToCloudClipboard=0 on the PC')
+            }
+
+            # Nothing echoes back: the host's own write is not sent, and the
+            # copy made before the session never was.
+            Start-Sleep -Milliseconds 1500
+            $sent = Count-Lines $hostErr 'clipboard: sent '
+            $ns = @(((Read-Shared $received) -split "`n") | Where-Object { $_ -match '^\d+ ' } | ForEach-Object { ($_ -split ' ')[0] } | Sort-Object -Unique)
+            Write-Host "host: $sent copies sent; client: transfers $($ns -join ', ') recorded"
+            if ($sent -ne 3 -or ($ns -join ',') -ne '1,2,3') { $fail.Add("expected exactly 3 copies from the PC, got $sent sent and transfers $($ns -join ', ')") }
+            if ((Read-Shared $received).Contains($preSha)) { $fail.Add('the copy made before the session was sent') }
+            if ((Count-Lines $hostErr 'clipboard: received ') -ne 1) { $fail.Add('the host did not receive exactly one copy') }
+          } catch {
+            $fail.Add((Hide "the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"))
+          } finally {
+            foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+            Start-Sleep -Milliseconds 500
+          }
+
+          # No log shows any copy's marker. Lines that would are not printed.
+          foreach ($f in @($hostOut, $hostErr, $cliOut, $cliErr, $pairOut, $pairErr, $received)) {
+            $t = Read-Shared $f
+            foreach ($m in $marks) { if ($t.Contains($m)) { $fail.Add("$(Split-Path -Leaf $f) shows a copy's marker") } }
+          }
+          foreach ($f in @($hostErr, $hostOut, $cliErr, $cliOut, $pairOut, $pairErr)) {
+            Write-Host "--- $(Split-Path -Leaf $f)"
+            foreach ($l in ((Read-Shared $f) -split "`r?`n")) {
+              if (-not $l) { continue }
+              $hit = $false
+              foreach ($m in $marks) { if ($l.Contains($m)) { $hit = $true } }
+              if ($hit) { Write-Host '<line not printed: it shows a copy marker>' } else { Write-Host (Hide $l) }
+            }
+          }
+          Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
+          if ($fail.Count -gt 0) {
+            Write-Host 'FAILED:'
+            foreach ($f in $fail) { Write-Host "  $f" }
+            exit 1
+          }
+          Write-Host 'clipboard over the PC clipboard: OK'
+          exit 0
       - name: Find the host through the public lookup network (live internet)
         # Depends on the public BitTorrent DHT being reachable from the runner.
         continue-on-error: true
