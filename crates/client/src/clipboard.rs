@@ -17,9 +17,21 @@ pub fn setting(no_clipboard: bool) -> Setting {
     }
 }
 
-/// The system clipboard. None is wired in yet, so every session says
-/// "clipboard: not available" and its HELLO leaves the clipboard bit clear.
-/// The Mac's pasteboard plugs in here.
+/// The system clipboard: the Mac's pasteboard when the window client set it
+/// up. Without it (the headless client, or another system) every session
+/// says "clipboard: not available" and its HELLO leaves the clipboard bit
+/// clear.
+#[cfg(target_os = "macos")]
+fn system() -> Setting {
+    match crate::mac::clipboard() {
+        Some(pasteboard) => Setting::On(pasteboard),
+        None => Setting::Unavailable,
+    }
+}
+
+/// No system clipboard here: every session says "clipboard: not available"
+/// and its HELLO leaves the clipboard bit clear.
+#[cfg(not(target_os = "macos"))]
 fn system() -> Setting {
     Setting::Unavailable
 }

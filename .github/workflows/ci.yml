@@ -231,3 +231,150 @@ jobs:
           name: macos-client-screenshots
           path: shot-*.png
           if-no-files-found: ignore
+      - name: Pasteboard both ways over loopback
+        # The window client shares the Mac's own pasteboard (read at once
+        # when the clipboard comes on, then every 200 ms, by a test hook)
+        # with a host on the file seam. Everything copied is made here at
+        # run time and checked by size and sha256 only: no log holds it.
+        timeout-minutes: 4
+        run: |
+          W=$(mktemp -d "$RUNNER_TEMP/pb.XXXXXX")
+          HC=$W/host
+          mkdir -p "$HC"
+          MARK=pbmark$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          CLIENT_PID=
+          HOST_PID=
+          finish() {
+            rc=$?
+            if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
+            if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
+            echo "--- client log"; cat "$W/client.log" 2>/dev/null || true
+            echo "--- host log"; cat "$W/host.log" 2>/dev/null || true
+            echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; cat "$HC/received" 2>/dev/null || true
+            echo "step time: $SECONDS s"
+            exit $rc
+          }
+          trap finish EXIT
+          die() { echo "FAIL: $*"; exit 1; }
+          sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          size() { wc -c <"$1" | tr -d ' '; }
+          until_line() { # secs file ERE: until a line of the file matches
+            for _ in $(seq $(($1 * 10))); do grep -qE -- "$3" "$2" 2>/dev/null && return 0; sleep 0.1; done
+            return 1
+          }
+          until_rec() { # secs line: until the host's sink holds exactly that line
+            for _ in $(seq $(($1 * 10))); do grep -qxF -- "$2" "$HC/received" 2>/dev/null && return 0; sleep 0.1; done
+            return 1
+          }
+          want() { echo "$1 $2 $(size "$3") $(sha "$3")"; } # n kind file: the sink's line for that copy
+          mk_text() { # file bytes: the marker, a space, then random base64, that many bytes in all
+            head -c "$2" /dev/urandom | base64 | tr -d '\n' >"$1.b64"
+            printf '%s ' "$MARK" >"$1"
+            head -c $(($2 - ${#MARK} - 1)) "$1.b64" >>"$1"
+          }
+          cat >"$W/png.py" <<'PY'
+          import os, struct, sys, zlib
+          path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          raw = b"".join(b"\0" + os.urandom(3 * w) for _ in range(h))
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+          with open(path, "wb") as f:
+              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+          PY
+          cat >"$W/set.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var pb = $.NSPasteboard.generalPasteboard;
+            pb.clearContents;
+            var data = $.NSData.dataWithContentsOfFile(argv[0]);
+            return pb.setDataForType(data, argv[1]) ? "set" : "refused";
+          }
+          JS
+          cat >"$W/get.js" <<'JS'
+          ObjC.import("AppKit");
+          function run(argv) {
+            var data = $.NSPasteboard.generalPasteboard.dataForType(argv[1]);
+            if (!data || data.isNil()) return "none";
+            return data.writeToFileAtomically(argv[0], true) ? "saved" : "failed";
+          }
+          JS
+          pb_set() { # file type
+            [ "$(osascript -l JavaScript "$W/set.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
+          }
+
+          # A copy made before the session: sent once, when the clipboard comes on.
+          mk_text "$W/t0.txt" 3000
+          pbcopy <"$W/t0.txt"
+          HYPERSPACE_TEST_CLIPBOARD=$HC target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45816 --no-upnp --no-dht --config-dir "$W/hostcfg" >"$W/host.log" 2>&1 &
+          HOST_PID=$!
+          for i in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
+          target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >/dev/null
+          HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45816 --config-dir "$W/cc" >"$W/client.log" 2>&1 &
+          CLIENT_PID=$!
+          until_line 20 "$W/host.log" "clipboard: on$" || die "the host's clipboard did not come on"
+          until_line 5 "$W/client.log" "clipboard: on$" || die "the client's clipboard did not come on"
+          until_rec 20 "$(want 1 text "$W/t0.txt")" || die "the copy made before the session did not reach the host"
+
+          # Mac to host: a PNG, a TIFF (sent as PNG), then 64 KiB of text.
+          python3 "$W/png.py" "$W/a.png" 64 48
+          pb_set "$W/a.png" public.png
+          until_rec 20 "$(want 2 png "$W/a.png")" || die "the PNG copy did not reach the host"
+          python3 "$W/png.py" "$W/b.png" 40 30
+          sips -s format tiff "$W/b.png" --out "$W/b.tiff" >/dev/null
+          pb_set "$W/b.tiff" public.tiff
+          until_line 20 "$HC/received" "^3 png [1-9][0-9]* [0-9a-f]{64}$" || die "the TIFF copy did not reach the host as a PNG"
+          mk_text "$W/t64.txt" 65536
+          pbcopy <"$W/t64.txt"
+          until_rec 20 "$(want 4 text "$W/t64.txt")" || die "the 64 KiB text did not reach the host"
+          SINK_MS=$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns // 1000000)' "$HC/received")
+          READ_MS=$(grep -E "clipboard: test read text \(65536 bytes\) at [0-9]+ ms$" "$W/client.log" | tail -n 1 | sed -E 's/.* at ([0-9]+) ms$/\1/' || true)
+          [ -n "$READ_MS" ] || die "no test read line for the 64 KiB text"
+
+          # Host to Mac: text and an image together.
+          mk_text "$W/h.txt" 2000
+          python3 "$W/png.py" "$W/h.png" 40 30
+          cp "$W/h.txt" "$HC/text"
+          cp "$W/h.png" "$HC/image.png"
+          echo 1 >"$HC/seq.tmp"
+          mv "$HC/seq.tmp" "$HC/seq"
+          HT=$(sha "$W/h.txt")
+          HP=$(sha "$W/h.png")
+          got=
+          for _ in $(seq 200); do
+            if [ "$(pbpaste | shasum -a 256 | cut -d' ' -f1)" = "$HT" ] \
+              && [ "$(osascript -l JavaScript "$W/get.js" "$W/got.png" public.png)" = saved ] \
+              && [ "$(sha "$W/got.png")" = "$HP" ]; then
+              got=1
+              break
+            fi
+            sleep 0.1
+          done
+          [ -n "$got" ] || die "the host's text and image did not both reach the Mac's pasteboard"
+
+          # No echo, nothing sent twice: a second of hook reads changes nothing.
+          sleep 1.5
+          n=$(cut -d' ' -f1 "$HC/received" | sort -u | wc -l | tr -d ' ')
+          [ "$n" = 4 ] || die "the host recorded $n transfers from the Mac, not 4"
+          [ "$(grep -c " $(sha "$W/t0.txt")$" "$HC/received")" = 1 ] || die "the copy made before the session went more than once"
+          [ "$(grep -c "clipboard: sent " "$W/client.log")" = 4 ] || die "the client did not send exactly 4 copies"
+          [ "$(grep -c "clipboard: received " "$W/client.log")" = 1 ] || die "the client did not receive exactly 1 copy"
+          [ "$(grep -c "clipboard: sent " "$W/host.log")" = 1 ] || die "the host did not send exactly 1 copy"
+          [ "$(grep -c "clipboard: received " "$W/host.log")" = 4 ] || die "the host did not receive exactly 4 copies"
+
+          kill -INT "$CLIENT_PID"
+          for _ in $(seq 100); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
+          if kill -0 "$CLIENT_PID" 2>/dev/null; then die "the client was still running 10 s after Ctrl+C"; fi
+          RC=0
+          wait "$CLIENT_PID" || RC=$?
+          CLIENT_PID=
+          [ "$RC" = 0 ] || [ "$RC" = 130 ] || die "the client exited with $RC after Ctrl+C"
+          for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
+          [ "$(cat "$W/client.log" "$W/host.log" | grep -c "$MARK" || true)" = 0 ] || die "a log holds copied text"
+
+          echo "Mac to host (made here; the sink's lines are below):"
+          shasum -a 256 "$W/t0.txt" "$W/a.png" "$W/b.tiff" "$W/t64.txt"
+          echo "host to Mac (made here, then read back from the pasteboard):"
+          shasum -a 256 "$W/h.txt" "$W/h.png" "$W/got.png"
+          echo "pbpaste: $(pbpaste | shasum -a 256 | cut -d' ' -f1)"
+          echo "64 KiB text, from the pasteboard read to the host's sink: $((SINK_MS - READ_MS)) ms"
