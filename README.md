@@ -276,8 +276,8 @@ same port: there is nothing to set up.
   text.
 - **Files** are never sent. When the app that copies files also puts text or
   an image on the clipboard, that goes: the Finder puts the file names as
-  text. From the Mac only that text goes, not an image. The host's log says
-  once per session that copied files are not shared.
+  text. From the Mac only that text goes, not an image. When files are
+  copied on the PC, the host's log says so once per session.
 - **Over a limit:** a text or an image over its limit is not sent, the rest
   of the same copy still is, and the log of the side that copied says which
   part was left out (`clipboard: not sent: ... is over the ... MiB limit`).
@@ -296,7 +296,8 @@ same port: there is nothing to set up.
   back. A copy cut off by the end of a session goes again in the next one, if
   the clipboard still holds it.
 - **On the PC,** a copy from the Mac is set as text, and an image both as
-  PNG and as a bitmap. It is marked so that Windows does not upload it to
+  PNG and as a bitmap (PNG only for a very large image, or when the PC
+  cannot convert it). It is marked so that Windows does not upload it to
   cloud clipboard sync, but it still shows in the PC's clipboard history
   (`Win+V`).
 - **Pasting on the PC:** `Command` is the Windows key by default, so `Cmd+V`
@@ -445,8 +446,9 @@ after the client window comes to the front with a new copy waits up to
 50 ms, so that the copy goes out first, and a paste on the PC can wait up to
 1 s for a copy still on its way (see [Copy and paste](#copy-and-paste)).
 
-When nothing on screen changes, nothing is sent, except a copy made on either
-side. The pipeline only runs while a client is connected.
+When nothing on screen changes, little is sent: mostly small status and ping
+packets, a few a second each way, and any copy made on either side. The
+pipeline only runs while a client is connected.
 
 ## Limitations
 
@@ -513,7 +515,7 @@ side. The pipeline only runs while a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.3.3 should connect to each other, but this has not
+  versions 0.3.0 to 0.4.0 should connect to each other, but this has not
   been tried with older binaries. Updating both brings every fix; the notice
   of refused mouse and keyboard needs both at 0.3.2 or later, and clipboard
   sharing needs both at 0.4.0 or later (with an older side the clipboard is
