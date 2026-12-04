@@ -552,6 +552,41 @@ impl Stats {
     }
 }
 
+/// Test hook, set by the end-to-end test only: once the first chunk of the
+/// process's first copy has gone out, the client presses Ctrl+V and then
+/// taps Shift, as someone pasting on the PC straight after copying here
+/// would. The host holds that paste until the copy is in, or says why not.
+const TEST_PASTE_ENV: &str = "HYPERSPACE_TEST_PASTE";
+static TEST_PASTE_SENT: AtomicBool = AtomicBool::new(false);
+/// The keys the hook sends (set 1 scancodes): Ctrl down, V down and up,
+/// Ctrl up, then Shift down and up, which the paste must not overtake.
+const TEST_PASTE_KEYS: [InputEvent; 6] = [
+    InputEvent::Key { scancode: 0x1d, down: true },
+    InputEvent::Key { scancode: 0x2f, down: true },
+    InputEvent::Key { scancode: 0x2f, down: false },
+    InputEvent::Key { scancode: 0x1d, down: false },
+    InputEvent::Key { scancode: 0x2a, down: true },
+    InputEvent::Key { scancode: 0x2a, down: false },
+];
+
+/// Whether this session still has the test paste to send.
+fn test_paste_armed() -> bool {
+    !TEST_PASTE_SENT.load(Ordering::Relaxed) && std::env::var_os(TEST_PASTE_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// Whether the plain packet `p` is a copy's first chunk.
+fn first_chunk(p: &[u8]) -> bool {
+    matches!(wire::parse(p), Some(Packet::Clip(c)) if c.index == 0)
+}
+
+/// Sends the test paste, once per process.
+fn test_paste(input: &InputTx) {
+    if !TEST_PASTE_SENT.swap(true, Ordering::Relaxed) {
+        log!("test: Ctrl+V sent after the first chunk of a copy");
+        input.send_all(&TEST_PASTE_KEYS);
+    }
+}
+
 /// The client log line for a change in `Handler::input_blocked`.
 pub fn input_blocked_line(blocked: bool) -> &'static str {
     if blocked {
@@ -799,6 +834,7 @@ fn receive_loop(
         }
     };
     let mut next_clip_tick = start + IDLE_WAIT_US;
+    let mut paste_armed = share.is_some() && test_paste_armed();
 
     // Per-interval stats.
     let mut st_start = start;
@@ -902,7 +938,15 @@ fn receive_loop(
                     }
                     Some(Packet::ClipAck(a)) => {
                         if let Some(share) = share.as_mut() {
-                            share.on_ack(&a, now_us(), &mut |p: &[u8]| link.send(p));
+                            let mut first = false;
+                            share.on_ack(&a, now_us(), &mut |p: &[u8]| {
+                                first |= paste_armed && first_chunk(p);
+                                link.send(p)
+                            });
+                            if first {
+                                paste_armed = false;
+                                test_paste(input);
+                            }
                         }
                     }
                     Some(Packet::Bye(reason)) => break Exit::Host(reason),
@@ -938,11 +982,19 @@ fn receive_loop(
             }
         });
         if let Some(share) = share.as_mut() {
-            let mut send = |p: &[u8]| link.send(p);
+            let mut first = false;
+            let mut send = |p: &[u8]| {
+                first |= paste_armed && first_chunk(p);
+                link.send(p)
+            };
             share.poll(now, &mut send);
             if now >= next_clip_tick {
                 next_clip_tick = now + IDLE_WAIT_US;
                 share.tick(&mut send);
+            }
+            if first {
+                paste_armed = false;
+                test_paste(input);
             }
         }
 
@@ -1141,6 +1193,26 @@ pub fn run_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_paste_follows_a_copys_first_chunk_and_is_a_ctrl_v_then_shift() {
+        let data = [0u8; 16];
+        let c = wire::ClipChunk { id: 1, index: 0, total: 32, chunk_size: 16, data: &data };
+        let mut v = Vec::new();
+        wire::clip(&mut v, &c);
+        assert!(first_chunk(&v));
+        wire::clip(&mut v, &wire::ClipChunk { index: 1, ..c });
+        assert!(!first_chunk(&v));
+        let ack = wire::ClipAck { id: 1, cum: 0, latest: 0, bits: 0, refused: false };
+        assert!(!first_chunk(&wire::clip_ack(&ack)));
+        assert!(!first_chunk(&[]));
+        // Ctrl+V pressed and let go, then Shift: every key down comes up.
+        let key = |sc: u16, down: bool| InputEvent::Key { scancode: sc, down };
+        assert_eq!(
+            TEST_PASTE_KEYS,
+            [key(0x1d, true), key(0x2f, true), key(0x2f, false), key(0x1d, false), key(0x2a, true), key(0x2a, false)]
+        );
+    }
 
     #[test]
     fn a_blocking_tunnel_points_to_the_relay_when_none_is_set() {

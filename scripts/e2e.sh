@@ -738,8 +738,10 @@ end_case relay-k "$LOGS/relay-k1.client.log" "$LOGS/relay-k2.client.log" "$LOGS/
 # ---- Clipboard: copies generated here go through the test seam
 # (HYPERSPACE_TEST_CLIPBOARD) on both sides, and are compared by size and
 # sha256 only. Each text starts with a random marker that no log may show.
-# The hosts take --bitrate 32: their clipboard keeps a quarter of the video's
-# pace, 8 Mbit/s (a --file host has no bitrate of its own).
+# Both sides pace their clipboard at a fixed 8 Mbit/s (the hosts keep
+# --bitrate 32 from when it followed the video's pace). The hosts log each
+# input event they take (HYPERSPACE_LOG_INPUT), and a client run with
+# CLIP_PASTE=1 sends Ctrl+V after its copy's first chunk (HYPERSPACE_TEST_PASTE).
 CLIP_T0=$SECONDS
 CLIP_MARK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 clip_decimal() { # [od-args] [file]: bytes (stdin without a file) as a derived Debug shows them: "1, 22, 255"
@@ -827,7 +829,7 @@ clip_host() { # name port ready-ERE host-args...: a host sharing the seam in $LO
   local name=$1 port=$2 ready=$3
   shift 3
   mkdir -p "$LOGS/$name-host"
-  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-host" "$BIN/hyperspace-host" --file testdata/testsrc_720p.h264 --port "$port" \
+  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-host" HYPERSPACE_LOG_INPUT=1 "$BIN/hyperspace-host" --file testdata/testsrc_720p.h264 --port "$port" \
     --no-upnp --no-dht --bitrate 32 "$@" >"$LOGS/$name.host.log" 2>&1 &
   HOST_PID=$!
   clip_until 10 "$LOGS/$name.host.log" "$ready" || ERRS+="  $name.host.log: no \"$ready\" within 10 s"$'\n'
@@ -849,7 +851,8 @@ clip_client() { # name client-args...: a headless client sharing the seam in $LO
   local name=$1
   shift
   mkdir -p "$LOGS/$name-client"
-  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-client" "$BIN/hyperspace-client" --headless "$@" >"$LOGS/$name.client.log" 2>&1 &
+  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-client" HYPERSPACE_TEST_PASTE="${CLIP_PASTE:-}" \
+    "$BIN/hyperspace-client" --headless "$@" >"$LOGS/$name.client.log" 2>&1 &
   CLIENT_PID=$!
 }
 clip_stop() { # Ctrl+C to the client itself (nothing in between passes it on twice); its exit code lands in RC
@@ -989,6 +992,58 @@ reject "$LOGS/$N.client.log" "clipboard: [0-9]+ sent" "the session's clipboard t
 [ ! -e "$LOGS/$N-host/received" ] || ERRS+="  $N-host: the host recorded a copy"$'\n'
 [ ! -e "$LOGS/$N-client/received" ] || ERRS+="  $N-client: the client recorded a copy"$'\n'
 grep -h "clipboard: " "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
+stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"
+
+# A paste on the PC while a copy from the client comes in: the client
+# presses Ctrl+V right after its copy's first chunk, then taps Shift.
+CLIP_KEY='input: Key \{ scancode: '
+echo "=== clip-paste-held (Ctrl+V during a 128 KiB copy: held until the copy is in, then every key lands, in order)"
+T=$SECONDS
+N=clip-paste-held
+clip_direct_host $N 45991
+CLIP_PASTE=1
+clip_session $N 1024 0 0 131072 30 127.0.0.1:45991 --config-dir "$LOGS/cc-$N"
+CLIP_PASTE=
+cs=$(clip_says 0 131072)
+expect "$LOGS/$N.client.log" "test: Ctrl\+V sent after the first chunk of a copy$" "the test paste"
+# Ctrl lands at once; V and every key after it wait for the copy.
+in_order "$LOGS/$N.host.log" "the paste held until the copy was in" \
+  "${CLIP_KEY}29, down: true \}$" \
+  "clipboard: received $cs$" \
+  "${CLIP_KEY}47, down: true \}$" \
+  "${CLIP_KEY}47, down: false \}$" \
+  "${CLIP_KEY}29, down: false \}$" \
+  "${CLIP_KEY}42, down: true \}$" \
+  "${CLIP_KEY}42, down: false \}$" \
+  "clipboard: paste \(ctrl-v\) during a copy: held [0-9]+ ms \(the copy arrived, 5 input events\), [0-9]+ bytes left, estimated [0-9]+ ms$"
+[ "$(clip_count "$LOGS/$N.host.log" "$CLIP_KEY")" = 6 ] || ERRS+="  $N.host.log: not six keys, each landed once"$'\n'
+expect "$LOGS/$N.host.log" "session [0-9]+ ended .*, 6 input events, " "six input events on the end line"
+grep -h -E "clipboard: (paste|received)|test: Ctrl" "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
+stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"
+
+echo "=== clip-paste-not-held (Ctrl+V during a 2 MiB copy: it cannot be in within a second, so no key waits)"
+T=$SECONDS
+N=clip-paste-not-held
+clip_direct_host $N 45992
+CLIP_PASTE=1
+clip_session $N 1024 0 0 2097152 30 127.0.0.1:45992 --config-dir "$LOGS/cc-$N"
+CLIP_PASTE=
+cs=$(clip_says 0 2097152)
+expect "$LOGS/$N.client.log" "test: Ctrl\+V sent after the first chunk of a copy$" "the test paste"
+in_order "$LOGS/$N.host.log" "every key landed before the copy was in" \
+  "${CLIP_KEY}29, down: true \}$" \
+  "${CLIP_KEY}47, down: true \}$" \
+  "clipboard: paste \(ctrl-v\) during a copy: not held, [0-9]+ bytes left, estimated [0-9]{4,} ms$" \
+  "${CLIP_KEY}42, down: false \}$" \
+  "clipboard: received $cs$"
+[ "$(clip_count "$LOGS/$N.host.log" "$CLIP_KEY")" = 6 ] || ERRS+="  $N.host.log: not six keys, each landed once"$'\n'
+expect "$LOGS/$N.host.log" "session [0-9]+ ended .*, 6 input events, " "six input events on the end line"
+reject "$LOGS/$N.host.log" "clipboard: paste .*: held " "a held paste"
+grep -h -E "clipboard: (paste|received)|test: Ctrl" "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
 stop_pid $HOST_PID
 echo "$((SECONDS - T)) s"
 end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"
