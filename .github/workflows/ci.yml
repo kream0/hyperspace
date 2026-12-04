@@ -255,15 +255,45 @@ jobs:
           HC=$W/host
           mkdir -p "$HC"
           MARK=pbmark$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          dec() { # [od-args] [file]: bytes (stdin without a file) as a derived Debug shows them: "1, 22, 255"
+            od -An -v -tu1 "$@" | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? ", " : ""), $i }'
+          }
+          # What no log may show, searched for at the end and kept out of the logs
+          # printed: the marker as it is, as hex, and as a decimal list of its
+          # bytes (or UTF-16 units) and of its UTF-16 bytes, and from each image
+          # made here a 16-byte slice of its middle, as hex (either case) and as a
+          # decimal list. Kept in memory only, never printed.
+          LEAKS=("$MARK" "$(printf '%s' "$MARK" | od -An -v -tx1 | tr -d ' \n')" "$(printf '%s' "$MARK" | dec)" \
+            "$(printf '%s' "$MARK" | iconv -f UTF-8 -t UTF-16LE | dec)")
+          IMAGES=0
+          leak_image() { # file: adds its middle slice to the patterns
+            local n
+            n=$(wc -c <"$1" | tr -d ' ')
+            LEAKS+=("$(od -An -v -tx1 -j $((n / 2)) -N 16 "$1" | tr -d ' \n')")
+            LEAKS+=("$(dec -j $((n / 2)) -N 16 "$1")")
+            IMAGES=$((IMAGES + 1))
+          }
+          leak_args() { # LEAK_ARGS: -e and each pattern
+            LEAK_ARGS=()
+            for p in "${LEAKS[@]}"; do LEAK_ARGS+=(-e "$p"); done
+          }
+          shown() { # file: printed through the mask, with a line that shows a pattern withheld
+            [ -f "$1" ] || return 0
+            leak_args
+            LC_ALL=C sed -E "$PAIRING_MASK" "$1" >"$W/shown.txt" 2>/dev/null || { echo "<not printed: the mask did not run>"; return 0; }
+            hits=$(LC_ALL=C grep -niF "${LEAK_ARGS[@]}" -- "$W/shown.txt" | cut -d: -f1 | tr '\n' ' ' || true)
+            awk -v hits="$hits" 'BEGIN { n = split(hits, h, " "); for (i = 1; i <= n; i++) hit[h[i]] = 1 }
+              (FNR in hit) { print "<line not printed: it shows copied content>"; next } { print }' "$W/shown.txt" || true
+          }
           CLIENT_PID=
           HOST_PID=
           finish() {
             rc=$?
             if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
             if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
-            echo "--- client log"; LC_ALL=C sed -E "$PAIRING_MASK" "$W/client.log" 2>/dev/null || true
-            echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" "$W/host.log" 2>/dev/null || true
-            echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; cat "$HC/received" 2>/dev/null || true
+            echo "--- client log"; shown "$W/client.log" || true
+            echo "--- host log"; shown "$W/host.log" || true
+            echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; shown "$HC/received" || true
             echo "step time: $SECONDS s"
             exit $rc
           }
@@ -340,7 +370,7 @@ jobs:
           HOST_PID=$!
           for i in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
           target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >"$W/pair.log" 2>&1 \
-            || { LC_ALL=C sed -E "$PAIRING_MASK" "$W/pair.log"; die "pairing failed"; }
+            || { shown "$W/pair.log"; die "pairing failed"; }
           HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45816 --config-dir "$W/cc" >"$W/client.log" 2>&1 &
           CLIENT_PID=$!
           until_line 20 "$W/host.log" "clipboard: on$" || die "the host's clipboard did not come on"
@@ -349,10 +379,12 @@ jobs:
 
           # Mac to host: a PNG, a TIFF (sent as PNG), then 64 KiB of text.
           python3 "$W/png.py" "$W/a.png" 64 48
+          leak_image "$W/a.png"
           pb_set "$W/a.png" public.png
           until_rec 20 "$(want 2 png "$W/a.png")" || die "the PNG copy did not reach the host"
           python3 "$W/png.py" "$W/b.png" 40 30
           sips -s format tiff "$W/b.png" --out "$W/b.tiff" >/dev/null
+          leak_image "$W/b.tiff"
           pb_set "$W/b.tiff" public.tiff
           until_line 20 "$HC/received" "^3 png [1-9][0-9]* [0-9a-f]{64}$" || die "the TIFF copy did not reach the host as a PNG"
           mk_text "$W/t64.txt" 65536
@@ -376,6 +408,7 @@ jobs:
           # Host to Mac: text and an image together.
           mk_text "$W/h.txt" 2000
           python3 "$W/png.py" "$W/h.png" 40 30
+          leak_image "$W/h.png"
           cp "$W/h.txt" "$HC/text"
           cp "$W/h.png" "$HC/image.png"
           echo 1 >"$HC/seq.tmp"
@@ -416,11 +449,28 @@ jobs:
           CLIENT_PID=
           [ "$RC" = 0 ] || [ "$RC" = 130 ] || die "the client exited with $RC after Ctrl+C"
           for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
-          # Nothing copied in any log: the text's marker, as text or as
-          # decimal bytes, nor a PNG or TIFF as bytes, hex or base64.
-          for leak in "$MARK" "112, 98, 109, 97, 114, 107" "137, 80, 78, 71" "73, 73, 42, 0" "77, 77, 0, 42" 89504e47 89504E47 iVBORw0KGgo; do
-            if grep -qF -- "$leak" "$W/client.log" "$W/host.log"; then die "a log holds copied content"; fi
+          # Nothing copied in any log or in the sink's record: the patterns
+          # above (in either case), nor the marker's start as decimal bytes,
+          # nor a PNG's or a TIFF's start as bytes, hex or base64. The search
+          # proves something only with every pattern there and none empty,
+          # the marker in the copies, and a search that finds what it looks
+          # for. Only file names are printed, never a pattern.
+          leak_args
+          empty=0
+          for p in "${LEAKS[@]}"; do [ -n "$p" ] || empty=$((empty + 1)); done
+          if [ "$empty" != 0 ] || [ "${#LEAKS[@]}" != $((4 + 2 * IMAGES)) ] || [ "$IMAGES" != 3 ] \
+            || ! grep -qF -- "$MARK" "$W/t0.txt" || [ "$(printf '\001\026\377' | dec)" != "1, 22, 255" ] \
+            || ! printf 'x 0A1B y\n' | grep -qiF -e 0a1b; then
+            die "the leak search patterns are missing or empty, so the search proves nothing"
+          fi
+          for f in client.log host.log pair.log host/received; do
+            [ -f "$W/$f" ] || die "$f is missing"
+            if LC_ALL=C grep -qiF "${LEAK_ARGS[@]}" -- "$W/$f"; then die "$f shows copied content"; fi
+            for leak in "112, 98, 109, 97, 114, 107" "137, 80, 78, 71" "73, 73, 42, 0" "77, 77, 0, 42" 89504e47 89504E47 iVBORw0KGgo; do
+              if grep -qF -- "$leak" "$W/$f"; then die "$f shows copied content"; fi
+            done
           done
+          echo "no copied content in the logs or the sink's record: $((4 + 2 * IMAGES)) patterns ($IMAGES images)"
 
           echo "Mac to host (made here; the sink's lines are below):"
           shasum -a 256 "$W/t0.txt" "$W/a.png" "$W/b.tiff" "$W/t64.txt"
