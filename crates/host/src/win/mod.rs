@@ -2,6 +2,7 @@
 //! Foundation encoder -> sink.
 
 mod capture;
+pub mod clipboard;
 mod convert;
 mod encoder;
 pub mod input;
