@@ -653,6 +653,14 @@ fn tiff_to_png(tiff: &NSData) -> Result<Vec<u8>, Skip> {
 /// from it; the image's pixels again once decoded, before it is encoded;
 /// and the PNG's bytes, before they are copied.
 fn tiff_to_png_within(tiff: &NSData, max_data: usize, max_pixels: u64, max_png: usize) -> Result<Vec<u8>, Skip> {
+    let rep = tiff_rep(tiff, max_data, max_pixels)?;
+    rep_to_png(&rep, data_len(tiff), max_png)
+}
+
+/// The first half of [`tiff_to_png_within`]: the TIFF's checks, the image
+/// made from it, and its pixels checked again. Split from the encode only
+/// so that the timing test can time each half.
+fn tiff_rep(tiff: &NSData, max_data: usize, max_pixels: u64) -> Result<Retained<AnyObject>, Skip> {
     let n = data_len(tiff);
     if n > max_data {
         return Err(Skip::TiffData(n));
@@ -675,9 +683,16 @@ fn tiff_to_png_within(tiff: &NSData, max_data: usize, max_pixels: u64, max_png: 
         Some(bytes) if bytes <= max_pixels => {}
         _ => return Err(Skip::TiffPixels(n)),
     }
+    Ok(rep)
+}
+
+/// The second half of [`tiff_to_png_within`]: the image's PNG encode and
+/// the PNG's checks. `n` is the TIFF's length, for the errors.
+fn rep_to_png(rep: &AnyObject, n: usize, max_png: usize) -> Result<Vec<u8>, Skip> {
+    let failed = Skip::TiffFailed(n);
     let props = NSDictionary::<NSString, AnyObject>::new();
     let png: Option<Retained<NSData>> =
-        unsafe { msg_send![&*rep, representationUsingType: PNG_FILE_TYPE, properties: &*props] };
+        unsafe { msg_send![rep, representationUsingType: PNG_FILE_TYPE, properties: &*props] };
     let png = png.ok_or(failed)?;
     let len = data_len(&png);
     if len == 0 {
@@ -754,6 +769,7 @@ fn write_items(pb: &AnyObject, items: &[Item]) -> (isize, bool) {
 mod tests {
     use super::*;
     use crate::clipboard::tiff_header::tests::header;
+    use std::ffi::{c_int, c_long};
     use std::time::Instant;
 
     const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -1531,9 +1547,10 @@ mod tests {
         assert!(sh.lock().should_read(8));
     }
 
-    /// An uncompressed TIFF of 8-bit RGB and unassociated alpha,
-    /// little-endian, one strip.
-    fn tiff_rgba(w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
+    /// The bytes before the pixels of an uncompressed TIFF of 8-bit RGB and
+    /// unassociated alpha, little-endian, one strip, for `len` bytes of
+    /// pixels.
+    fn tiff_head(w: u16, h: u16, len: usize) -> Vec<u8> {
         let entries = 14u16;
         let bps = 8 + 2 + 12 * u32::from(entries) + 4;
         let (xres, yres) = (bps + 8, bps + 16);
@@ -1547,7 +1564,7 @@ mod tests {
             (273, 4, 1, pixels),
             (277, 3, 1, 4),
             (278, 3, 1, u32::from(h)),
-            (279, 4, 1, u32::try_from(rgba.len()).unwrap()),
+            (279, 4, 1, u32::try_from(len).unwrap()),
             (282, 5, 1, xres),
             (283, 5, 1, yres),
             (284, 3, 1, 1),
@@ -1573,64 +1590,180 @@ mod tests {
             v.extend_from_slice(&1u32.to_le_bytes());
         }
         assert_eq!(v.len() as u32, pixels);
-        v.extend_from_slice(rgba);
         v
     }
 
+    /// A [`tiff_head`] TIFF of noise (PNG's worst case) or one flat colour,
+    /// opaque, made in one buffer: no second copy of it is ever held.
+    fn made_tiff(w: u16, h: u16, noise: bool) -> Vec<u8> {
+        let len = usize::from(w) * usize::from(h) * 4;
+        let head = tiff_head(w, h, len);
+        let mut t = vec![0u8; head.len() + len];
+        t[..head.len()].copy_from_slice(&head);
+        let mut x = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        for p in t[head.len()..].chunks_exact_mut(4) {
+            if noise {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                p[..3].copy_from_slice(&x.to_le_bytes()[..3]);
+            } else {
+                p[..3].copy_from_slice(&[200, 120, 40]);
+            }
+            p[3] = 255;
+        }
+        t
+    }
+
+    /// Set in the copies of this test binary that the timing test starts:
+    /// the case that copy measures.
+    const TIMING_CASE: &str = "HYPERSPACE_TIFF_TIMING_CASE";
+    /// The 16-bit TIFF that the timing test's CI step writes, if it could.
+    const TIFF16: &str = "HYPERSPACE_TIFF16";
+    /// The start of every line the timing test prints.
+    const ROW: &str = "tiff timing: ";
+
+    extern "C" {
+        fn getrusage(who: c_int, usage: *mut c_long) -> c_int;
+    }
+
+    /// The process's peak resident size so far, from getrusage: in bytes
+    /// on macOS. struct rusage is two struct timeval (16 bytes each), then
+    /// 14 longs, ru_maxrss first: 18 longs in all.
+    fn peak_resident() -> i64 {
+        let mut r: [c_long; 18] = [0; 18];
+        let rc = unsafe { getrusage(0, r.as_mut_ptr()) };
+        assert_eq!(rc, 0, "getrusage failed");
+        r[4] as i64
+    }
+
     /// What a TIFF-only copy costs the main thread: tiff_to_png (the limits
-    /// in force) on TIFFs made here, noise (PNG's worst case) and flat, at
-    /// 8 to 32 million pixels, 4 bytes a pixel. Prints pixel counts, sizes
-    /// and times only. The pasteboard fetch is not timed. A measurement,
-    /// run by its own CI step.
+    /// in force) with its decode and its encode timed apart, on TIFFs made
+    /// here, noise (PNG's worst case) and flat, at 8 to 32 million pixels,
+    /// 4 bytes a pixel, then the 16-bit TIFF its CI step writes, if it
+    /// could. Each case runs in a fresh copy of this test binary, for a
+    /// clean peak of resident memory. Prints pixel counts, sizes, times and
+    /// memory only. The pasteboard fetch is not timed. A measurement, run
+    /// by its own CI step.
     #[test]
     #[ignore = "a measurement: its CI step runs it with --ignored --nocapture"]
     fn tiff_to_png_timing() {
-        let made = |w: u16, h: u16, noise: bool| -> Vec<u8> {
-            let mut px = vec![0u8; usize::from(w) * usize::from(h) * 4];
-            let mut x = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
-            for p in px.chunks_exact_mut(4) {
-                if noise {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    p[..3].copy_from_slice(&x.to_le_bytes()[..3]);
-                } else {
-                    p[..3].copy_from_slice(&[200, 120, 40]);
-                }
-                p[3] = 255;
-            }
-            tiff_rgba(w, h, &px)
-        };
-        let convert = |t: &[u8]| -> (u128, Result<usize, Skip>) {
-            autoreleasepool(|_| {
-                let data = NSData::with_bytes(t);
-                let start = Instant::now();
-                let r = tiff_to_png(&data).map(|p| p.len());
-                (start.elapsed().as_millis(), r)
-            })
-        };
-        // A small one first: the format loads, and the first row does not
-        // pay for loading the codecs.
-        let small = made(64, 48, true);
-        assert_eq!(tiff_header::size(&small), Some((64, 48)));
-        assert!(convert(&small).1.is_ok(), "a small RGBA TIFF made here was not made PNG");
-        println!("tiff timing: TIFFs made here, 8-bit RGBA, uncompressed, with the limits in force; two runs each");
+        if let Some(case) = std::env::var_os(TIMING_CASE) {
+            return timing_row(case.to_str().expect("a case"));
+        }
+        // The harness names a test by its path without the crate.
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let name = format!("{module}::tiff_to_png_timing");
+        let exe = std::env::current_exe().expect("this test binary's path cannot be read");
+        let mut cases = Vec::new();
         for (w, h) in [(4000u16, 2000u16), (4000, 4000), (6000, 4000), (8000, 4000)] {
-            for noise in [true, false] {
-                let t = made(w, h, noise);
-                let (ms1, r) = convert(&t);
-                let (ms2, _) = convert(&t);
-                let out = match r {
-                    Ok(n) => format!("PNG {n} bytes out"),
-                    Err(s) => format!("refused: {s}"),
-                };
-                let kind = if noise { "noise" } else { "flat" };
-                println!(
-                    "tiff timing: {} px, {kind}, {} bytes in: {out}; {ms1} ms, then {ms2} ms",
-                    u32::from(w) * u32::from(h),
-                    t.len()
-                );
+            for kind in ["noise", "flat"] {
+                cases.push(format!("{w} {h} {kind}"));
             }
         }
+        let made_here = cases.len();
+        if std::env::var_os(TIFF16).is_some() {
+            cases.push("16-bit".to_owned());
+        } else {
+            println!("{ROW}no 16-bit TIFF was given: no 16-bit row");
+        }
+        println!(
+            "{ROW}one fresh process a row; decode = the TIFF's checks and the image made from it; \
+             encode = the PNG made from that image and its checks; memory = the process's peak \
+             resident size so far, read before the decode, after it and after the encode"
+        );
+        for (i, case) in cases.iter().enumerate() {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+                .env(TIMING_CASE, case)
+                .output()
+                .expect("a copy of this test binary could not be started");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let rows: Vec<&str> = text.lines().filter(|l| l.starts_with(ROW)).collect();
+            for row in &rows {
+                println!("{row}");
+            }
+            if out.status.success() && rows.len() == 1 {
+                continue;
+            }
+            assert!(
+                i >= made_here,
+                "the copy for row {} ended with {} and {} rows:\n{}",
+                i + 1,
+                out.status,
+                rows.len(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            println!("{ROW}the copy for the 16-bit row ended with {} and {} rows", out.status, rows.len());
+        }
+    }
+
+    /// One row of [`tiff_to_png_timing`], in its own copy of this test
+    /// binary. `case` is "<width> <height> noise|flat", or "16-bit" for the
+    /// file its CI step wrote.
+    fn timing_row(case: &str) {
+        // A small one first: the codecs load before the row is measured.
+        autoreleasepool(|_| {
+            let small = made_tiff(64, 48, true);
+            assert_eq!(tiff_header::size(&small), Some((64, 48)));
+            let png = tiff_to_png(&NSData::with_bytes(&small));
+            assert!(png.is_ok(), "a small RGBA TIFF made here was not made PNG");
+        });
+        let (mut t, kind) = if case == "16-bit" {
+            let path = std::env::var_os(TIFF16).expect("no 16-bit TIFF was given");
+            (std::fs::read(path).expect("the 16-bit TIFF could not be read"), "16-bit TIFF")
+        } else {
+            let f: Vec<&str> = case.split(' ').collect();
+            let size = |s: &str| s.parse::<u16>().expect("a size");
+            let noise = match f[2] {
+                "noise" => true,
+                "flat" => false,
+                _ => panic!("a kind"),
+            };
+            (made_tiff(size(f[0]), size(f[1]), noise), if noise { "8-bit RGBA noise" } else { "8-bit RGBA flat" })
+        };
+        let px = tiff_header::size(&t).map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+        let len = t.len();
+        let before = peak_resident();
+        let (decode, mid, encode, after, out) = autoreleasepool(|_| {
+            // The bytes above, not a copy of them: a copy would set the peak
+            // before the conversion starts.
+            let ptr = t.as_mut_ptr().cast::<c_void>();
+            let cls = AnyClass::get(c"NSData").expect("NSData");
+            let data: Option<Retained<NSData>> =
+                unsafe { msg_send![cls, dataWithBytesNoCopy: ptr, length: len, freeWhenDone: false] };
+            let data = data.expect("the TIFF's bytes could not be wrapped");
+            let start = Instant::now();
+            let rep = tiff_rep(&data, TIFF_CAP, PIXELS_CAP);
+            let decode = start.elapsed().as_millis();
+            let mid = peak_resident();
+            let rep = match rep {
+                Ok(rep) => rep,
+                Err(s) => return (decode, mid, None, mid, format!("refused at the decode: {s}")),
+            };
+            let start = Instant::now();
+            let png = rep_to_png(&rep, len, PNG_CAP);
+            let encode = start.elapsed().as_millis();
+            let after = peak_resident();
+            let out = match png {
+                Ok(p) => format!("PNG {} bytes out", p.len()),
+                Err(s) => format!("refused at the encode: {s}"),
+            };
+            (decode, mid, Some(encode), after, out)
+        });
+        let encode = encode.map_or_else(|| "not run".to_owned(), |ms| format!("{ms} ms"));
+        // ru_maxrss counts the TIFF made above: under its bytes, the unit is
+        // not bytes.
+        let memory = if before >= len as i64 {
+            format!(
+                "peak resident {} MiB before, {} MiB after the decode, {} MiB after the encode",
+                before >> 20,
+                mid >> 20,
+                after >> 20
+            )
+        } else {
+            format!("peak resident in an unknown unit: {before} before, {mid} after the decode, {after} after the encode")
+        };
+        println!("{ROW}{px} px, {kind}, {len} bytes in; decode {decode} ms, encode {encode}; {out}; {memory}");
     }
 }

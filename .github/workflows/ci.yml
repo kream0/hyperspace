@@ -535,8 +535,56 @@ jobs:
           echo "64 KiB text, from the pasteboard read to the host's sink: $((SINK_MS - READ_MS)) ms"
       - name: TIFF to PNG timing (measurement only)
         # Times the client's TIFF to PNG conversion (AppKit's decode and PNG
-        # encode, with the limits in force) on TIFFs made at run time, noise
-        # and flat, 8 to 32 million pixels. Prints pixel counts, sizes and
-        # times only. Reuses the build of the cargo test step.
+        # encode, apart, with the limits in force), each case in a fresh
+        # process, with its peak resident memory: TIFFs made at run time,
+        # noise and flat, 8 to 32 million pixels, then one 16-bit TIFF of 32
+        # million pixels that sips writes from a PNG made here, if it can.
+        # Prints pixel counts, sizes, times and memory only. Reuses the build
+        # of the cargo test step.
         timeout-minutes: 10
-        run: cargo test --workspace --bins -- --ignored --exact mac::clip::tests::tiff_to_png_timing --nocapture
+        run: |
+          D=$(mktemp -d "$RUNNER_TEMP/t16.XXXXXX")
+          cat >"$D/png16.py" <<'PY'
+          import os, struct, sys, zlib
+          # A 16-bit RGB PNG made here: steps of colour from random base values.
+          path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          r0, g0, b0 = struct.unpack(">HHH", os.urandom(6))
+          row = bytearray(1 + 6 * w)
+          for x in range(w):
+              row[1 + 6 * x:3 + 6 * x] = struct.pack(">H", (r0 + (x // 64) * 517) & 0xFFFF)
+          row[5::6] = bytes([b0 >> 8]) * w
+          row[6::6] = bytes([b0 & 255]) * w
+          z = zlib.compressobj(1)
+          idat = bytearray()
+          for y in range(h):
+              g = (g0 + (y // 64) * 389) & 0xFFFF
+              row[3::6] = bytes([g >> 8]) * w
+              row[4::6] = bytes([g & 255]) * w
+              idat += z.compress(row)
+          idat += z.flush()
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+          ihdr = struct.pack(">IIBBBBB", w, h, 16, 2, 0, 0, 0)
+          with open(path, "wb") as f:
+              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", bytes(idat)) + chunk(b"IEND", b""))
+          PY
+          python3 "$D/png16.py" "$D/src16.png" 8000 4000
+          prop() { # key file: that property of the file, as sips reads it
+            local v
+            v=$(sips -g "$1" "$2" 2>/dev/null | awk -v k="$1:" '$1 == k { print $2 }') || true
+            echo "${v:-unknown}"
+          }
+          if sips -s format tiff -s formatOptions lzw "$D/src16.png" --out "$D/t16.tiff" >/dev/null 2>&1 && [ -s "$D/t16.tiff" ]; then
+            BITS=$(prop bitsPerSample "$D/t16.tiff")
+            echo "tiff timing: the 16-bit PNG made here, written as TIFF: $(wc -c <"$D/t16.tiff" | tr -d ' ') bytes," \
+              "$(prop pixelWidth "$D/t16.tiff") x $(prop pixelHeight "$D/t16.tiff") px," \
+              "$BITS bits per sample, $(prop samplesPerPixel "$D/t16.tiff") samples per pixel"
+            if [ "$BITS" = 16 ]; then
+              export HYPERSPACE_TIFF16="$D/t16.tiff"
+            else
+              echo "tiff timing: that TIFF is not 16 bits per sample: no 16-bit row"
+            fi
+          else
+            echo "tiff timing: the 16-bit PNG made here could not be written as TIFF: no 16-bit row"
+          fi
+          cargo test --workspace --bins -- --ignored --exact mac::clip::tests::tiff_to_png_timing --nocapture
