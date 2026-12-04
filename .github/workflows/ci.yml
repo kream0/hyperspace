@@ -700,10 +700,12 @@ jobs:
         # write. If settled() turned true before CloseClipboard, V would go
         # out at the host's next 2 ms poll, racing the write, so the check
         # catches that only sometimes; a green run shows only the real path.
-        # A larger copy is the wrong lever: its estimate goes over the 1 s
-        # hold limit, and then nothing is held. The text is compared by
-        # sha256 and never printed; only the logs' clipboard and test lines
-        # (type and size) are printed, through PAIRING_MASK.
+        # A larger copy is the wrong lever: past about 1 MB its estimate goes
+        # over the 1 s hold limit, and then nothing is held; a smaller
+        # increase risks the hold ending on its time limit when the copy
+        # arrives slower than estimated, which this step fails. The text is
+        # compared by sha256 and never printed; only the logs' clipboard and
+        # test lines (type and size) are printed, through PAIRING_MASK.
         shell: pwsh
         timeout-minutes: 5
         run: |
