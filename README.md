@@ -299,9 +299,8 @@ same port: there is nothing to set up.
   pointer moves), then reaches the PC all together. If the PNG comes out
   over 16 MiB, it is not sent, and the text of the same copy still goes, if
   there is any (all from the code; not yet tried on a Mac in use). In a test
-  on a macOS test machine, not a Mac in use, an image of about 32 million
-  pixels took under 3 seconds to convert; the picture kept coming meanwhile
-  and the session stayed up.
+  on a macOS test machine, not a Mac in use, the picture kept coming during
+  such a conversion and the session stayed up.
 - **Copies made before connecting:** what the PC's clipboard holds when a
   session starts is not sent (unless it is a copy the previous session cut
   off, see below). The Mac's is, as above: at the start of the session if
