@@ -159,6 +159,8 @@ jobs:
         # client shares files (HYPERSPACE_TEST_CLIPBOARD). Every copy is made
         # here at run time and compared by size and sha256 only: no copy is
         # printed, and no log may show the random markers the texts carry.
+        # Logs and failures are printed only through PAIRING_MASK, run by the
+        # sed the bash steps use; if it fails its check, nothing is printed.
         shell: pwsh
         timeout-minutes: 5
         run: |
@@ -360,7 +362,40 @@ jobs:
               finally { $fs.Dispose() }
             } catch { return '' }
           }
-          function Hide([string]$text) { [regex]::Replace($text, '\bhs1\.\S+', 'hs1.<masked by the test>') }
+          # The lines of $text after the workflow's PAIRING_MASK, or $null if
+          # sed did not run cleanly.
+          function Mask-Lines([string]$text) {
+            $tmpIn = (Join-Path $work 'mask-in.txt').Replace('\', '/')
+            [IO.File]::WriteAllText($tmpIn, $text, $utf8)
+            try {
+              $out = @(& $sed -E -f $maskPath $tmpIn 2>$null)
+              if ($LASTEXITCODE -ne 0) { return $null }
+              return ,$out
+            } catch {
+              return $null
+            } finally {
+              Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
+            }
+          }
+          # Prints $text through the mask. A line that shows a copy's marker
+          # is not printed; if the mask did not run, nothing is.
+          function Show-Masked([string]$label, [string]$text) {
+            Write-Host "--- $label"
+            if (-not $text) { return }
+            $lines = Mask-Lines $text
+            if ($null -eq $lines) {
+              Write-Host '<not printed: the mask did not run>'
+              $maskState.failed = $true
+              return
+            }
+            foreach ($l in $lines) {
+              $l = $l.TrimEnd("`r")
+              if (-not $l) { continue }
+              $hit = $false
+              foreach ($m in $marks) { if ($l.Contains($m)) { $hit = $true } }
+              if ($hit) { Write-Host '<line not printed: it shows a copy marker>' } else { Write-Host $l }
+            }
+          }
           function Sha([byte[]]$b) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() }
           function Mark { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
           function New-Text([string]$mark) {
@@ -409,6 +444,33 @@ jobs:
           $pairOut = Join-Path $work 'pair.out'
           $pairErr = Join-Path $work 'pair.err'
           $received = Join-Path $seam 'received'
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $maskState = @{ failed = $false }
+
+          # The sed of Git for Windows, which the bash steps run.
+          $sed = $null
+          $gitCmd = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($gitCmd) {
+            $c = Join-Path (Split-Path -Parent (Split-Path -Parent $gitCmd.Source)) 'usr\bin\sed.exe'
+            if (Test-Path -LiteralPath $c) { $sed = $c }
+          }
+          if (-not $sed) {
+            $c = Get-Command sed.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) { $sed = $c.Source }
+          }
+          $env:LC_ALL = 'C'
+          $maskPath = (Join-Path $work 'pairing-mask.sed').Replace('\', '/')
+          [IO.File]::WriteAllText($maskPath, "$env:PAIRING_MASK`n", $utf8)
+          # The mask is checked on a made-up pairing string before the test
+          # starts: if it fails, the test does not run and nothing is printed.
+          $probeKey = Mark
+          $probe = $null
+          if ($sed) { $probe = Mask-Lines ('before hs' + '1.' + $probeKey + "-_x after`n") }
+          if ($null -eq $probe -or $probe.Count -ne 1 -or $probe[0].Contains($probeKey) -or $probe[0] -match 'hs1\.[A-Za-z0-9_-]' -or
+              -not $probe[0].StartsWith('before hs1.') -or -not $probe[0].TrimEnd("`r").EndsWith(' after')) {
+            Write-Host 'the log mask failed its check: the test did not run'
+            exit 1
+          }
           $fmtPng = [Clip]::RegisterClipboardFormatW('PNG')
           $private = @(
             @('ExcludeClipboardContentFromMonitorProcessing', [Clip]::RegisterClipboardFormatW('ExcludeClipboardContentFromMonitorProcessing')),
@@ -417,6 +479,7 @@ jobs:
             @('CanUploadToCloudClipboard=0', [Clip]::RegisterClipboardFormatW('CanUploadToCloudClipboard'))
           )
           $fmtCloud = [Clip]::RegisterClipboardFormatW('CanUploadToCloudClipboard')
+          $privateLine = 'clipboard: not sent \(marked private by the app\)$'
 
           try {
             # The host uses this runner's own clipboard: it starts before the
@@ -478,12 +541,21 @@ jobs:
               $mk = Mark; $marks.Add($mk)
               $r = [Clip]::SetTwo(13, [Text.Encoding]::Unicode.GetBytes((New-Text $mk) + [char]0), $p[1], [byte[]]::new(4))
               if ($r) { $fail.Add("setting a copy marked $($p[0]): $r") }
-              if (Wait-Log $hostErr 'clipboard: not sent: the app that made the copy marked it private$' $k 5000) {
+              if (Wait-Log $hostErr $privateLine $k 5000) {
                 Write-Host "PC copy marked $($p[0]): not sent"
               } else {
-                $fail.Add("a copy marked $($p[0]): no ""marked it private"" line within 5 s")
+                $fail.Add("a copy marked $($p[0]): no ""marked private"" line within 5 s")
               }
             }
+
+            # A DWORD marker that holds 1 does not make a copy private.
+            $m4 = Mark; $marks.Add($m4)
+            $t4 = New-Text $m4
+            $b4 = [Text.Encoding]::UTF8.GetBytes($t4.Replace("`r`n", "`n"))
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = [Clip]::SetTwo(13, [Text.Encoding]::Unicode.GetBytes($t4 + [char]0), $private[2][1], [byte[]](1, 0, 0, 0))
+            if ($r) { $fail.Add("setting a copy marked CanIncludeInClipboardHistory=1: $r") }
+            Wait-Sink 4 ('^4 text ' + $b4.Length + ' ' + (Sha $b4) + '$') 'PC copy marked CanIncludeInClipboardHistory=1' $sw
 
             # Client -> PC: text and an image with alpha, from the seam.
             $m5 = Mark; $marks.Add($m5)
@@ -533,17 +605,21 @@ jobs:
               $fail.Add('client copy: not marked CanUploadToCloudClipboard=0 on the PC')
             }
 
-            # Nothing echoes back: the host's own write is not sent, and the
-            # copy made before the session never was.
+            # Nothing echoes back: the host's own write is not sent (nor read
+            # again: it is marked CanUploadToCloudClipboard=0, so a read would
+            # add a "marked private" line), and the copy made before the
+            # session never was.
             Start-Sleep -Milliseconds 1500
             $sent = Count-Lines $hostErr 'clipboard: sent '
+            $priv = Count-Lines $hostErr $privateLine
             $ns = @(((Read-Shared $received) -split "`n") | Where-Object { $_ -match '^\d+ ' } | ForEach-Object { ($_ -split ' ')[0] } | Sort-Object -Unique)
-            Write-Host "host: $sent copies sent; client: transfers $($ns -join ', ') recorded"
-            if ($sent -ne 3 -or ($ns -join ',') -ne '1,2,3') { $fail.Add("expected exactly 3 copies from the PC, got $sent sent and transfers $($ns -join ', ')") }
+            Write-Host "host: $sent copies sent, $priv not sent as private; client: transfers $($ns -join ', ') recorded"
+            if ($sent -ne 4 -or ($ns -join ',') -ne '1,2,3,4') { $fail.Add("expected exactly 4 copies from the PC, got $sent sent and transfers $($ns -join ', ')") }
+            if ($priv -ne 4) { $fail.Add("expected exactly 4 ""marked private"" lines, got $priv") }
             if ((Read-Shared $received).Contains($preSha)) { $fail.Add('the copy made before the session was sent') }
             if ((Count-Lines $hostErr 'clipboard: received ') -ne 1) { $fail.Add('the host did not receive exactly one copy') }
           } catch {
-            $fail.Add((Hide "the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"))
+            $fail.Add("the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
           } finally {
             foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
             Start-Sleep -Milliseconds 500
@@ -555,18 +631,15 @@ jobs:
             foreach ($m in $marks) { if ($t.Contains($m)) { $fail.Add("$(Split-Path -Leaf $f) shows a copy's marker") } }
           }
           foreach ($f in @($hostErr, $hostOut, $cliErr, $cliOut, $pairOut, $pairErr)) {
-            Write-Host "--- $(Split-Path -Leaf $f)"
-            foreach ($l in ((Read-Shared $f) -split "`r?`n")) {
-              if (-not $l) { continue }
-              $hit = $false
-              foreach ($m in $marks) { if ($l.Contains($m)) { $hit = $true } }
-              if ($hit) { Write-Host '<line not printed: it shows a copy marker>' } else { Write-Host (Hide $l) }
-            }
+            Show-Masked (Split-Path -Leaf $f) (Read-Shared $f)
           }
           Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
           if ($fail.Count -gt 0) {
-            Write-Host 'FAILED:'
-            foreach ($f in $fail) { Write-Host "  $f" }
+            Show-Masked 'FAILED' ($fail -join "`n")
+            exit 1
+          }
+          if ($maskState.failed) {
+            Write-Host 'FAILED: a log was not printed because the mask did not run'
             exit 1
           }
           Write-Host 'clipboard over the PC clipboard: OK'

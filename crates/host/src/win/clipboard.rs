@@ -9,6 +9,7 @@
 use super::hr_str;
 use hyperspace_proto::clip::{Backend, Item, Setting, PNG_CAP, TEXT_CAP};
 use hyperspace_proto::log;
+use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -54,6 +55,9 @@ const OPEN_TRIES: u32 = 10;
 const OPEN_GAP: Duration = Duration::from_millis(20);
 /// Reads of one copy before it is given up as busy.
 const BUSY_TRIES: u32 = 3;
+/// Reads in a row dropped because the copy changed while it was read,
+/// before the copy is given up.
+const MOVED_TRIES: u32 = 3;
 /// Largest bitmap built or read, as 32-bit pixels: width * height * 4 bytes.
 const MAX_BITMAP: u64 = 128 << 20;
 const V5_HEADER: usize = 124;
@@ -72,7 +76,9 @@ pub fn start() -> Setting {
     }
 }
 
-/// What the trait methods share with the clipboard thread.
+/// What the trait methods share with the clipboard thread. Its methods
+/// take the sequence number as an argument: tests drive them without the
+/// PC's clipboard.
 struct State {
     /// A session has the clipboard on.
     active: bool,
@@ -82,17 +88,104 @@ struct State {
     /// The sequence number when the session began: what the clipboard held
     /// then is not sent.
     start_seq: u32,
-    /// A copy read from the PC, waiting for `take_copy`.
-    copy: Option<Vec<Item>>,
-    /// The thread saw the PC's clipboard change and has not read it yet.
-    noticed: bool,
-    /// Received copies handed to the thread and not yet set (or dropped).
+    /// A copy read from the PC, with its sequence number, waiting for
+    /// `take_copy`.
+    copy: Option<(u32, Vec<Item>)>,
+    /// The sequence number of the latest copy taken in this session.
+    taken: Option<u32>,
+    /// The latest copy taken did not get across: its sequence number.
+    redo: Option<u32>,
+    /// Set by activate when the clipboard still holds that copy: the
+    /// thread reads it again, and it is offered again.
+    reread: bool,
+    /// Received copies handed to the thread and not yet written (or
+    /// dropped).
     writing: u32,
 }
 
 impl State {
     fn new() -> State {
-        State { active: false, gen: 0, start_seq: 0, copy: None, noticed: false, writing: 0 }
+        State { active: false, gen: 0, start_seq: 0, copy: None, taken: None, redo: None, reread: false, writing: 0 }
+    }
+
+    /// A session begins, the clipboard's sequence number being `seq`.
+    fn activate(&mut self, seq: u32) {
+        self.gen = self.gen.wrapping_add(1);
+        self.active = true;
+        self.start_seq = seq;
+        self.copy = None;
+        // The copy the last session did not get across goes again only if
+        // the clipboard has not changed since it was taken.
+        self.reread = self.redo.take() == Some(seq);
+        // Only a copy taken in this session can be cut off by its end.
+        self.taken = None;
+    }
+
+    fn take_copy(&mut self) -> Option<Vec<Item>> {
+        if !self.active {
+            return None;
+        }
+        let (seq, items) = self.copy.take()?;
+        self.taken = Some(seq);
+        self.redo = None;
+        Some(items)
+    }
+
+    fn undelivered(&mut self) {
+        self.redo = self.taken;
+    }
+
+    /// A received copy is handed to the thread. False outside a session.
+    fn queue(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        // It replaces what the clipboard held: a copy taken before it is
+        // not offered again.
+        self.taken = None;
+        self.redo = None;
+        self.writing = self.writing.saturating_add(1);
+        true
+    }
+
+    /// The thread is done with `n` received copies, written or not.
+    fn wrote(&mut self, n: u32) {
+        self.writing = self.writing.saturating_sub(n);
+    }
+
+    fn settled(&self) -> bool {
+        self.writing == 0
+    }
+
+    fn deactivate(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.active = false;
+        self.copy = None;
+        self.reread = false;
+    }
+
+    /// The thread catches up with the current session: the sequence number
+    /// it takes as seen, and the copy to read at once (the one offered
+    /// again), if any.
+    fn begin(&mut self) -> (u32, Option<u32>) {
+        let again = std::mem::take(&mut self.reread) && self.active;
+        (self.start_seq, again.then_some(self.start_seq))
+    }
+}
+
+impl fmt::Debug for State {
+    // The copy shows as its items' types and sizes only (Item's own Debug).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("active", &self.active)
+            .field("gen", &self.gen)
+            .field("start_seq", &self.start_seq)
+            .field("copy", &self.copy)
+            .field("taken", &self.taken)
+            .field("redo", &self.redo)
+            .field("reread", &self.reread)
+            .field("writing", &self.writing)
+            .finish()
     }
 }
 
@@ -112,57 +205,48 @@ struct WinClipboard {
 
 impl Backend for WinClipboard {
     fn activate(&self) {
-        let mut st = lock(&self.st);
-        st.gen = st.gen.wrapping_add(1);
-        st.active = true;
-        st.start_seq = seq_now();
-        st.copy = None;
-        st.noticed = false;
+        let seq = seq_now();
+        lock(&self.st).activate(seq);
     }
 
     fn take_copy(&self) -> Option<Vec<Item>> {
-        let mut st = lock(&self.st);
-        if st.active {
-            st.copy.take()
-        } else {
-            None
-        }
+        lock(&self.st).take_copy()
     }
 
     fn apply(&self, items: Vec<Item>) {
         let mut st = lock(&self.st);
-        if !st.active {
-            return;
+        if st.queue() && self.cmd.lock().unwrap_or_else(|e| e.into_inner()).send((st.gen, items)).is_err() {
+            st.wrote(1);
         }
-        st.writing = st.writing.saturating_add(1);
-        if self.cmd.lock().unwrap_or_else(|e| e.into_inner()).send((st.gen, items)).is_err() {
-            st.writing = st.writing.saturating_sub(1);
-        }
+    }
+
+    fn undelivered(&self) {
+        self.undelivered_impl();
+    }
+
+    fn settled(&self) -> bool {
+        self.settled_impl()
     }
 
     fn deactivate(&self) {
-        let mut st = lock(&self.st);
-        st.gen = st.gen.wrapping_add(1);
-        st.active = false;
-        st.copy = None;
-        st.noticed = false;
+        lock(&self.st).deactivate();
     }
 }
 
-// Wired to the trait's undelivered() and settled() when stage 2 merges.
-#[allow(dead_code)]
 impl WinClipboard {
-    /// A copy made on the PC during the session is not handed over yet: it
-    /// is settling, being read, or waiting for take_copy.
-    pub(crate) fn undelivered_impl(&self) -> bool {
-        let st = lock(&self.st);
-        st.active && (st.noticed || st.copy.is_some())
+    /// The latest copy taken did not get across: the next activate offers
+    /// it again if the PC's clipboard still holds it (same sequence
+    /// number), else forgets it. The thread reads it again then. Lock only:
+    /// no clipboard call here.
+    pub fn undelivered_impl(&self) {
+        lock(&self.st).undelivered();
     }
 
-    /// Every received copy is on the PC's clipboard (or was dropped): a
-    /// paste now gets the newest one.
-    pub(crate) fn settled_impl(&self) -> bool {
-        lock(&self.st).writing == 0
+    /// Every received copy is on the PC's clipboard, or the thread gave up
+    /// on it (clipboard busy, image not converted): false only while the
+    /// thread still has copies queued or is writing one. Lock only.
+    pub fn settled_impl(&self) -> bool {
+        lock(&self.st).settled()
     }
 }
 
@@ -214,6 +298,7 @@ struct Told {
     files: bool,
     busy_read: bool,
     busy_write: bool,
+    moved: bool,
 }
 
 struct Worker {
@@ -230,6 +315,8 @@ struct Worker {
     changed: Option<(u32, Instant)>,
     next_poll: Instant,
     busy: u32,
+    /// Reads in a row dropped because the copy changed while it was read.
+    moved: u32,
     told: Told,
 }
 
@@ -314,9 +401,12 @@ fn with_data<R>(fmt: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     Some(r)
 }
 
-/// A DWORD format that holds 0.
-fn dword_zero(fmt: u32) -> bool {
-    has(fmt) && with_data(fmt, |b| b.get(..4) == Some(&[0u8, 0, 0, 0][..])).unwrap_or(false)
+/// Whether the app that made a copy marked it private, from the marker
+/// formats the copy lists and the value of a listed DWORD marker (None:
+/// unreadable, taken as private).
+fn private(f: &Formats, listed: &[u32], dword: impl Fn(u32) -> Option<u32>) -> bool {
+    let on = |x: u32| x != 0 && listed.contains(&x);
+    on(f.exclude) || on(f.ignore) || [f.history, f.cloud].into_iter().any(|x| on(x) && dword(x).map_or(true, |v| v == 0))
 }
 
 /// The first bitmap format the clipboard lists: the one the app placed
@@ -352,6 +442,36 @@ enum Img {
 struct Grab {
     text: Option<Vec<u16>>,
     image: Option<Img>,
+}
+
+// The Debug of every type that holds what a copy holds shows its type and
+// size only, never its bytes or text.
+
+/// Stands for content in Debug output: its size and unit.
+struct Size(usize, &'static str);
+
+impl fmt::Debug for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.0, self.1)
+    }
+}
+
+impl fmt::Debug for Img {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Img::Png(b) => f.debug_tuple("Png").field(&Size(b.len(), "bytes")).finish(),
+            Img::Dib(b) => f.debug_tuple("Dib").field(&Size(b.len(), "bytes")).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Grab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grab")
+            .field("text", &self.text.as_ref().map(|t| Size(t.len(), "UTF-16 units")))
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 fn dib_skipped(e: DibError, n: usize) {
@@ -406,6 +526,7 @@ impl Worker {
             changed: None,
             next_poll: Instant::now(),
             busy: 0,
+            moved: 0,
             told: Told::default(),
         })
     }
@@ -424,22 +545,23 @@ impl Worker {
 
     /// Catches up with activate and deactivate.
     fn sync(&mut self) {
-        let (gen, active, start) = {
+        let (gen, active, (start, again)) = {
             let mut st = lock(&self.st);
-            if st.gen != self.gen {
-                st.noticed = false;
+            if st.gen == self.gen {
+                return;
             }
-            (st.gen, st.active, st.start_seq)
+            (st.gen, st.active, st.begin())
         };
-        if gen == self.gen {
-            return;
-        }
         self.gen = gen;
         self.active = active;
         self.changed = None;
         self.busy = 0;
+        self.moved = 0;
         if active {
             self.seen = start;
+            // The copy offered again is read once it has held still, as
+            // any other: a copy made since replaces it.
+            self.changed = again.map(|seq| (seq, Instant::now()));
             self.next_poll = Instant::now();
             self.told = Told::default();
         }
@@ -458,16 +580,9 @@ impl Worker {
         if gen == self.gen && self.active {
             self.write(items);
         }
-        let mut st = lock(&self.st);
-        st.writing = st.writing.saturating_sub(n);
-    }
-
-    /// Records whether a PC change is waiting to be read, for this session.
-    fn notice(&self, on: bool) {
-        let mut st = lock(&self.st);
-        if st.gen == self.gen {
-            st.noticed = on;
-        }
+        // Settled whether the write worked or not: a busy clipboard or an
+        // image that could not be converted never holds a paste for long.
+        lock(&self.st).wrote(n);
     }
 
     /// Polls the sequence number, and reads a change once it holds still.
@@ -494,7 +609,6 @@ impl Worker {
         let cur = seq_now();
         if cur != self.seen {
             self.changed = Some((cur, now));
-            self.notice(true);
         }
     }
 
@@ -510,7 +624,11 @@ impl Worker {
         None
     }
 
-    /// Reads the copy with sequence number `seq` and leaves it for take_copy.
+    /// Reads the copy with sequence number `seq` and leaves it for
+    /// take_copy. Its private markers and its data are read in one opening
+    /// of the clipboard. If the sequence number moved meanwhile (an app
+    /// rendering a format on request can do that), the read is dropped and
+    /// the next poll reads the copy as it is then.
     fn read(&mut self, seq: u32) {
         let Some(open) = self.open() else {
             self.busy += 1;
@@ -519,7 +637,6 @@ impl Worker {
             } else {
                 self.busy = 0;
                 self.seen = seq;
-                self.notice(false);
                 if !self.told.busy_read {
                     self.told.busy_read = true;
                     log!("clipboard: the PC's clipboard stayed busy: a copy was not read");
@@ -527,35 +644,52 @@ impl Worker {
             }
             return;
         };
-        let grab = self.grab();
-        // Taken while the clipboard is still open: no other copy can land
-        // between what was read and the number recorded for it.
-        self.seen = seq_now();
+        // Both numbers are taken while the clipboard is open: no other app
+        // can set a copy between them.
+        let first = seq_now();
+        let grab = if self.marked_private() { None } else { Some(self.grab()) };
+        let last = seq_now();
         drop(open);
         self.busy = 0;
+        if first != last {
+            self.moved += 1;
+            if self.moved < MOVED_TRIES {
+                self.seen = first;
+                return;
+            }
+            if !self.told.moved {
+                self.told.moved = true;
+                log!("clipboard: not sent: the copy kept changing while it was read");
+            }
+        }
+        self.moved = 0;
+        self.seen = last;
+        if first != last {
+            return;
+        }
+        let Some(grab) = grab else {
+            log!("clipboard: not sent (marked private by the app)");
+            return;
+        };
         let items = self.items(grab);
         let mut st = lock(&self.st);
-        if st.gen == self.gen {
-            st.noticed = false;
-            if st.active && !items.is_empty() {
-                st.copy = Some(items);
-            }
+        if st.gen == self.gen && st.active && !items.is_empty() {
+            st.copy = Some((last, items));
         }
     }
 
-    /// Whether the app that made the copy asked for it to stay private.
-    fn private(&self) -> bool {
+    /// Whether the app that made the copy marked it private, the clipboard
+    /// being open. Reading a DWORD marker has a marker rendered on request
+    /// rendered now, in this same opening.
+    fn marked_private(&self) -> bool {
         let f = &self.fmt;
-        has(f.exclude) || has(f.ignore) || dword_zero(f.history) || dword_zero(f.cloud)
+        let listed: Vec<u32> = [f.exclude, f.ignore, f.history, f.cloud].into_iter().filter(|&x| has(x)).collect();
+        private(f, &listed, |x| with_data(x, |b| rd_u32(b, 0)).flatten())
     }
 
     /// Copies the text and an image out of the open clipboard.
     fn grab(&mut self) -> Grab {
         let mut g = Grab { text: None, image: None };
-        if self.private() {
-            log!("clipboard: not sent: the app that made the copy marked it private");
-            return g;
-        }
         if has(CF_HDROP) && !self.told.files {
             self.told.files = true;
             log!("clipboard: copied files are not shared");
@@ -697,7 +831,6 @@ impl Worker {
         let mut st = lock(&self.st);
         if st.gen == self.gen {
             st.copy = None;
-            st.noticed = false;
         }
     }
 }
@@ -707,6 +840,12 @@ impl Worker {
 struct Global {
     h: HGLOBAL,
     len: usize,
+}
+
+impl fmt::Debug for Global {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Global").field(&Size(self.len, "bytes")).finish()
+    }
 }
 
 impl Global {
@@ -778,6 +917,12 @@ struct Prepared {
     text: Option<Global>,
     png: Option<Global>,
     dib: Option<Global>,
+}
+
+impl fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prepared").field("text", &self.text).field("png", &self.png).field("dib", &self.dib).finish()
+    }
 }
 
 fn prepare(wic: Option<&IWICImagingFactory>, items: &[Item]) -> Prepared {
@@ -1049,6 +1194,12 @@ struct Bitmap {
     w: u32,
     h: u32,
     px: Vec<u8>,
+}
+
+impl fmt::Debug for Bitmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bitmap").field("w", &self.w).field("h", &self.h).field("px", &Size(self.px.len(), "bytes")).finish()
+    }
 }
 
 fn dib_decode(b: &[u8]) -> Result<Bitmap, DibError> {
@@ -1616,28 +1767,213 @@ mod tests {
         assert_eq!(rows, [3, 3, 2, 2, 1, 1]);
     }
 
-    #[test]
-    fn backend_methods_only_touch_state() {
+    fn text(s: &str) -> Vec<Item> {
+        vec![Item::Text(s.into())]
+    }
+
+    fn backend() -> (WinClipboard, Arc<Mutex<State>>, Receiver<(u64, Vec<Item>)>) {
         let st = Arc::new(Mutex::new(State::new()));
         let (tx, rx) = mpsc::channel();
-        let b = WinClipboard { st: st.clone(), cmd: Mutex::new(tx) };
-        b.apply(vec![Item::Text("x".into())]);
+        (WinClipboard { st: st.clone(), cmd: Mutex::new(tx) }, st, rx)
+    }
+
+    #[test]
+    fn backend_methods_only_touch_state() {
+        let (b, st, rx) = backend();
+        b.apply(text("x"));
         assert!(rx.try_recv().is_err(), "nothing is set outside a session");
         b.activate();
         let gen = lock(&st).gen;
-        lock(&st).copy = Some(vec![Item::Text("y".into())]);
+        assert!(b.take_copy().is_none());
+        lock(&st).copy = Some((7, text("y")));
         assert_eq!(b.take_copy().map(|i| i.len()), Some(1));
         assert!(b.take_copy().is_none());
-        assert!(b.settled_impl() && !b.undelivered_impl());
-        b.apply(vec![Item::Text("z".into())]);
-        assert!(!b.settled_impl());
+        assert_eq!(lock(&st).taken, Some(7));
+        b.apply(text("z"));
         assert_eq!(rx.try_recv().map(|(g, i)| (g, i.len())), Ok((gen, 1)));
-        lock(&st).copy = Some(vec![Item::Text("y".into())]);
-        assert!(b.undelivered_impl());
+        assert_eq!(lock(&st).taken, None, "a received copy replaces the one taken");
         b.deactivate();
-        assert!(!b.undelivered_impl());
-        assert!(b.take_copy().is_none());
-        assert!(lock(&st).copy.is_none());
+        lock(&st).copy = Some((8, text("y")));
+        assert!(b.take_copy().is_none(), "nothing is taken outside a session");
         assert_ne!(lock(&st).gen, gen);
+    }
+
+    #[test]
+    fn settled_until_the_thread_is_done_writing() {
+        let (b, st, rx) = backend();
+        b.activate();
+        assert!(b.settled_impl() && Backend::settled(&b));
+        b.apply(text("z"));
+        assert!(!b.settled_impl() && !Backend::settled(&b), "queued");
+        assert_eq!(rx.try_recv().map(|(_, i)| i.len()), Ok(1));
+        assert!(!b.settled_impl(), "being written");
+        // What the thread does once the write is over, whether it worked or
+        // not.
+        lock(&st).wrote(1);
+        assert!(b.settled_impl() && Backend::settled(&b));
+        // Two copies drained at once: the newest is written, both are done.
+        b.apply(text("1"));
+        b.apply(text("2"));
+        assert_eq!(rx.try_iter().count(), 2);
+        lock(&st).wrote(1);
+        assert!(!b.settled_impl());
+        lock(&st).wrote(1);
+        assert!(b.settled_impl());
+        // A copy still queued when its session ends: dropped, then done.
+        b.apply(text("3"));
+        b.deactivate();
+        assert!(!b.settled_impl());
+        assert_eq!(rx.try_iter().count(), 1);
+        lock(&st).wrote(1);
+        assert!(b.settled_impl());
+        b.apply(text("4"));
+        assert!(b.settled_impl(), "nothing queued outside a session");
+        // No thread to write: nothing waits.
+        b.activate();
+        drop(rx);
+        b.apply(text("5"));
+        assert!(b.settled_impl());
+        lock(&st).wrote(3);
+        assert_eq!(lock(&st).writing, 0);
+    }
+
+    #[test]
+    fn undelivered_copy_is_offered_again_only_if_unchanged() {
+        let (b, st, _rx) = backend();
+        let mut s = State::new();
+        s.activate(10);
+        assert_eq!(s.begin(), (10, None));
+        s.copy = Some((11, text("a")));
+        assert!(s.take_copy().is_some());
+        s.undelivered();
+        s.deactivate();
+        // Unchanged since the take: the thread reads it again at once.
+        s.activate(11);
+        assert_eq!(s.begin(), (11, Some(11)));
+        assert_eq!(s.begin(), (11, None), "once per session");
+        // Not taken in that session: present at the next start, not sent.
+        s.undelivered();
+        s.deactivate();
+        s.activate(11);
+        assert_eq!(s.begin(), (11, None));
+        // A new copy since the take: forgotten.
+        s.copy = Some((12, text("b")));
+        assert!(s.take_copy().is_some());
+        s.undelivered();
+        s.deactivate();
+        s.activate(13);
+        assert_eq!(s.begin(), (13, None));
+        // A received copy after the take: forgotten, even with the same
+        // number (a write that did not happen).
+        s.copy = Some((14, text("c")));
+        assert!(s.take_copy().is_some());
+        assert!(s.queue());
+        s.undelivered();
+        s.deactivate();
+        s.activate(14);
+        assert_eq!(s.begin(), (14, None));
+        // Delivered: no undelivered call, nothing offered again.
+        s.copy = Some((15, text("d")));
+        assert!(s.take_copy().is_some());
+        s.deactivate();
+        s.activate(15);
+        assert_eq!(s.begin(), (15, None));
+        // Given up during the session, then a newer copy taken: only the
+        // newer one counts.
+        s.copy = Some((16, text("e")));
+        assert!(s.take_copy().is_some());
+        s.undelivered();
+        s.copy = Some((17, text("f")));
+        assert!(s.take_copy().is_some());
+        s.deactivate();
+        s.activate(16);
+        assert_eq!(s.begin(), (16, None));
+        // Ended again before the thread caught up: no read.
+        s.copy = Some((18, text("g")));
+        assert!(s.take_copy().is_some());
+        s.undelivered();
+        s.deactivate();
+        s.activate(18);
+        s.deactivate();
+        assert_eq!(s.begin(), (18, None));
+
+        // The same through the backend's methods.
+        lock(&st).activate(20);
+        lock(&st).copy = Some((21, text("h")));
+        assert!(b.take_copy().is_some());
+        b.undelivered_impl();
+        b.deactivate();
+        lock(&st).activate(21);
+        assert_eq!(lock(&st).begin(), (21, Some(21)));
+        lock(&st).copy = Some((22, text("i")));
+        assert!(b.take_copy().is_some());
+        Backend::undelivered(&b);
+        b.deactivate();
+        lock(&st).activate(23);
+        assert_eq!(lock(&st).begin(), (23, None));
+    }
+
+    #[test]
+    fn private_markers() {
+        let f = Formats { png: 1, exclude: 2, ignore: 3, history: 4, cloud: 5 };
+        let dw = |v: Option<u32>| move |_: u32| v;
+        assert!(!private(&f, &[], dw(Some(0))), "no marker");
+        assert!(private(&f, &[2], dw(Some(1))), "ExcludeClipboardContentFromMonitorProcessing");
+        assert!(private(&f, &[3], dw(Some(1))), "Clipboard Viewer Ignore");
+        assert!(private(&f, &[4], dw(Some(0))), "CanIncludeInClipboardHistory=0");
+        assert!(private(&f, &[5], dw(Some(0))), "CanUploadToCloudClipboard=0");
+        assert!(!private(&f, &[4], dw(Some(1))), "CanIncludeInClipboardHistory=1");
+        assert!(!private(&f, &[5], dw(Some(1))), "CanUploadToCloudClipboard=1");
+        assert!(!private(&f, &[4, 5], dw(Some(1))), "both 1");
+        assert!(private(&f, &[4], dw(None)), "a DWORD marker that cannot be read");
+        let mixed = |x: u32| Some(u32::from(x == 4));
+        assert!(private(&f, &[4, 5], mixed), "history 1, cloud 0");
+        assert!(!private(&f, &[4], mixed));
+        // A marker name that could not be registered is never listed.
+        let none = Formats { png: 0, exclude: 0, ignore: 0, history: 0, cloud: 0 };
+        assert!(!private(&none, &[0], dw(Some(0))));
+        // How the reader takes a DWORD marker's value.
+        assert_eq!(rd_u32(&[0, 0, 0, 0], 0), Some(0));
+        assert_eq!(rd_u32(&[1, 0, 0, 0], 0), Some(1));
+        assert_eq!(rd_u32(&[0, 0], 0), None);
+    }
+
+    #[test]
+    fn debug_shows_type_and_size_only() {
+        let mut rng = Rng::new();
+        let mark = format!("{:016x}{:016x}", rng.next(), rng.next());
+        let t = format!("{mark} first line\nsecond line");
+        let b = rng.bytes(40);
+        let units: Vec<u16> = t.encode_utf16().collect();
+        let grab = Grab { text: Some(units.clone()), image: Some(Img::Png(b.clone())) };
+        let dib = Grab { text: None, image: Some(Img::Dib(b.clone())) };
+        let bm = Bitmap { w: 2, h: 5, px: b.clone() };
+        let p = Prepared { text: text_global(&t), png: Global::from_bytes(&b), dib: None };
+        let tlen = p.text.as_ref().map(|g| g.len).unwrap_or(0);
+        let mut st = State::new();
+        st.copy = Some((9, vec![Item::Text(t.clone()), Item::Png(b.clone())]));
+        let shown = [
+            (format!("{grab:?}"), format!("Grab {{ text: Some({} UTF-16 units), image: Some(Png(40 bytes)) }}", units.len())),
+            (format!("{dib:?}"), "Grab { text: None, image: Some(Dib(40 bytes)) }".to_string()),
+            (format!("{bm:?}"), "Bitmap { w: 2, h: 5, px: 40 bytes }".to_string()),
+            (
+                format!("{p:?}"),
+                format!("Prepared {{ text: Some(Global({tlen} bytes)), png: Some(Global(40 bytes)), dib: None }}"),
+            ),
+            (
+                format!("{st:?}"),
+                format!(
+                    "State {{ active: false, gen: 0, start_seq: 0, copy: Some((9, [text ({} bytes), image (PNG, 40 bytes)])), \
+                     taken: None, redo: None, reread: false, writing: 0 }}",
+                    t.len()
+                ),
+            ),
+        ];
+        assert!(tlen > 0);
+        for (got, want) in &shown {
+            assert_eq!(got, want);
+            assert!(!got.contains(&mark));
+        }
+        assert!(!format!("{grab:#?}{st:#?}{p:#?}").contains(&mark));
     }
 }
