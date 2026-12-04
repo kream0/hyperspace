@@ -1020,7 +1020,7 @@ in_order "$LOGS/$N.host.log" "the paste held until the copy was in" \
   "clipboard: paste \(ctrl-v\) during a copy: held [0-9]+ ms \(the copy arrived, 5 input events\), [0-9]+ bytes left, estimated [0-9]+ ms$"
 [ "$(clip_count "$LOGS/$N.host.log" "$CLIP_KEY")" = 6 ] || ERRS+="  $N.host.log: not six keys, each landed once"$'\n'
 expect "$LOGS/$N.host.log" "session [0-9]+ ended .*, 6 input events, " "six input events on the end line"
-grep -h -E "clipboard: (paste|received)|test: Ctrl" "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
+grep -h -F "test: Ctrl" "$LOGS/$N.client.log" || true
 stop_pid $HOST_PID
 echo "$((SECONDS - T)) s"
 end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"
@@ -1043,7 +1043,7 @@ in_order "$LOGS/$N.host.log" "every key landed before the copy was in" \
 [ "$(clip_count "$LOGS/$N.host.log" "$CLIP_KEY")" = 6 ] || ERRS+="  $N.host.log: not six keys, each landed once"$'\n'
 expect "$LOGS/$N.host.log" "session [0-9]+ ended .*, 6 input events, " "six input events on the end line"
 reject "$LOGS/$N.host.log" "clipboard: paste .*: held " "a held paste"
-grep -h -E "clipboard: (paste|received)|test: Ctrl" "$LOGS/$N.client.log" "$LOGS/$N.host.log" || true
+grep -h -F "test: Ctrl" "$LOGS/$N.client.log" || true
 stop_pid $HOST_PID
 echo "$((SECONDS - T)) s"
 end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log"

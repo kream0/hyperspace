@@ -57,7 +57,7 @@ const CLIP_TICK_US: u64 = 20_000;
 /// The longest a paste on the PC waits for the copy coming from the client.
 /// A paste whose copy is not estimated to be here by then is not held at
 /// all: a hold that runs out only delays the old copy.
-const PASTE_HOLD_US: u64 = 1_000_000;
+const PASTE_HOLD_US: u64 = clip::PASTE_HOLD_US;
 /// The lines one copy's paste chords get, held or not. A paste key held
 /// down repeats, so past this one line says the rest are not logged.
 const PASTE_LINES: u32 = 8;

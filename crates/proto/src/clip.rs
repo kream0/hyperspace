@@ -921,10 +921,12 @@ pub trait Backend: Send + Sync {
     /// changed since that take (a new copy, or an apply, changes it);
     /// otherwise forget it.
     fn undelivered(&self) {}
-    /// True when every item passed to apply is on the system clipboard.
-    /// A backend that writes later, on its own thread, says false until it
-    /// has. The host holds a paste until then (at most a second), polling
-    /// this from the network thread: it must never block.
+    /// False only while a write passed to apply is queued or in progress
+    /// (a backend that writes later, on its own thread); true otherwise. A
+    /// write that failed or was given up counts as settled. The host holds
+    /// a paste while this is false (at most a second, and only within a
+    /// second of the copy's arrival), polling this from the network
+    /// thread: it must never block.
     fn settled(&self) -> bool {
         true
     }
@@ -979,6 +981,20 @@ impl Setting {
 
 // ---- one session ----------------------------------------------------------------
 
+/// The longest the host holds a paste for the copy coming from the client.
+/// A paste whose copy is not estimated to be here by then is not held at
+/// all: a hold that runs out only delays the old copy. Nor is a paste held
+/// for a copy whose last chunk came longer ago than this (its sender may
+/// have stopped), or for one here in full longer ago than this and still
+/// not on the clipboard.
+pub const PASTE_HOLD_US: u64 = 1_000_000;
+/// The rate a copy has arrived at counts for its estimate only once this
+/// long and this many payload bytes have passed since its first chunk
+/// here; before that, the pace does. A rate seen over a few chunks is
+/// mostly noise: one short stall would make a small copy look slow.
+pub const SEEN_RATE_AFTER_US: u64 = 100_000;
+pub const SEEN_RATE_AFTER_BYTES: u64 = 16_384;
+
 /// A copy from the other side that is not on the local clipboard yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Incoming {
@@ -997,13 +1013,18 @@ pub struct Share {
     /// The transfer from the other side under way: its id, when its first
     /// chunk came, and the payload bytes here then.
     first: Option<(u32, u64, u64)>,
+    /// When the transfer under way last gained a chunk.
+    last_chunk_at: u64,
+    /// When the latest transfer from the other side came in full (or
+    /// damaged).
+    done_at: u64,
 }
 
 impl Share {
     pub fn start(backend: Arc<dyn Backend>, datagram: usize, rate_bps: u64, now: u64) -> Share {
         backend.activate();
         crate::log!("clipboard: on");
-        Share { backend, tx: Tx::new(datagram, rate_bps, now), rx: Rx::default(), first: None }
+        Share { backend, tx: Tx::new(datagram, rate_bps, now), rx: Rx::default(), first: None, last_chunk_at: 0, done_at: 0 }
     }
 
     fn report(&self, e: TxEvent) {
@@ -1038,11 +1059,19 @@ impl Share {
     }
 
     pub fn on_chunk(&mut self, c: &ClipChunk, now: u64, send: &mut dyn FnMut(&[u8])) {
+        let was = self.rx.progress();
         let step = self.rx.on_chunk(c);
-        if let Some((id, _, _, bytes)) = self.rx.progress() {
+        if let Some((id, _, got, bytes)) = self.rx.progress() {
             if self.first.map_or(true, |(f, _, _)| f != id) {
                 self.first = Some((id, now, bytes));
             }
+            // A new chunk, not a duplicate, a stale or a malformed one.
+            if was.map_or(true, |(w, _, g, _)| w != id || g != got) {
+                self.last_chunk_at = now;
+            }
+        }
+        if step.items.is_some() || step.damaged.is_some() {
+            self.done_at = now;
         }
         if let Some(a) = step.ack {
             send(&wire::clip_ack(&a));
@@ -1082,22 +1111,29 @@ impl Share {
     }
 
     /// The copy from the other side that is not on the local clipboard yet,
-    /// if any: still arriving, or complete and not written yet. The time
-    /// left is estimated from the rate it has arrived at so far, at most
-    /// `pace_bps` (the sender's pace), or `pace_bps` before its second
-    /// chunk.
+    /// if any: still arriving, its last chunk at most [`PASTE_HOLD_US`]
+    /// ago, or here in full at most [`PASTE_HOLD_US`] ago and not written
+    /// yet. The time left is estimated at `pace_bps` (the sender's pace)
+    /// until [`SEEN_RATE_AFTER_US`] and [`SEEN_RATE_AFTER_BYTES`] have both
+    /// passed since its first chunk here, then at the rate it has arrived
+    /// at since that chunk, at most `pace_bps`.
     pub fn incoming(&self, now: u64, pace_bps: u64) -> Option<Incoming> {
-        let Some((id, total, got, bytes)) = self.rx.progress() else {
+        let Some((id, total, _, bytes)) = self.rx.progress() else {
+            let recent = now.saturating_sub(self.done_at) <= PASTE_HOLD_US;
             return match self.rx.done {
-                Some((id, _)) if self.rx.done_ok && !self.backend.settled() => Some(Incoming { id, left: 0, est_us: 0 }),
+                Some((id, _)) if self.rx.done_ok && recent && !self.backend.settled() => Some(Incoming { id, left: 0, est_us: 0 }),
                 _ => None,
             };
         };
+        if now.saturating_sub(self.last_chunk_at) > PASTE_HOLD_US {
+            return None;
+        }
         let mut rate = pace_bps.max(1);
         if let Some((f, at, before)) = self.first {
-            if f == id && got >= 2 && now > at {
-                let seen = bytes.saturating_sub(before).saturating_mul(8_000_000) / (now - at);
-                rate = rate.min(seen.max(1));
+            let span = now.saturating_sub(at);
+            let seen = bytes.saturating_sub(before);
+            if f == id && span >= SEEN_RATE_AFTER_US && seen >= SEEN_RATE_AFTER_BYTES {
+                rate = rate.min((seen.saturating_mul(8_000_000) / span).max(1));
             }
         }
         let left = total.saturating_sub(bytes);
@@ -2269,37 +2305,159 @@ mod tests {
         share.on_chunk(&part_of(1, &big, 0), 1_000_000, &mut sink);
         let left = total - 1192;
         assert_eq!(share.incoming(1_000_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / pace }));
-        // The second 100 us later: faster than the pace, so still the pace,
-        // and over a second left (the host does not hold a paste then).
+        // The second 100 us later: the pace, and over a second left (the
+        // host does not hold a paste then).
         share.on_chunk(&part_of(1, &big, 1), 1_000_100, &mut sink);
         let left = total - 2 * 1192;
         let est = share.incoming(1_000_100, pace).unwrap();
         assert_eq!(est, Incoming { id: 1, left, est_us: left * 8_000_000 / pace });
         assert!(est.est_us > 1_000_000, "{est:?}");
-        // Slower than the pace: the rate seen since the first chunk, two
-        // chunks in 100 ms.
+        // 100 ms in, slower than the pace, but two chunks since the first
+        // are too few bytes to go by: still the pace.
         share.on_chunk(&part_of(1, &big, 2), 1_100_000, &mut sink);
         let left = total - 3 * 1192;
-        let seen = 2 * 1192 * 8_000_000 / 100_000;
-        assert_eq!(seen, 190_720);
-        assert_eq!(share.incoming(1_100_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / seen }));
+        assert_eq!(share.incoming(1_100_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / pace }));
+        // 200 ms in, 14 chunks since the first: the rate seen since then.
+        for j in 3..15 {
+            share.on_chunk(&part_of(1, &big, j), 1_200_000, &mut sink);
+        }
+        let left = total - 15 * 1192;
+        let seen = 14 * 1192 * 8_000_000 / 200_000;
+        assert_eq!(seen, 667_520);
+        assert_eq!(share.incoming(1_200_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / seen }));
+        // Faster than the pace since the first chunk: the pace.
+        for j in 15..200 {
+            share.on_chunk(&part_of(1, &big, j), 1_210_000, &mut sink);
+        }
+        let left = total - 200 * 1192;
+        assert!(199 * 1192 * 8_000_000 / 210_000 > pace);
+        assert_eq!(share.incoming(1_210_000, pace), Some(Incoming { id: 1, left, est_us: left * 8_000_000 / pace }));
         // A newer copy, complete but not on the clipboard yet: nothing left
         // to come, still incoming.
         rec.unsettled.store(true, Relaxed);
         let small = encode(&[Item::Text("x".repeat(3000))]);
         for j in 0..3 {
-            share.on_chunk(&part_of(2, &small, j), 1_200_000, &mut sink);
+            share.on_chunk(&part_of(2, &small, j), 1_300_000, &mut sink);
         }
-        assert_eq!(share.incoming(1_200_000, pace), Some(Incoming { id: 2, left: 0, est_us: 0 }));
+        assert_eq!(share.incoming(1_300_000, pace), Some(Incoming { id: 2, left: 0, est_us: 0 }));
         rec.unsettled.store(false, Relaxed);
-        assert_eq!(share.incoming(1_200_000, pace), None);
+        assert_eq!(share.incoming(1_300_000, pace), None);
         // A damaged one: nothing to wait for.
         rec.unsettled.store(true, Relaxed);
         let bad = vec![0xee; small.len()];
         for j in 0..3 {
-            share.on_chunk(&part_of(3, &bad, j), 1_300_000, &mut sink);
+            share.on_chunk(&part_of(3, &bad, j), 1_400_000, &mut sink);
         }
-        assert_eq!(share.incoming(1_300_000, pace), None);
+        assert_eq!(share.incoming(1_400_000, pace), None);
+    }
+
+    #[test]
+    fn a_stall_early_in_a_small_copy_still_holds() {
+        // A 128 KiB copy, four chunks in, then nothing for a while: the
+        // few bytes seen say nothing about the path, so the estimate stays
+        // at the pace, under a second (the host holds the paste). The rate
+        // seen since the first chunk would put it past a second each time.
+        let mut share = Share::start(Arc::new(Rec::default()), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        let copy = encode(&[Item::Png(vec![7; 128 * 1024])]);
+        let t0 = 1_000_000;
+        share.on_chunk(&part_of(1, &copy, 0), t0, &mut sink);
+        for j in 1..4 {
+            share.on_chunk(&part_of(1, &copy, j), t0 + 2_000, &mut sink);
+        }
+        let left = copy.len() as u64 - 4 * 1192;
+        for after in [50_000, 150_000, 500_000] {
+            let est = share.incoming(t0 + after, pace).unwrap();
+            assert_eq!(est, Incoming { id: 1, left, est_us: left * 8_000_000 / pace }, "{after} us");
+            assert!(est.est_us <= PASTE_HOLD_US, "{after} us: {est:?}");
+            let seen = 3 * 1192 * 8_000_000 / after;
+            assert!(left * 8_000_000 / seen > PASTE_HOLD_US, "{after} us");
+        }
+    }
+
+    #[test]
+    fn a_slow_path_seen_over_a_long_span_still_skips() {
+        // A 512 KiB copy coming at 1 Mbit/s, a chunk every 9536 us. At the
+        // pace it would be in within a second; seen over 500 ms and 52
+        // chunks, it cannot be (the host does not hold the paste).
+        let mut share = Share::start(Arc::new(Rec::default()), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        let copy = encode(&[Item::Png(vec![8; 512 * 1024])]);
+        let t0 = 1_000_000;
+        for j in 0..53 {
+            share.on_chunk(&part_of(1, &copy, j), t0 + j as u64 * 9_536, &mut sink);
+        }
+        let left = copy.len() as u64 - 53 * 1192;
+        let seen = 52 * 1192 * 8_000_000 / 500_000;
+        assert_eq!(seen, 991_744);
+        let est = share.incoming(t0 + 500_000, pace).unwrap();
+        assert_eq!(est, Incoming { id: 1, left, est_us: left * 8_000_000 / seen });
+        assert!(est.est_us > PASTE_HOLD_US, "{est:?}");
+        assert!(left * 8_000_000 / pace <= PASTE_HOLD_US);
+    }
+
+    #[test]
+    fn a_copy_whose_chunks_stopped_coming_is_not_waited_for() {
+        let mut share = Share::start(Arc::new(Rec::default()), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        let copy = encode(&[Item::Png(vec![9; 128 * 1024])]);
+        let t0 = 1_000_000;
+        for j in 0..4 {
+            share.on_chunk(&part_of(2, &copy, j), t0, &mut sink);
+        }
+        // Up to a second after its last chunk it is waited for; past that
+        // the sender may have stopped, and a paste waits for nothing.
+        assert!(share.incoming(t0 + PASTE_HOLD_US, pace).is_some());
+        assert_eq!(share.incoming(t0 + PASTE_HOLD_US + 1, pace), None);
+        // A new chunk: waited for again.
+        let t1 = t0 + 1_500_000;
+        share.on_chunk(&part_of(2, &copy, 4), t1, &mut sink);
+        let left = copy.len() as u64 - 5 * 1192;
+        assert_eq!(share.incoming(t1, pace), Some(Incoming { id: 2, left, est_us: left * 8_000_000 / pace }));
+        // A chunk already here, an older copy's or a malformed one is no
+        // sign of life.
+        share.on_chunk(&part_of(2, &copy, 4), t1 + 900_000, &mut sink);
+        share.on_chunk(&part_of(1, &copy, 5), t1 + 900_000, &mut sink);
+        let mut cut = part_of(2, &copy, 5);
+        cut.data = &cut.data[..100];
+        share.on_chunk(&cut, t1 + 900_000, &mut sink);
+        assert!(share.incoming(t1 + PASTE_HOLD_US, pace).is_some());
+        assert_eq!(share.incoming(t1 + PASTE_HOLD_US + 1, pace), None);
+    }
+
+    #[test]
+    fn a_copy_never_written_is_waited_for_a_second_at_most() {
+        // A backend whose write failed and that never says settled: a
+        // paste waits for the copy only within a second of its arrival.
+        use std::sync::atomic::Ordering::Relaxed;
+        let rec = Arc::new(Rec::default());
+        rec.unsettled.store(true, Relaxed);
+        let mut share = Share::start(rec.clone(), 1232, CLIENT_RATE_BPS, 0);
+        let pace = CLIENT_RATE_BPS;
+        let mut sink = |_: &[u8]| {};
+        let small = encode(&[Item::Text("y".repeat(3000))]);
+        let t0 = 2_000_000;
+        for j in 0..3 {
+            share.on_chunk(&part_of(1, &small, j), t0, &mut sink);
+        }
+        let unwritten = Some(Incoming { id: 1, left: 0, est_us: 0 });
+        assert_eq!(share.incoming(t0, pace), unwritten);
+        assert_eq!(share.incoming(t0 + PASTE_HOLD_US, pace), unwritten);
+        assert_eq!(share.incoming(t0 + PASTE_HOLD_US + 1, pace), None);
+        // A chunk of it sent again (the sender missed the ack) does not
+        // make it new.
+        share.on_chunk(&part_of(1, &small, 2), t0 + 900_000, &mut sink);
+        assert_eq!(share.incoming(t0 + PASTE_HOLD_US + 1, pace), None);
+        // The next copy gets its own second.
+        let t1 = t0 + 5_000_000;
+        for j in 0..3 {
+            share.on_chunk(&part_of(2, &small, j), t1, &mut sink);
+        }
+        assert_eq!(share.incoming(t1 + PASTE_HOLD_US, pace), Some(Incoming { id: 2, left: 0, est_us: 0 }));
+        assert_eq!(share.incoming(t1 + PASTE_HOLD_US + 1, pace), None);
     }
 
     /// A backend that hands out one queued copy and counts the calls.
