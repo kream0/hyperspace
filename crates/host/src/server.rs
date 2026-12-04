@@ -56,7 +56,8 @@ const READ_TIMEOUT: Duration = Duration::from_millis(20);
 const CLIP_TICK_US: u64 = 20_000;
 /// The longest a paste on the PC waits for the copy coming from the client.
 /// A paste whose copy is not estimated to be here by then is not held at
-/// all: a hold that runs out only delays the old copy.
+/// all: a hold that runs out only delays the old copy. One copy gets one
+/// such wait: once a hold for it runs out, no paste waits for it again.
 const PASTE_HOLD_US: u64 = clip::PASTE_HOLD_US;
 /// The lines one copy's paste chords get, held or not. A paste key held
 /// down repeats, so past this one line says the rest are not logged.
@@ -1015,9 +1016,10 @@ const NOT_LOGGED: &str = "clipboard: further paste chords during that copy are n
 /// order. They go to the PC when the copy is on the clipboard, a newer
 /// copy replaces it, it arrives damaged, a second passes, or the queue is
 /// full. A chord whose copy is estimated to need more than that second is
-/// not held. Input acks are not affected: an event is acked when it
-/// arrives, held or not. Each chord seen during a transfer gets one line,
-/// up to [`PASTE_LINES`] per copy.
+/// not held, nor is one during a copy a hold already ran out on. Input acks
+/// are not affected: an event is acked when it arrives, held or not. Each
+/// chord seen during a transfer gets one line, up to [`PASTE_LINES`] per
+/// copy, except during a copy a hold ran out on: one line for that copy.
 #[derive(Default)]
 struct PasteHold {
     /// Modifier keys down, as the client's key events say, in order.
@@ -1031,12 +1033,19 @@ struct PasteHold {
     cut: bool,
     /// The copy whose chords were counted last, and how many there were.
     counted: Option<(u32, u32)>,
+    /// The copy a hold ran out on (time limit), and whether a chord during
+    /// it since got its line. A copy gets one full wait: a backend that
+    /// never says settled, an estimate still at the pace on a slow path,
+    /// or a copy whose last chunks trickle in would otherwise hold each
+    /// chord for the full second again.
+    waited: Option<(u32, bool)>,
 }
 
 impl PasteHold {
     /// One new input event from the client. It goes to `out` at once,
     /// unless a hold is on or it is a paste chord while `incoming` names a
-    /// copy under way that should be here within [`PASTE_HOLD_US`].
+    /// copy under way that should be here within [`PASTE_HOLD_US`] and that
+    /// no hold has run out on yet.
     /// Returns the lines to log: a chord not held, or the hold's lines when
     /// the queue filled up.
     fn offer(&mut self, ev: InputEvent, incoming: Option<Incoming>, now: u64, out: &mut dyn FnMut(InputEvent)) -> Vec<String> {
@@ -1047,6 +1056,18 @@ impl PasteHold {
             if let Some(id) = self.held.map(|(id, _)| id).or(incoming.map(|i| i.id)) {
                 let (left, est_us) = incoming.map_or((0, 0), |i| (i.left, i.est_us));
                 let seen = Seen { chord, at: now, left, est_us };
+                if self.held.is_none() {
+                    if let Some((w, logged)) = self.waited.as_mut() {
+                        if *w == id {
+                            // This copy had its wait.
+                            out(ev);
+                            if !std::mem::replace(logged, true) {
+                                lines.push(seen.line("not held (already waited for this copy)"));
+                            }
+                            return lines;
+                        }
+                    }
+                }
                 let n = self.count(id);
                 if self.held.is_none() && est_us > PASTE_HOLD_US {
                     // It would run out before the copy is here.
@@ -1122,7 +1143,10 @@ impl PasteHold {
             Arrival::Arrived if settled => "the copy arrived",
             Arrival::Damaged => "the copy arrived damaged",
             Arrival::Replaced => "a newer copy replaced it",
-            _ if now.saturating_sub(since) >= PASTE_HOLD_US => "time limit",
+            _ if now.saturating_sub(since) >= PASTE_HOLD_US => {
+                self.waited = Some((id, false));
+                "time limit"
+            }
             _ => return Vec::new(),
         };
         self.release(why, now, out)
@@ -1421,6 +1445,49 @@ mod tests {
                 [format!("clipboard: paste (ctrl-v) during a copy: held 40 ms ({why}, 2 input events), 50000 bytes left, estimated 200 ms")]
             );
             assert_eq!(out.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_copy_gets_one_full_wait() {
+        // Two paste chords during one copy that both reach the limit: the
+        // first waits the full second, the second goes straight through,
+        // with one line for the copy. Copy 3 still coming, then copy 3 here
+        // in full but never on the clipboard.
+        let unwritten = Some(Incoming { id: 3, left: 0, est_us: 0 });
+        for (incoming, a, tail) in [
+            (SOON, Arrival::Arriving, "50000 bytes left, estimated 200 ms"),
+            (unwritten, Arrival::Arrived, "0 bytes left, estimated 0 ms"),
+        ] {
+            let mut h = PasteHold::default();
+            let mut out = Vec::new();
+            let t0 = 1_000;
+            let chord = [key(CTRL, true), key(SC_V, true), key(SC_V, false), key(CTRL, false)];
+            assert!(offer_all(&mut h, &chord, incoming, t0, &mut out).is_empty());
+            assert_eq!(out, chord[..1], "{a:?}");
+            assert!(check(&mut h, a, false, t0 + PASTE_HOLD_US - 1, &mut out).is_empty());
+            assert_eq!(
+                check(&mut h, a, false, t0 + PASTE_HOLD_US, &mut out),
+                [format!("clipboard: paste (ctrl-v) during a copy: held 1000 ms (time limit, 3 input events), {tail}")]
+            );
+            assert_eq!(out, chord, "{a:?}");
+            // The second chord: through at once, and the copy's one line.
+            let t1 = t0 + PASTE_HOLD_US + 50_000;
+            assert_eq!(
+                offer_all(&mut h, &chord, incoming, t1, &mut out),
+                [format!("clipboard: paste (ctrl-v) during a copy: not held (already waited for this copy), {tail}")]
+            );
+            assert_eq!(out.len(), 8, "{a:?}");
+            assert_eq!(h.next_due(t1), None);
+            assert!(check(&mut h, a, false, t1 + PASTE_HOLD_US, &mut out).is_empty());
+            // A third: through too, with no line.
+            assert!(offer_all(&mut h, &chord, incoming, t1 + 100_000, &mut out).is_empty());
+            assert_eq!(out.len(), 12, "{a:?}");
+            // A newer copy gets its own wait.
+            let next = Some(Incoming { id: 4, left: 50_000, est_us: 200_000 });
+            assert!(offer_all(&mut h, &chord, next, t1 + 200_000, &mut out).is_empty());
+            assert_eq!(out.len(), 13, "{a:?}");
+            assert!(h.next_due(t1 + 200_000).is_some());
         }
     }
 
