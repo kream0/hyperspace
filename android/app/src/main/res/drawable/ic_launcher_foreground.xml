@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A plain screen outline on a stand, with a forward arrow inside. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/icon_foreground"
+        android:fillType="evenOdd"
+        android:pathData="M32,35h44v31h-44z M36,39v23h36v-23z" />
+    <path
+        android:fillColor="@color/icon_foreground"
+        android:pathData="M50,66h8v6h-8z M42,72h24v4h-24z" />
+    <path
+        android:fillColor="@color/icon_accent"
+        android:pathData="M49,44l12,6.5l-12,6.5z" />
+</vector>

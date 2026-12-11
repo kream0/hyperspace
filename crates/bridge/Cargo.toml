@@ -9,13 +9,23 @@ hyperspace-proto = { path = "../proto" }
 # A single-threaded runtime on a thread of its own: the streaming threads
 # never wait on the network for it.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-# TLS through the operating system (SChannel, Security.framework, OpenSSL) and
-# its certificate store: what a company proxy that inspects TLS expects.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "native-tls"] }
-tokio-native-tls = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 socket2 = "0.6"
 getrandom = "0.3"
+
+# TLS through the operating system (SChannel, Security.framework, OpenSSL) and
+# its certificate store: what a company proxy that inspects TLS expects.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "native-tls"] }
+tokio-native-tls = "0.3"
+
+# Android has no OpenSSL to link against: rustls with the ring provider and
+# the bundled web roots, for the Android app only.
+[target.'cfg(target_os = "android")'.dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 
 [dev-dependencies]
 hyperspace-relay = { path = "../relay" }

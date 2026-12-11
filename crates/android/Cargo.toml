@@ -1,0 +1,26 @@
+[package]
+name = "hyperspace-android"
+version.workspace = true
+edition.workspace = true
+description = "hyperspace client library for the Android app (JNI)"
+publish = false
+
+[lib]
+name = "hyperspace_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+# Everything is Android-only: on other systems this is an empty library that
+# pulls nothing in. The client's session.rs and relay.rs are compiled in from
+# crates/client (see src/lib.rs), so their dependencies are listed here too.
+[target.'cfg(target_os = "android")'.dependencies]
+hyperspace-bridge = { path = "../bridge" }
+hyperspace-proto = { path = "../proto" }
+socket2 = "0.6"
+if-addrs = "0.15"
+jni = "0.21"
+libc = "0.2"
+
+[dev-dependencies]
+# The platform-neutral part (src/common.rs) is unit-tested on the build machine.
+hyperspace-proto = { path = "../proto" }

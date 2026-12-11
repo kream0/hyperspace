@@ -1,0 +1,15 @@
+# Machine-specific and generated files: never commit these.
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+# The native library is built by scripts/build-android.sh and copied here.
+app/src/main/jniLibs/
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+.idea/
+*.iml

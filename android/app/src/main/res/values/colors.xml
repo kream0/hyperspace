@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#FF101418</color>
+    <color name="surface">#FF1C232B</color>
+    <color name="text_primary">#FFECEFF1</color>
+    <color name="text_secondary">#FFA7B1BA</color>
+    <color name="accent">#FF4FC3F7</color>
+    <color name="error">#FFFF8A80</color>
+    <color name="banner">#CC2A1F00</color>
+    <color name="banner_text">#FFFFE082</color>
+    <color name="toolbar_bg">#E61C232B</color>
+    <color name="key_bg">#FF2B3540</color>
+    <color name="key_bg_active">#FF2F6F8F</color>
+    <color name="key_bg_locked">#FF4FC3F7</color>
+    <color name="handle_bg">#804FC3F7</color>
+    <color name="stats_bg">#99000000</color>
+    <color name="icon_background">#FF101418</color>
+    <color name="icon_foreground">#FFECEFF1</color>
+    <color name="icon_accent">#FF4FC3F7</color>
+</resources>

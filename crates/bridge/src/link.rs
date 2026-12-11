@@ -206,6 +206,7 @@ pub async fn open(url: &RelayUrl) -> Result<Ws, Failure> {
     let Some(tcp) = tcp else { return Err(last.into()) };
     let _ = tcp.set_nodelay(true);
 
+    #[cfg(not(target_os = "android"))]
     let stream = if url.tls() {
         let connector = tokio_native_tls::native_tls::TlsConnector::new().map_err(|e| {
             let detail = errors::detail(&e.to_string(), &format!("{e:?}"));
@@ -220,6 +221,29 @@ pub async fn open(url: &RelayUrl) -> Result<Ws, Failure> {
     } else {
         MaybeTlsStream::Plain(tcp)
     };
+    // Android has no system TLS library to link against: rustls instead,
+    // with the ring provider and the bundled web roots.
+    #[cfg(target_os = "android")]
+    let stream = if url.tls() {
+        let connector = rustls_connector().map_err(|e| {
+            let detail = errors::detail(&e.to_string(), &format!("{e:?}"));
+            format!("cannot set up secure connections on this device{detail}")
+        })?;
+        let Ok(name) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
+            let why = format!("secure connection to {host} failed: not a valid server name");
+            return Err(why.into());
+        };
+        match timeout(CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
+            Ok(Ok(tls)) => MaybeTlsStream::Rustls(tls),
+            Ok(Err(e)) => {
+                let (text, debug) = (e.to_string(), format!("{e:?}"));
+                return Err(errors::tls_error(host, port, &text, &debug).into());
+            }
+            Err(_) => return Err(format!("secure connection to {host} timed out").into()),
+        }
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
 
     let config = WebSocketConfig::default().max_message_size(Some(MAX_WS_MESSAGE)).max_frame_size(Some(MAX_WS_MESSAGE));
     match timeout(CONNECT_TIMEOUT, tokio_tungstenite::client_async_with_config(url.to_string(), stream, Some(config))).await {
@@ -229,6 +253,24 @@ pub async fn open(url: &RelayUrl) -> Result<Ws, Failure> {
         Ok(Err(e)) => Err(format!("WebSocket upgrade with {host} failed: {}", errors::clean(&e.to_string())).into()),
         Err(_) => Err(format!("WebSocket upgrade with {host} timed out").into()),
     }
+}
+
+/// The TLS client of the Android app: the ring provider, set explicitly, and
+/// the web's root certificates bundled in the library.
+#[cfg(target_os = "android")]
+fn rustls_connector() -> Result<tokio_rustls::TlsConnector, rustls::Error> {
+    use std::sync::Arc;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Deprecated since rustls 0.23.48 for want of post-quantum key exchange;
+    // ring is still the provider that cross-compiles with the NDK alone.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 /// A read error, in a line a user can act on.

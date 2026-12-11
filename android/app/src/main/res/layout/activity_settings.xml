@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:text="@string/settings"
+            android:textColor="@color/accent"
+            android:textSize="28sp" />
+
+        <TextView
+            style="@style/SettingsHeading"
+            android:text="@string/settings_layout" />
+
+        <RadioGroup
+            android:id="@+id/layoutGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <RadioButton
+                android:id="@+id/layoutUs"
+                style="@style/SettingsChoice"
+                android:text="@string/layout_us" />
+
+            <RadioButton
+                android:id="@+id/layoutFr"
+                style="@style/SettingsChoice"
+                android:text="@string/layout_fr" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/SettingsHeading"
+            android:text="@string/settings_touch" />
+
+        <RadioGroup
+            android:id="@+id/touchGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <RadioButton
+                android:id="@+id/touchTrackpad"
+                style="@style/SettingsChoice"
+                android:text="@string/touch_trackpad" />
+
+            <RadioButton
+                android:id="@+id/touchDirect"
+                style="@style/SettingsChoice"
+                android:text="@string/touch_direct" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/SettingsHeading"
+            android:text="@string/settings_fps" />
+
+        <RadioGroup
+            android:id="@+id/fpsGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/fps60"
+                style="@style/SettingsChoice"
+                android:layout_width="wrap_content"
+                android:layout_marginEnd="24dp"
+                android:text="@string/fps_60" />
+
+            <RadioButton
+                android:id="@+id/fps30"
+                style="@style/SettingsChoice"
+                android:layout_width="wrap_content"
+                android:text="@string/fps_30" />
+        </RadioGroup>
+
+        <Switch
+            android:id="@+id/stats"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:minHeight="48dp"
+            android:text="@string/settings_stats"
+            android:textColor="@color/text_primary"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/log"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:minHeight="48dp"
+            android:text="@string/settings_log" />
+
+        <TextView
+            android:id="@+id/version"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="32dp"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+    </LinearLayout>
+</ScrollView>

@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="native_missing">La bibliothèque native manque dans cette version.</string>
+
+    <!-- Écran de départ -->
+    <string name="start_explain">Sur le PC, hyperspace-host affiche une chaîne d’appairage qui commence par hs1. Collez-la ici. Traitez-la comme un mot de passe.</string>
+    <string name="pairing_hint">Chaîne d’appairage</string>
+    <string name="paste">Coller</string>
+    <string name="connect">Se connecter</string>
+    <string name="forget">Oublier ce PC</string>
+    <string name="forget_confirm_title">Oublier ce PC&#160;?</string>
+    <string name="forget_confirm_message">Il faudra une nouvelle chaîne d’appairage du PC pour vous reconnecter.</string>
+    <string name="forget_confirm_yes">Oublier</string>
+    <string name="cancel">Annuler</string>
+    <string name="settings">Réglages</string>
+    <string name="clipboard_empty">Le presse-papiers ne contient pas de texte.</string>
+    <string name="pairing_empty">Collez d’abord la chaîne d’appairage.</string>
+    <string name="paired_message">Ce téléphone est appairé avec un PC.</string>
+    <string name="forgot_done">Ce PC est oublié.</string>
+    <string name="session_ended">La session est terminée&#160;: %1$s</string>
+    <string name="session_ended_plain">La session est terminée.</string>
+
+    <!-- Réglages -->
+    <string name="settings_layout">Disposition du clavier du PC</string>
+    <string name="layout_us">QWERTY américain</string>
+    <string name="layout_fr">AZERTY français</string>
+    <string name="settings_touch">Mode tactile</string>
+    <string name="touch_trackpad">Pavé tactile</string>
+    <string name="touch_direct">Toucher direct</string>
+    <string name="settings_fps">Images par seconde</string>
+    <string name="settings_stats">Afficher les statistiques</string>
+    <string name="settings_log">Journal</string>
+    <string name="version_line">Appli %1$s · bibliothèque %2$s</string>
+    <string name="version_unknown">absente</string>
+
+    <!-- Journal -->
+    <string name="log_title">Journal</string>
+    <string name="log_copy">Copier</string>
+    <string name="log_copied">Copié, adresses et chaînes d’appairage masquées.</string>
+    <string name="log_empty">Le journal est vide.</string>
+
+    <!-- Session -->
+    <string name="connecting">Connexion…</string>
+    <string name="connecting_detail">Connexion…\n%1$s</string>
+    <string name="reconnecting">Connexion perdue, nouvelle tentative…</string>
+    <string name="input_blocked">Le PC refuse la souris et le clavier&#160;: une fenêtre y tourne en tant qu’administrateur. Lancez hyperspace-host en tant qu’administrateur sur le PC.</string>
+    <string name="back_again">Appuyez encore sur Retour pour vous déconnecter.</string>
+    <string name="decoder_failed">Ce téléphone n’arrive pas à décoder l’image.</string>
+    <string name="disconnecting">Déconnexion…</string>
+    <string name="previous_closing">Fermeture de la connexion précédente…</string>
+
+    <!-- Barre d’outils de la session -->
+    <string name="tb_keyboard">Clavier</string>
+    <string name="tb_disconnect">Déconnecter</string>
+    <string name="handle_desc">Afficher la barre d’outils</string>
+    <string name="key_esc">Échap</string>
+    <string name="key_tab">Tab</string>
+    <string name="key_ctrl">Ctrl</string>
+    <string name="key_alt">Alt</string>
+    <string name="key_shift">Maj</string>
+    <string name="key_win">Win</string>
+    <string name="key_del">Suppr</string>
+    <string name="key_home">Début</string>
+    <string name="key_end">Fin</string>
+    <string name="key_pgup">Pg préc</string>
+    <string name="key_pgdn">Pg suiv</string>
+</resources>
