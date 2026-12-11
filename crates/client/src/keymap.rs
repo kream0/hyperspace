@@ -77,8 +77,8 @@ enum Modifier {
 /// What a modifier key sends in each mode. Fn is never sent.
 fn modifier(m: Modifier, mode: Mode) -> Option<u16> {
     Some(match (m, mode) {
-        // Command: the Windows key by default (same position), or Ctrl so that
-        // Cmd+C / Cmd+V muscle memory keeps working.
+        // Command: the Windows key by default, Ctrl with --cmd-as-ctrl, Alt
+        // with --cmd-as-alt.
         (Modifier::CmdLeft, Mode::CmdAsWin) => SC_LWIN,
         (Modifier::CmdRight, Mode::CmdAsWin) => SC_RWIN,
         (Modifier::CmdLeft, Mode::CmdAsCtrl) => SC_LCTRL,
@@ -165,8 +165,10 @@ impl Held {
     }
 
     /// Every held key goes up (the window lost the focus, or the client
-    /// stops): the guard taps first, each once, then the keys, last pressed
-    /// first.
+    /// stops): the guard taps first, each once, then the keys in reverse
+    /// order of the held list. A key that goes up leaves the list by
+    /// swapping with its last entry, so this is not always the reverse of
+    /// the order they were pressed in.
     pub fn release_all(&mut self) -> Vec<InputEvent> {
         let mut guards: Vec<u16> = Vec::new();
         for g in self.keys.iter().filter_map(|&k| self.guard(k)) {
@@ -429,22 +431,15 @@ mod tests {
 
     #[test]
     fn a_lone_tap_sends_the_key_down_and_up_only() {
-        let keys = [
-            Modifier::CmdLeft,
-            Modifier::CmdRight,
-            Modifier::OptionLeft,
-            Modifier::OptionRight,
-            Modifier::ControlLeft,
-            Modifier::ControlRight,
-            Modifier::ShiftLeft,
-            Modifier::ShiftRight,
-        ];
-        for mode in MODES {
-            for m in keys {
+        // The keys that are held: Caps Lock is sent as taps, Fn never.
+        let keys: Vec<_> = TABLE.into_iter().filter(|(m, _)| !matches!(m, Modifier::CapsLock | Modifier::Fn)).collect();
+        assert_eq!(keys.len(), 8);
+        for (i, mode) in MODES.into_iter().enumerate() {
+            for &(m, row) in &keys {
+                let sc = row[i].expect("a key that is sent");
                 let mut h = Held::new(mode);
-                let sc = modifier(m, mode).unwrap();
-                assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
-                assert_eq!(press(&mut h, m, false), Some((None, ev(sc, false))), "{m:?} in {mode:?}");
+                assert_eq!(h.key(sc, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
+                assert_eq!(h.key(sc, false), Some((None, ev(sc, false))), "{m:?} in {mode:?}");
                 assert!(h.release_all().is_empty(), "{m:?} in {mode:?}");
             }
         }
@@ -520,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn held_keys_go_up_once_last_pressed_first() {
+    fn held_keys_go_up_once_in_reverse_order_of_the_held_list() {
         let mut h = Held::new(Mode::CmdAsWin);
         assert_eq!(h.key(0x2a, true), Some((None, ev(0x2a, true))));
         // A repeat is sent again, and held once.
@@ -532,6 +527,33 @@ mod tests {
         assert_eq!(h.key(0x1e, false), None);
         assert_eq!(h.key(0x1d, true), Some((None, ev(0x1d, true))));
         assert_eq!(h.release_all(), [ev(0x1d, false), ev(0x2a, false)]);
+        assert!(h.release_all().is_empty());
+        // The first key pressed goes up: the last one takes its place in the
+        // list, so the two left go up in the order they were pressed.
+        let mut h = Held::new(Mode::CmdAsWin);
+        assert_eq!(h.key(0x2a, true), Some((None, ev(0x2a, true))));
+        assert_eq!(h.key(0x1e, true), Some((None, ev(0x1e, true))));
+        assert_eq!(h.key(0x1d, true), Some((None, ev(0x1d, true))));
+        assert_eq!(h.key(0x2a, false), Some((None, ev(0x2a, false))));
+        assert_eq!(h.release_all(), [ev(0x1e, false), ev(0x1d, false)]);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn losing_the_focus_ends_a_local_shortcut() {
+        // Default mode: Ctrl+Option+Cmd+F (the F is never sent), then the
+        // window loses the focus with the three keys held.
+        let mut h = Held::new(Mode::CmdAsWin);
+        assert_eq!(h.key(0x1d, true), Some((None, ev(0x1d, true))));
+        assert_eq!(h.key(0x38, true), Some((None, ev(0x38, true))));
+        assert_eq!(h.key(0x15b, true), Some((None, ev(0x15b, true))));
+        h.shortcut_used();
+        assert_eq!(h.key(0x21, false), None);
+        assert_eq!(h.release_all(), [ev(0x11d, true), ev(0x11d, false), ev(0x15b, false), ev(0x38, false), ev(0x1d, false)]);
+        // The focus is back: a lone Command tap sends the Windows key down
+        // and up, with no guard.
+        assert_eq!(h.key(0x15b, true), Some((None, ev(0x15b, true))));
+        assert_eq!(h.key(0x15b, false), Some((None, ev(0x15b, false))));
         assert!(h.release_all().is_empty());
     }
 }
