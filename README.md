@@ -322,8 +322,9 @@ same port: there is nothing to set up.
   `--cmd-as-ctrl` so that `Cmd+V` pastes (see
   [Client shortcuts](#client-shortcuts)). With `--cmd-as-alt`, `Cmd+V`
   reaches the PC as `Alt+V`, and the host holds only `Ctrl+V`,
-  `Shift+Insert` and `Win+V` (see the next point): a paste made with `Cmd+V`
-  then does not wait for a copy from the Mac still on its way.
+  `Shift+Insert` and `Win+V` (see the next point): if that `Alt+V` pastes
+  on the PC, the paste does not wait for a copy from the Mac still on its
+  way.
 - **Pasting right after copying:** copies are sent at about 8 Mbit/s in each
   direction, next to the video, so a large image takes a while to arrive.
   If you paste on the PC from the keyboard (`Ctrl+V`, `Shift+Insert` or
