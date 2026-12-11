@@ -6,7 +6,7 @@
 //!
 //! The value is one or more cases separated by single spaces; a case is 1
 //! to 4 key names joined by `+` (see [`NAMES`]), at most 16 cases, as in
-//! `LAlt+V RAlt+V LWin+V`. The first case starts 5 s after the first
+//! `LAlt+V RAlt+V LWin+V`. The first case starts 10 s after the first
 //! session does, 50 ms go by between the events of a case and 2 s between
 //! cases; 2 s after the last event, the client stops as on Ctrl+C. A wrong
 //! value stops the client before it connects.
@@ -39,7 +39,7 @@ const NAMES: [(&str, u16); 9] = [
 const MAX_KEYS: usize = 4;
 const MAX_CASES: usize = 16;
 /// From the first session's start to the first event.
-const FIRST_WAIT: Duration = Duration::from_secs(5);
+const FIRST_WAIT: Duration = Duration::from_secs(10);
 /// Between two events of a case.
 const KEY_WAIT: Duration = Duration::from_millis(50);
 /// From a case's last event to the next case's first.
@@ -348,12 +348,12 @@ mod tests {
     }
 
     #[test]
-    fn the_timeline_waits_5_s_then_50_ms_in_a_case_and_2_s_between_cases() {
+    fn the_timeline_waits_10_s_then_50_ms_in_a_case_and_2_s_between_cases() {
         let ms = Duration::from_millis;
         assert_eq!(
             timeline("LAlt+V RAlt+V LAlt RCtrl LWin+V"),
             vec![
-                (ms(5000), 0x38, true),
+                (ms(10_000), 0x38, true),
                 (ms(50), 0x2f, true),
                 (ms(50), 0x2f, false),
                 (ms(50), 0x38, false),
@@ -389,10 +389,10 @@ mod tests {
         p.begin(1_000_000);
         // A later session keeps the plan's clock.
         p.begin(3_000_000);
-        assert_eq!(p.due(), Some(6_000_000));
-        assert_eq!(p.tick(5_999_999), Tick::Wait);
+        assert_eq!(p.due(), Some(11_000_000));
+        assert_eq!(p.tick(10_999_999), Tick::Wait);
         let mut got = Vec::new();
-        let mut now = 6_000_000;
+        let mut now = 11_000_000;
         loop {
             match p.tick(now) {
                 Tick::Wait => now += 1_000,
@@ -403,23 +403,23 @@ mod tests {
         assert_eq!(
             got,
             [
-                (6_000_000, 0x38, true, true, false),
-                (6_050_000, 0x2f, true, false, false),
-                (6_100_000, 0x2f, false, false, false),
-                (6_150_000, 0x38, false, false, false),
-                (8_150_000, 0x11d, true, true, false),
-                (8_200_000, 0x11d, false, false, true),
+                (11_000_000, 0x38, true, true, false),
+                (11_050_000, 0x2f, true, false, false),
+                (11_100_000, 0x2f, false, false, false),
+                (11_150_000, 0x38, false, false, false),
+                (13_150_000, 0x11d, true, true, false),
+                (13_200_000, 0x11d, false, false, true),
             ]
         );
         // The stop comes 2 s after the last event, and only once.
-        assert_eq!(now, 10_200_000);
+        assert_eq!(now, 15_200_000);
         assert_eq!(p.due(), None);
         assert_eq!(p.tick(u64::MAX), Tick::Wait);
         // A late wake-up delays what follows: no gap is shorter than planned.
         let mut p = Player::new(cases("LAlt+V"));
         p.begin(0);
-        assert!(matches!(p.tick(5_030_000), Tick::Key { .. }));
-        assert_eq!(p.due(), Some(5_080_000));
+        assert!(matches!(p.tick(10_030_000), Tick::Key { .. }));
+        assert_eq!(p.due(), Some(10_080_000));
     }
 
     #[test]
