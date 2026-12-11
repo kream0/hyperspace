@@ -1,6 +1,12 @@
 //! Physical key -> PC "set 1" scancode. Keys are forwarded by position, so
 //! the host's keyboard layout decides which character each key produces.
+//!
+//! Only the macOS window reads keys (`scancode` and its key codes are macOS
+//! only); the keyboard modes, the modifier keys and the keys held on the PC
+//! build everywhere, so every platform's tests check them.
 
+use hyperspace_proto::input::InputEvent;
+#[cfg(target_os = "macos")]
 use winit::keyboard::KeyCode;
 
 /// Extended-key flag (0xE0 prefix) understood by the host.
@@ -9,9 +15,191 @@ pub const EXT: u16 = 0x100;
 pub const SC_LCTRL: u16 = 0x1d;
 pub const SC_RCTRL: u16 = EXT | 0x1d;
 pub const SC_CAPS: u16 = 0x3a;
+const SC_LSHIFT: u16 = 0x2a;
+const SC_RSHIFT: u16 = 0x36;
+const SC_LALT: u16 = 0x38;
+const SC_RALT: u16 = EXT | 0x38;
+const SC_LWIN: u16 = EXT | 0x5b;
+const SC_RWIN: u16 = EXT | 0x5c;
 
-pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
+/// What right Command sends with --cmd-as-alt: right Alt, on the same side
+/// as the right Ctrl it sends with --cmd-as-ctrl. Provisional: may change.
+const RIGHT_CMD_AS_ALT: u16 = SC_RALT;
+
+/// The key tapped before a Windows key goes up when its press and release
+/// did not come from typing (see `Held`): a harmless key.
+const WIN_GUARD: u16 = SC_RCTRL;
+
+/// The key tapped before the Alt that Command sends with --cmd-as-alt goes
+/// up, in the same cases as `WIN_GUARD`: none, so nothing extra is sent.
+/// Provisional: may change.
+const ALT_GUARD: Option<u16> = None;
+
+/// What the Command and Option keys send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The default: Command as the Windows key, Option as Alt.
+    CmdAsWin,
+    /// --cmd-as-ctrl: Command as Ctrl, Option as Alt.
+    CmdAsCtrl,
+    /// --cmd-as-alt: Command as Alt, Option as the Windows key.
+    CmdAsAlt,
+}
+
+impl Mode {
+    /// The mode once one more keyboard option is read: --cmd-as-ctrl and
+    /// --cmd-as-alt are refused together, in either order. The same option
+    /// twice is the option once.
+    pub fn with(self, option: Mode) -> Result<Mode, String> {
+        match (self, option) {
+            (Mode::CmdAsWin, m) | (m, Mode::CmdAsWin) => Ok(m),
+            (a, b) if a == b => Ok(a),
+            _ => Err("--cmd-as-alt and --cmd-as-ctrl cannot be used together".into()),
+        }
+    }
+}
+
+/// The Mac's modifier keys, by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modifier {
+    CmdLeft,
+    CmdRight,
+    OptionLeft,
+    OptionRight,
+    ControlLeft,
+    ControlRight,
+    ShiftLeft,
+    ShiftRight,
+    CapsLock,
+    Fn,
+}
+
+/// What a modifier key sends in each mode. Fn is never sent.
+fn modifier(m: Modifier, mode: Mode) -> Option<u16> {
+    Some(match (m, mode) {
+        // Command: the Windows key by default (same position), or Ctrl so that
+        // Cmd+C / Cmd+V muscle memory keeps working.
+        (Modifier::CmdLeft, Mode::CmdAsWin) => SC_LWIN,
+        (Modifier::CmdRight, Mode::CmdAsWin) => SC_RWIN,
+        (Modifier::CmdLeft, Mode::CmdAsCtrl) => SC_LCTRL,
+        (Modifier::CmdRight, Mode::CmdAsCtrl) => SC_RCTRL,
+        // --cmd-as-alt: Command as Alt, Option as the Windows key.
+        (Modifier::CmdLeft, Mode::CmdAsAlt) => SC_LALT,
+        (Modifier::CmdRight, Mode::CmdAsAlt) => RIGHT_CMD_AS_ALT,
+        (Modifier::OptionLeft, Mode::CmdAsAlt) => SC_LWIN,
+        (Modifier::OptionRight, Mode::CmdAsAlt) => SC_RWIN,
+        (Modifier::OptionLeft, _) => SC_LALT,
+        (Modifier::OptionRight, _) => SC_RALT,
+        (Modifier::ControlLeft, _) => SC_LCTRL,
+        (Modifier::ControlRight, _) => SC_RCTRL,
+        (Modifier::ShiftLeft, _) => SC_LSHIFT,
+        (Modifier::ShiftRight, _) => SC_RSHIFT,
+        (Modifier::CapsLock, _) => SC_CAPS,
+        (Modifier::Fn, _) => return None,
+    })
+}
+
+/// A key down and up.
+fn tap(sc: u16) -> [InputEvent; 2] {
+    [InputEvent::Key { scancode: sc, down: true }, InputEvent::Key { scancode: sc, down: false }]
+}
+
+/// The keys held down on the PC. A Windows key that goes down and up with
+/// nothing in between opens the Start menu. When that "tap" is an artefact
+/// (Cmd+Tab away from the window, a local shortcut), a harmless key is
+/// slipped in before the release. The guard follows the key sent, whichever
+/// Mac key sends it.
+pub struct Held {
+    mode: Mode,
+    keys: Vec<u16>,
+    /// A local shortcut was used while keys were held.
+    shortcut: bool,
+}
+
+impl Held {
+    pub fn new(mode: Mode) -> Held {
+        Held { mode, keys: Vec::new(), shortcut: false }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// A local shortcut was used: the next guarded key to go up gets its
+    /// guard first.
+    pub fn shortcut_used(&mut self) {
+        self.shortcut = true;
+    }
+
+    /// The key tapped before `sc` goes up after an artefact, if any.
+    fn guard(&self, sc: u16) -> Option<u16> {
+        let from_command = |m| modifier(m, self.mode) == Some(sc);
+        match sc {
+            SC_LWIN | SC_RWIN => Some(WIN_GUARD),
+            _ if self.mode == Mode::CmdAsAlt && (from_command(Modifier::CmdLeft) || from_command(Modifier::CmdRight)) => {
+                ALT_GUARD
+            }
+            _ => None,
+        }
+    }
+
+    /// A key goes down or up. Returns the guard tap to send first, in a
+    /// datagram of its own, if this release needs one, then the key event;
+    /// `None` for the release of a key that was never sent (local shortcut).
+    pub fn key(&mut self, sc: u16, down: bool) -> Option<(Option<[InputEvent; 2]>, InputEvent)> {
+        let mut first = None;
+        if down {
+            if !self.keys.contains(&sc) {
+                self.keys.push(sc);
+            }
+        } else {
+            if let Some(g) = self.guard(sc) {
+                if std::mem::take(&mut self.shortcut) && self.keys.contains(&sc) {
+                    first = Some(tap(g));
+                }
+            }
+            let i = self.keys.iter().position(|&k| k == sc)?;
+            self.keys.swap_remove(i);
+        }
+        Some((first, InputEvent::Key { scancode: sc, down }))
+    }
+
+    /// Every held key goes up (the window lost the focus, or the client
+    /// stops): the guard taps first, each once, then the keys, last pressed
+    /// first.
+    pub fn release_all(&mut self) -> Vec<InputEvent> {
+        let mut guards: Vec<u16> = Vec::new();
+        for g in self.keys.iter().filter_map(|&k| self.guard(k)) {
+            if !guards.contains(&g) {
+                guards.push(g);
+            }
+        }
+        self.shortcut = false;
+        let mut evs: Vec<InputEvent> = guards.into_iter().flat_map(tap).collect();
+        evs.extend(self.keys.drain(..).rev().map(|scancode| InputEvent::Key { scancode, down: false }));
+        evs
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn scancode(key: KeyCode, mode: Mode) -> Option<u16> {
     use KeyCode::*;
+    let m = match key {
+        SuperLeft => Some(Modifier::CmdLeft),
+        SuperRight => Some(Modifier::CmdRight),
+        AltLeft => Some(Modifier::OptionLeft),
+        AltRight => Some(Modifier::OptionRight),
+        ControlLeft => Some(Modifier::ControlLeft),
+        ControlRight => Some(Modifier::ControlRight),
+        ShiftLeft => Some(Modifier::ShiftLeft),
+        ShiftRight => Some(Modifier::ShiftRight),
+        CapsLock => Some(Modifier::CapsLock),
+        KeyCode::Fn => Some(Modifier::Fn),
+        _ => None,
+    };
+    if let Some(m) = m {
+        return modifier(m, mode);
+    }
     Some(match key {
         Escape => 0x01,
         Digit1 => 0x02,
@@ -41,7 +229,6 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         BracketLeft => 0x1a,
         BracketRight => 0x1b,
         Enter => 0x1c,
-        ControlLeft => SC_LCTRL,
         KeyA => 0x1e,
         KeyS => 0x1f,
         KeyD => 0x20,
@@ -54,7 +241,6 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         Semicolon => 0x27,
         Quote => 0x28,
         Backquote => 0x29,
-        ShiftLeft => 0x2a,
         Backslash => 0x2b,
         KeyZ => 0x2c,
         KeyX => 0x2d,
@@ -66,11 +252,8 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         Comma => 0x33,
         Period => 0x34,
         Slash => 0x35,
-        ShiftRight => 0x36,
         NumpadMultiply => 0x37,
-        AltLeft => 0x38,
         Space => 0x39,
-        CapsLock => SC_CAPS,
         F1 => 0x3b,
         F2 => 0x3c,
         F3 => 0x3d,
@@ -119,7 +302,6 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         MediaTrackPrevious => EXT | 0x10,
         MediaTrackNext => EXT | 0x19,
         NumpadEnter => EXT | 0x1c,
-        ControlRight => SC_RCTRL,
         AudioVolumeMute => EXT | 0x20,
         MediaPlayPause => EXT | 0x22,
         MediaStop => EXT | 0x24,
@@ -127,7 +309,6 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         AudioVolumeUp => EXT | 0x30,
         NumpadDivide => EXT | 0x35,
         PrintScreen => EXT | 0x37,
-        AltRight => EXT | 0x38,
         Home => EXT | 0x47,
         ArrowUp => EXT | 0x48,
         PageUp => EXT | 0x49,
@@ -138,23 +319,219 @@ pub fn scancode(key: KeyCode, cmd_as_ctrl: bool) -> Option<u16> {
         PageDown => EXT | 0x51,
         Insert => EXT | 0x52,
         Delete => EXT | 0x53,
-        // Command: the Windows key by default (same position), or Ctrl so that
-        // Cmd+C / Cmd+V muscle memory keeps working.
-        SuperLeft => {
-            if cmd_as_ctrl {
-                SC_LCTRL
-            } else {
-                EXT | 0x5b
-            }
-        }
-        SuperRight => {
-            if cmd_as_ctrl {
-                SC_RCTRL
-            } else {
-                EXT | 0x5c
-            }
-        }
         ContextMenu => EXT | 0x5d,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [Mode; 3] = [Mode::CmdAsWin, Mode::CmdAsCtrl, Mode::CmdAsAlt];
+
+    /// Each Mac modifier key and what the PC receives in each mode, written
+    /// out: 0x15b / 0x15c left / right Windows, 0x38 / 0x138 left / right
+    /// Alt, 0x1d / 0x11d left / right Ctrl, 0x2a / 0x36 left / right Shift,
+    /// 0x3a Caps Lock, None: nothing sent.
+    const TABLE: [(Modifier, [Option<u16>; 3]); 10] = [
+        // Mac key               default      --cmd-as-ctrl  --cmd-as-alt
+        (Modifier::CmdLeft, [Some(0x15b), Some(0x1d), Some(0x38)]),
+        (Modifier::CmdRight, [Some(0x15c), Some(0x11d), Some(0x138)]),
+        (Modifier::OptionLeft, [Some(0x38), Some(0x38), Some(0x15b)]),
+        (Modifier::OptionRight, [Some(0x138), Some(0x138), Some(0x15c)]),
+        (Modifier::ControlLeft, [Some(0x1d), Some(0x1d), Some(0x1d)]),
+        (Modifier::ControlRight, [Some(0x11d), Some(0x11d), Some(0x11d)]),
+        (Modifier::ShiftLeft, [Some(0x2a), Some(0x2a), Some(0x2a)]),
+        (Modifier::ShiftRight, [Some(0x36), Some(0x36), Some(0x36)]),
+        (Modifier::CapsLock, [Some(0x3a), Some(0x3a), Some(0x3a)]),
+        (Modifier::Fn, [None, None, None]),
+    ];
+
+    /// The guard's tap: right Ctrl down and up.
+    const GUARD: [InputEvent; 2] =
+        [InputEvent::Key { scancode: 0x11d, down: true }, InputEvent::Key { scancode: 0x11d, down: false }];
+
+    fn ev(scancode: u16, down: bool) -> InputEvent {
+        InputEvent::Key { scancode, down }
+    }
+
+    /// Mac key `m` goes down or up, sent as `h`'s mode sends it.
+    fn press(h: &mut Held, m: Modifier, down: bool) -> Option<(Option<[InputEvent; 2]>, InputEvent)> {
+        let sc = modifier(m, h.mode()).expect("a key that is sent");
+        h.key(sc, down)
+    }
+
+    #[test]
+    fn each_modifier_key_sends_the_table_in_each_mode() {
+        for (m, row) in TABLE {
+            for (mode, want) in MODES.into_iter().zip(row) {
+                assert_eq!(modifier(m, mode), want, "{m:?} in {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fn_sends_nothing_in_any_mode() {
+        for mode in MODES {
+            assert_eq!(modifier(Modifier::Fn, mode), None, "{mode:?}");
+        }
+    }
+
+    /// The same table through the key codes the window receives.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_mac_key_code_sends_the_table_in_each_mode() {
+        let codes = [
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+            KeyCode::CapsLock,
+            KeyCode::Fn,
+        ];
+        for (code, (m, row)) in codes.into_iter().zip(TABLE) {
+            for (mode, want) in MODES.into_iter().zip(row) {
+                assert_eq!(scancode(code, mode), want, "{code:?} ({m:?}) in {mode:?}");
+            }
+        }
+        // Other keys are the same in every mode.
+        for mode in MODES {
+            assert_eq!(scancode(KeyCode::KeyC, mode), Some(0x2e), "{mode:?}");
+            assert_eq!(scancode(KeyCode::KeyV, mode), Some(0x2f), "{mode:?}");
+            assert_eq!(scancode(KeyCode::Tab, mode), Some(0x0f), "{mode:?}");
+            assert_eq!(scancode(KeyCode::ContextMenu, mode), Some(0x15d), "{mode:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_fn_key_code_sends_nothing_in_any_mode() {
+        for mode in MODES {
+            assert_eq!(scancode(KeyCode::Fn, mode), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_options_combine_only_with_themselves() {
+        let refused = Err("--cmd-as-alt and --cmd-as-ctrl cannot be used together".to_string());
+        assert_eq!(Mode::CmdAsCtrl.with(Mode::CmdAsAlt), refused);
+        assert_eq!(Mode::CmdAsAlt.with(Mode::CmdAsCtrl), refused);
+        for mode in MODES {
+            assert_eq!(Mode::CmdAsWin.with(mode), Ok(mode), "{mode:?}");
+            assert_eq!(mode.with(mode), Ok(mode), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_tap_sends_the_key_down_and_up_only() {
+        let keys = [
+            Modifier::CmdLeft,
+            Modifier::CmdRight,
+            Modifier::OptionLeft,
+            Modifier::OptionRight,
+            Modifier::ControlLeft,
+            Modifier::ControlRight,
+            Modifier::ShiftLeft,
+            Modifier::ShiftRight,
+        ];
+        for mode in MODES {
+            for m in keys {
+                let mut h = Held::new(mode);
+                let sc = modifier(m, mode).unwrap();
+                assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
+                assert_eq!(press(&mut h, m, false), Some((None, ev(sc, false))), "{m:?} in {mode:?}");
+                assert!(h.release_all().is_empty(), "{m:?} in {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_cmd_as_alt_the_start_menu_guard_follows_option() {
+        // Option sends the Windows key: held when the window loses the
+        // focus, it goes up behind the guard.
+        for (m, sc) in [(Modifier::OptionLeft, 0x15b), (Modifier::OptionRight, 0x15c)] {
+            let mut h = Held::new(Mode::CmdAsAlt);
+            assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?}");
+            assert_eq!(h.release_all(), [GUARD[0], GUARD[1], ev(sc, false)], "{m:?}");
+        }
+        // Command sends Alt: no Windows guard, and no Alt guard either.
+        for (m, sc) in [(Modifier::CmdLeft, 0x38), (Modifier::CmdRight, 0x138)] {
+            let mut h = Held::new(Mode::CmdAsAlt);
+            assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?}");
+            assert_eq!(h.release_all(), [ev(sc, false)], "{m:?}");
+        }
+        // A local shortcut (Control, Option and Command held, then a letter
+        // that is never sent): Option's release is guarded, Command's is not.
+        let mut h = Held::new(Mode::CmdAsAlt);
+        assert_eq!(press(&mut h, Modifier::ControlLeft, true), Some((None, ev(0x1d, true))));
+        assert_eq!(press(&mut h, Modifier::OptionLeft, true), Some((None, ev(0x15b, true))));
+        assert_eq!(press(&mut h, Modifier::CmdLeft, true), Some((None, ev(0x38, true))));
+        h.shortcut_used();
+        assert_eq!(h.key(0x21, false), None);
+        assert_eq!(press(&mut h, Modifier::CmdLeft, false), Some((None, ev(0x38, false))));
+        assert_eq!(press(&mut h, Modifier::OptionLeft, false), Some((Some(GUARD), ev(0x15b, false))));
+        assert_eq!(press(&mut h, Modifier::ControlLeft, false), Some((None, ev(0x1d, false))));
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn without_cmd_as_alt_the_start_menu_guard_is_as_before() {
+        // Default: Command sends the Windows key and is guarded, Option is not.
+        for (m, sc) in [(Modifier::CmdLeft, 0x15b), (Modifier::CmdRight, 0x15c)] {
+            let mut h = Held::new(Mode::CmdAsWin);
+            assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?}");
+            assert_eq!(h.release_all(), [GUARD[0], GUARD[1], ev(sc, false)], "{m:?}");
+        }
+        // --cmd-as-ctrl: Command sends Ctrl, not guarded.
+        for (m, sc) in [(Modifier::CmdLeft, 0x1d), (Modifier::CmdRight, 0x11d)] {
+            let mut h = Held::new(Mode::CmdAsCtrl);
+            assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?}");
+            assert_eq!(h.release_all(), [ev(sc, false)], "{m:?}");
+        }
+        for mode in [Mode::CmdAsWin, Mode::CmdAsCtrl] {
+            for (m, sc) in [(Modifier::OptionLeft, 0x38), (Modifier::OptionRight, 0x138)] {
+                let mut h = Held::new(mode);
+                assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
+                assert_eq!(h.release_all(), [ev(sc, false)], "{m:?} in {mode:?}");
+            }
+        }
+        // Both Windows keys held: one guard.
+        let mut h = Held::new(Mode::CmdAsWin);
+        press(&mut h, Modifier::CmdLeft, true);
+        press(&mut h, Modifier::CmdRight, true);
+        assert_eq!(h.release_all(), [GUARD[0], GUARD[1], ev(0x15c, false), ev(0x15b, false)]);
+        // A local shortcut: the first Windows key to go up after it is
+        // guarded, once; other keys going up leave it waiting.
+        let mut h = Held::new(Mode::CmdAsWin);
+        press(&mut h, Modifier::ControlLeft, true);
+        press(&mut h, Modifier::OptionLeft, true);
+        press(&mut h, Modifier::CmdLeft, true);
+        h.shortcut_used();
+        assert_eq!(press(&mut h, Modifier::OptionLeft, false), Some((None, ev(0x38, false))));
+        assert_eq!(press(&mut h, Modifier::CmdLeft, false), Some((Some(GUARD), ev(0x15b, false))));
+        assert_eq!(press(&mut h, Modifier::CmdLeft, true), Some((None, ev(0x15b, true))));
+        assert_eq!(press(&mut h, Modifier::CmdLeft, false), Some((None, ev(0x15b, false))));
+        assert_eq!(h.release_all(), [ev(0x1d, false)]);
+    }
+
+    #[test]
+    fn held_keys_go_up_once_last_pressed_first() {
+        let mut h = Held::new(Mode::CmdAsWin);
+        assert_eq!(h.key(0x2a, true), Some((None, ev(0x2a, true))));
+        // A repeat is sent again, and held once.
+        assert_eq!(h.key(0x1e, true), Some((None, ev(0x1e, true))));
+        assert_eq!(h.key(0x1e, true), Some((None, ev(0x1e, true))));
+        // A key that was never sent goes up unsent.
+        assert_eq!(h.key(0x21, false), None);
+        assert_eq!(h.key(0x1e, false), Some((None, ev(0x1e, false))));
+        assert_eq!(h.key(0x1e, false), None);
+        assert_eq!(h.key(0x1d, true), Some((None, ev(0x1d, true))));
+        assert_eq!(h.release_all(), [ev(0x1d, false), ev(0x2a, false)]);
+        assert!(h.release_all().is_empty());
+    }
 }

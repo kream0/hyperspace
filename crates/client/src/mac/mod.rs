@@ -12,7 +12,7 @@ mod video;
 // The pasteboard as the sessions' clipboard, once `run` has set it up.
 pub(crate) use clip::installed as clipboard;
 
-use crate::keymap::{scancode, EXT, SC_CAPS, SC_RCTRL};
+use crate::keymap::{scancode, Held, SC_CAPS};
 use crate::session::{self, Exit, Handler, InputTx, Stats};
 use crate::Args;
 use hyperspace_proto::cursor::CursorShape;
@@ -184,9 +184,6 @@ impl Handler for NetHandler {
     }
 }
 
-const SC_LWIN: u16 = EXT | 0x5b;
-const SC_RWIN: u16 = EXT | 0x5c;
-
 fn caps_lock_on() -> bool {
     CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).contains(CGEventFlags::MaskAlphaShift)
 }
@@ -199,7 +196,8 @@ struct Running {
     shared: Arc<UiShared>,
     net: Option<JoinHandle<()>>,
     mods: ModifiersState,
-    pressed: Vec<u16>,
+    /// The keys held down on the PC.
+    held: Held,
     buttons: u8,
     wheel: (f64, f64),
     title: String,
@@ -213,8 +211,6 @@ struct Running {
     input_blocked: bool,
     fallback_video: (u32, u32),
     caps: bool,
-    /// A local shortcut was used while Command was held.
-    mask_win: bool,
     /// A copy was just read from the pasteboard: the next input waits until
     /// it is on its way, so a paste that follows finds it on the PC.
     clip_wait: bool,
@@ -360,7 +356,7 @@ impl App {
             shared,
             net: Some(net),
             mods: ModifiersState::empty(),
-            pressed: Vec::new(),
+            held: Held::new(self.args.key_mode),
             buttons: 0,
             wheel: (0.0, 0.0),
             title,
@@ -372,7 +368,6 @@ impl App {
             input_blocked: false,
             fallback_video: (w.width as u32, w.height as u32),
             caps: caps_lock_on(),
-            mask_win: false,
             clip_wait: false,
         })
     }
@@ -403,13 +398,6 @@ impl Running {
         letterbox(s.width as f64, s.height as f64, vw, vh)
     }
 
-    /// A Windows key that goes down and up with nothing in between opens the
-    /// Start menu. When that "tap" is an artefact (Cmd+Tab away from the
-    /// window, a local shortcut), slip a harmless key in before the release.
-    fn win_mask() -> [InputEvent; 2] {
-        [InputEvent::Key { scancode: SC_RCTRL, down: true }, InputEvent::Key { scancode: SC_RCTRL, down: false }]
-    }
-
     /// macOS reports Caps Lock as a state, not a key: mirror changes as taps.
     fn sync_caps(&mut self) {
         let caps = caps_lock_on();
@@ -423,12 +411,7 @@ impl Running {
     }
 
     fn release_all(&mut self) {
-        let mut evs: Vec<InputEvent> = Vec::new();
-        if self.pressed.iter().any(|&k| k == SC_LWIN || k == SC_RWIN) {
-            evs.extend(Self::win_mask());
-        }
-        self.mask_win = false;
-        evs.extend(self.pressed.drain(..).rev().map(|scancode| InputEvent::Key { scancode, down: false }));
+        let mut evs: Vec<InputEvent> = self.held.release_all();
         for button in 0..8u8 {
             if self.buttons & (1 << button) != 0 {
                 evs.push(InputEvent::Button { button, down: false });
@@ -470,7 +453,7 @@ impl Running {
         }
     }
 
-    fn on_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent, cmd_as_ctrl: bool) {
+    fn on_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         if self.clip_wait
             && matches!(
                 event,
@@ -566,7 +549,7 @@ impl Running {
                     if let Key::Character(c) = event.key_without_modifiers() {
                         let c = c.to_lowercase();
                         if matches!(c.as_str(), "f" | "s") {
-                            self.mask_win = true;
+                            self.held.shortcut_used();
                         }
                         match c.as_str() {
                             "q" => return self.begin_stop(el),
@@ -591,25 +574,20 @@ impl Running {
                     }
                 }
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                let Some(sc) = scancode(code, cmd_as_ctrl) else { return };
+                let Some(sc) = scancode(code, self.held.mode()) else { return };
                 if sc == SC_CAPS {
                     return self.sync_caps();
                 }
                 if down {
                     self.sync_caps();
-                } else if (sc == SC_LWIN || sc == SC_RWIN) && std::mem::take(&mut self.mask_win) && self.pressed.contains(&sc) {
-                    self.input.send_all(&Self::win_mask());
                 }
-                if down {
-                    if !self.pressed.contains(&sc) {
-                        self.pressed.push(sc);
-                    }
-                } else if let Some(i) = self.pressed.iter().position(|&k| k == sc) {
-                    self.pressed.swap_remove(i);
-                } else {
+                let Some((guard, key)) = self.held.key(sc, down) else {
                     return; // release of a key we never forwarded (local shortcut)
+                };
+                if let Some(tap) = guard {
+                    self.input.send_all(&tap);
                 }
-                self.input.send(InputEvent::Key { scancode: sc, down });
+                self.input.send(key);
             }
             _ => {}
         }
@@ -637,9 +615,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let cmd_as_ctrl = self.args.cmd_as_ctrl;
         if let Some(r) = self.running.as_mut() {
-            r.on_window_event(el, event, cmd_as_ctrl);
+            r.on_window_event(el, event);
         }
     }
 

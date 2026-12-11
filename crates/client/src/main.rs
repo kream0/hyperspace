@@ -2,7 +2,9 @@
 
 mod clipboard;
 mod headless;
-#[cfg(target_os = "macos")]
+// The window that reads keys is macOS only; the rest of keymap builds
+// everywhere for its tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -37,6 +39,8 @@ OPTIONS:
     --config-dir <DIR>    Where the remembered host is kept
     --fullscreen          Start in fullscreen
     --cmd-as-ctrl         Send the Command key as Ctrl instead of the Windows key
+    --cmd-as-alt          Send the Command key as Alt and the Option key as the
+                          Windows key (not with --cmd-as-ctrl)
     --no-clipboard        Do not share the clipboard with the host
     --stats               Print stream statistics every second
     --headless            No window: receive and validate the stream only
@@ -69,7 +73,8 @@ pub struct Args {
     pub codecs: u8,
     pub max_datagram: u16,
     pub fullscreen: bool,
-    pub cmd_as_ctrl: bool,
+    /// What the Command and Option keys send (--cmd-as-ctrl, --cmd-as-alt).
+    pub key_mode: keymap::Mode,
     pub no_clipboard: bool,
     pub stats: bool,
     pub headless: bool,
@@ -86,14 +91,13 @@ pub struct Args {
     pub pairing_relay: Option<String>,
 }
 
-fn parse_args() -> Result<Option<Args>, String> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut dir = config_dir();
     let mut a = Args::defaults();
     a.test_paste = std::env::var_os(session::TEST_PASTE_ENV).is_some_and(|v| !v.is_empty());
     let mut relay_arg = relay::RelayArg::Unset;
     let mut relay_check: Option<String> = None;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -139,7 +143,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--config-dir" => dir = val("--config-dir")?.into(),
             "--fullscreen" => a.fullscreen = true,
-            "--cmd-as-ctrl" => a.cmd_as_ctrl = true,
+            "--cmd-as-ctrl" => a.key_mode = a.key_mode.with(keymap::Mode::CmdAsCtrl)?,
+            "--cmd-as-alt" => a.key_mode = a.key_mode.with(keymap::Mode::CmdAsAlt)?,
             "--no-clipboard" => a.no_clipboard = true,
             "--stats" => a.stats = true,
             "--headless" => a.headless = true,
@@ -238,7 +243,7 @@ impl Args {
             codecs: wire::CODEC_MASK_ALL,
             max_datagram: 0,
             fullscreen: false,
-            cmd_as_ctrl: false,
+            key_mode: keymap::Mode::CmdAsWin,
             no_clipboard: false,
             stats: false,
             headless: !cfg!(target_os = "macos"),
@@ -304,7 +309,7 @@ fn remembered(key: &Key, learned: &[String], relay: Option<&str>) -> Pairing {
 }
 
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(a)) => a,
         Ok(None) => return,
         Err(e) => {
@@ -404,6 +409,58 @@ mod tests {
         let p = remembered(&key, &with_relay, Some("wss://relay.example/v1"));
         assert_eq!(p.addrs.iter().filter(|a| a.starts_with("relay=")).count(), 1);
         assert_eq!(p.addresses().count(), 2);
+    }
+
+    fn parse(list: &[&str]) -> Result<Option<Args>, String> {
+        parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("hyperspace-client-{name}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn cmd_as_alt_and_cmd_as_ctrl_are_refused_together() {
+        let refused = Some("--cmd-as-alt and --cmd-as-ctrl cannot be used together");
+        for flags in [["--cmd-as-alt", "--cmd-as-ctrl"], ["--cmd-as-ctrl", "--cmd-as-alt"]] {
+            assert_eq!(parse(&flags).err().as_deref(), refused, "{flags:?}");
+        }
+        // Refused while the options are read: a pairing on the same line is
+        // not saved.
+        let dir = scratch_dir("keys-refused");
+        let d = dir.to_str().unwrap();
+        let s = Pairing { key: Key::from_bytes([6; 32]), addrs: vec!["192.0.2.8/45800".into()] }.encode();
+        for flags in [["--cmd-as-alt", "--cmd-as-ctrl"], ["--cmd-as-ctrl", "--cmd-as-alt"]] {
+            let mut list = vec!["--config-dir", d, "pair", s.as_str()];
+            list.extend(flags);
+            assert_eq!(parse(&list).err().as_deref(), refused, "{flags:?}");
+            assert!(!dir.exists(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn each_keyboard_option_alone_is_accepted() {
+        let dir = scratch_dir("keys");
+        let p = Pairing { key: Key::from_bytes([7; 32]), addrs: vec!["192.0.2.9/45800".into()] };
+        p.save(&dir.join("host.txt")).unwrap();
+        let d = dir.to_str().unwrap();
+        let mode_of = |flags: &[&str]| {
+            let mut list = vec!["--config-dir", d];
+            list.extend_from_slice(flags);
+            parse(&list).map(|a| a.map(|a| a.key_mode))
+        };
+        assert_eq!(mode_of(&[]), Ok(Some(keymap::Mode::CmdAsWin)));
+        assert_eq!(mode_of(&["--cmd-as-ctrl"]), Ok(Some(keymap::Mode::CmdAsCtrl)));
+        assert_eq!(mode_of(&["--cmd-as-alt"]), Ok(Some(keymap::Mode::CmdAsAlt)));
+        // The same option twice, as before.
+        assert_eq!(mode_of(&["--cmd-as-ctrl", "--cmd-as-ctrl"]), Ok(Some(keymap::Mode::CmdAsCtrl)));
+        assert_eq!(mode_of(&["--cmd-as-alt", "--cmd-as-alt"]), Ok(Some(keymap::Mode::CmdAsAlt)));
+        // Nothing about the keys is saved: the folder holds the pairing only.
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["host.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
