@@ -1,0 +1,11 @@
+[package]
+name = "hyperspace-client-core"
+version.workspace = true
+edition.workspace = true
+description = "hyperspace client without the window: connects to the host, runs the sessions and the relay link, and keeps the keys held on the PC"
+
+[dependencies]
+hyperspace-bridge = { path = "../bridge" }
+hyperspace-proto = { path = "../proto" }
+socket2 = "0.6"
+if-addrs = "0.15"

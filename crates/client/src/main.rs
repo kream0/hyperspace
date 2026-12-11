@@ -8,9 +8,8 @@ mod headless;
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
-mod relay;
-mod session;
 
+use hyperspace_client_core::{relay, session};
 use hyperspace_proto::pairing::{config_dir, resolve_addr, Pairing};
 use hyperspace_proto::secure::Key;
 use hyperspace_proto::{wire, Codec, DEFAULT_PORT};

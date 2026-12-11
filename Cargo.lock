@@ -837,8 +837,8 @@ name = "hyperspace-client"
 version = "0.5.0"
 dependencies = [
  "hyperspace-bridge",
+ "hyperspace-client-core",
  "hyperspace-proto",
- "if-addrs",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -849,8 +849,17 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-video-toolbox",
  "raw-window-metal",
- "socket2",
  "winit",
+]
+
+[[package]]
+name = "hyperspace-client-core"
+version = "0.5.0"
+dependencies = [
+ "hyperspace-bridge",
+ "hyperspace-proto",
+ "if-addrs",
+ "socket2",
 ]
 
 [[package]]
