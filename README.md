@@ -287,7 +287,9 @@ same port: there is nothing to set up.
 - **When a copy goes:** on the PC, shortly after it is made. On the Mac, the
   client reads the clipboard when its window comes to the front, and once
   when the session starts if the window is already in front (from the code;
-  not yet tried on a Mac in use): copy in a Mac app, then click back into
+  in real use, text copied on a Mac has reached a 0.4.0 host on a PC, per
+  the host's log, but when the client reads the clipboard has not been
+  checked on a Mac in use): copy in a Mac app, then click back into
   the hyperspace window. The client does not watch the Mac's clipboard in
   the background, so a copy made while its window stays in front goes the
   next time the window comes to the front.
@@ -318,7 +320,10 @@ same port: there is nothing to set up.
   reaches the PC as `Win+V`, which opens Windows' clipboard history instead
   of pasting. Paste with `Control+V`, or start the client with
   `--cmd-as-ctrl` so that `Cmd+V` pastes (see
-  [Client shortcuts](#client-shortcuts)).
+  [Client shortcuts](#client-shortcuts)). With `--cmd-as-alt`, `Cmd+V`
+  reaches the PC as `Alt+V`, and the host holds only `Ctrl+V`,
+  `Shift+Insert` and `Win+V` (see the next point): a paste made with `Cmd+V`
+  then does not wait for a copy from the Mac still on its way.
 - **Pasting right after copying:** copies are sent at about 8 Mbit/s in each
   direction, next to the video, so a large image takes a while to arrive.
   If you paste on the PC from the keyboard (`Ctrl+V`, `Shift+Insert` or
@@ -388,15 +393,23 @@ Keys are forwarded by physical position: `Control` is Ctrl, `Option` is Alt
 and `Command` is the Windows key. So by default `Cmd+V` reaches the PC as
 `Win+V`, which opens Windows' clipboard history: paste on the PC with
 `Control+V`. Pass `--cmd-as-ctrl` if you would rather have `Cmd+C` /
-`Cmd+V` act as `Ctrl+C` / `Ctrl+V`. System shortcuts that macOS handles
-itself (`Cmd+Tab`, Mission Control, …) stay on the Mac.
+`Cmd+V` act as `Ctrl+C` / `Ctrl+V`. Pass `--cmd-as-alt` instead to send both
+`Command` keys as the left Alt and the `Option` keys as the Windows keys, so
+that `Cmd+V` reaches the PC as `Alt+V` (see
+[Copy and paste](#copy-and-paste) for what that means while a copy is on
+its way). With either option, `Control`, `Shift` and `Caps Lock` are sent
+as without it; `Fn` is never sent. The client refuses `--cmd-as-alt`
+together with `--cmd-as-ctrl`. Both are off by default and not remembered:
+give the option at each launch. System shortcuts that macOS handles itself
+(`Cmd+Tab`, Mission Control, …) stay on the Mac.
 
 ### Options
 
 ```
 hyperspace-client pair <PAIRING-STRING>
 hyperspace-client [HOST[:PORT]] [--fps N] [--bitrate MBIT] [--codec h264|hevc]
-                  [--fullscreen] [--cmd-as-ctrl] [--no-clipboard] [--stats]
+                  [--fullscreen] [--cmd-as-ctrl|--cmd-as-alt]
+                  [--no-clipboard] [--stats]
                   [--no-lookup] [--relay URL|off] [--relay-check URL]
 
 hyperspace-host [--port N] [--bind ADDR:PORT] [--display N] [--codec h264|hevc]
@@ -539,11 +552,13 @@ side. The pipeline only runs while a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.4.0 should connect to each other, but this has not
-  been tried with older binaries. Updating both brings every fix; the notice
-  of refused mouse and keyboard needs both at 0.3.2 or later, and clipboard
-  sharing needs both at 0.4.0 or later (with an older side the clipboard is
-  off). For any other pair, keep the host and the client on the same version.
+  versions 0.3.0 to 0.5.0 should connect to each other, but this has not
+  been tried with older binaries, apart from a 0.5.0 test client with the
+  published 0.4.0 host in an automated test. Updating both brings every
+  fix; the notice of refused mouse and keyboard needs both at 0.3.2 or
+  later, and clipboard sharing needs both at 0.4.0 or later (with an older
+  side the clipboard is off). For any other pair, keep the host and the
+  client on the same version.
 
 ## Building
 

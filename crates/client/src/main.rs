@@ -38,9 +38,9 @@ OPTIONS:
     --relay-check <URL>   Check that this relay can be reached from here, then exit
     --config-dir <DIR>    Where the remembered host is kept
     --fullscreen          Start in fullscreen
-    --cmd-as-ctrl         Send the Command key as Ctrl instead of the Windows key
-    --cmd-as-alt          Send the Command key as Alt and the Option key as the
-                          Windows key (not with --cmd-as-ctrl)
+    --cmd-as-ctrl         Send the Command keys as Ctrl instead of the Windows keys
+    --cmd-as-alt          Send both Command keys as the left Alt key and the Option
+                          keys as the Windows keys (not with --cmd-as-ctrl)
     --no-clipboard        Do not share the clipboard with the host
     --stats               Print stream statistics every second
     --headless            No window: receive and validate the stream only
