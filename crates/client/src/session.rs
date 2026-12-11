@@ -210,6 +210,9 @@ fn through_tunnel(iface: &str, relay_set: bool) -> String {
 /// (at once if there is no direct address, or if the relay carried the last
 /// session); if the host answers directly, the link closes.
 pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, String> {
+    // A wrong HYPERSPACE_TEST_KEYS stops the client before anything is sent.
+    #[cfg(not(target_os = "macos"))]
+    crate::testkeys::check()?;
     let hello = wire::hello(&Hello {
         nonce: 0,
         codecs: opts.codecs,
@@ -468,7 +471,6 @@ impl InputTx {
     }
 
     /// Queue an event and put it on the wire immediately.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn send(&self, ev: InputEvent) {
         let mut s = self.state.lock().unwrap();
         s.q.push(ev);
@@ -841,6 +843,9 @@ fn receive_loop(
     };
     let mut next_clip_tick = start + IDLE_WAIT_US;
     let mut paste_armed = share.is_some() && test_paste_armed(paste_wanted);
+    // HYPERSPACE_TEST_KEYS: the first session's start is the plan's.
+    #[cfg(not(target_os = "macos"))]
+    crate::testkeys::begin(start);
 
     // Per-interval stats.
     let mut st_start = start;
@@ -866,6 +871,8 @@ fn receive_loop(
             let due = share.next_due(now).map_or(next_clip_tick, |d| d.min(next_clip_tick));
             want_ms = want_ms.min((due.saturating_sub(now) / 1000).max(1));
         }
+        #[cfg(not(target_os = "macos"))]
+        let want_ms = crate::testkeys::wait_ms(want_ms);
         if want_ms != timeout_ms {
             timeout_ms = want_ms;
             let _ = sock.set_read_timeout(Some(Duration::from_millis(want_ms)));
@@ -1003,6 +1010,8 @@ fn receive_loop(
                 test_paste(input);
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        crate::testkeys::poll(now, input, stop);
 
         let rtt = clock.rtt_us().unwrap_or(5_000);
         input.resend_if_stale(now, (rtt + rtt / 2).clamp(4_000, 100_000));

@@ -8,6 +8,7 @@ mod keymap;
 mod mac;
 mod relay;
 mod session;
+mod testkeys;
 
 use hyperspace_proto::pairing::{config_dir, resolve_addr, Pairing};
 use hyperspace_proto::secure::Key;
