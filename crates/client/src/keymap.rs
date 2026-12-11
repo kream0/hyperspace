@@ -580,6 +580,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_with_both_commands_then_the_focus_is_lost() {
+        // Left Command, A, right Command down, then left Command up: the left
+        // Alt and A are still held as the window loses the focus.
+        let mut h = check_steps(&[(CmdLeft, true, Some(ev(0x38, true)))]);
+        assert_eq!(h.key(0x1e, true), Some((None, ev(0x1e, true))));
+        assert_eq!(press(&mut h, CmdRight, true), None);
+        assert_eq!(press(&mut h, CmdLeft, false), None);
+        // Each goes up once, in reverse order of the held list.
+        assert_eq!(h.release_all(), [ev(0x1e, false), ev(0x38, false)]);
+        // Right Command's release afterwards sends nothing.
+        assert_eq!(press(&mut h, CmdRight, false), None);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
     fn a_command_release_after_losing_the_focus_keeps_the_left_alt_down() {
         // Left Command is held as the window loses the focus; right Command
         // goes down next, then left Command's release arrives.
