@@ -12,7 +12,7 @@ mod video;
 // The pasteboard as the sessions' clipboard, once `run` has set it up.
 pub(crate) use clip::installed as clipboard;
 
-use crate::keymap::{scancode, Held, SC_CAPS};
+use crate::keymap::{mac_modifier, scancode, Held, SC_CAPS};
 use crate::session::{self, Exit, Handler, InputTx, Stats};
 use crate::Args;
 use hyperspace_proto::cursor::CursorShape;
@@ -581,8 +581,17 @@ impl Running {
                 if down {
                     self.sync_caps();
                 }
-                let Some((guard, key)) = self.held.key(sc, down) else {
-                    return; // release of a key we never forwarded (local shortcut)
+                // Modifier keys go by position: with --cmd-as-alt both
+                // Command keys send the left Alt.
+                let sent = match mac_modifier(code) {
+                    Some(m) => self.held.modifier_key(m, down),
+                    None => self.held.key(sc, down),
+                };
+                let Some((guard, key)) = sent else {
+                    // Nothing to send: the release of a key we never
+                    // forwarded (local shortcut), or a Command key while the
+                    // other holds the left Alt.
+                    return;
                 };
                 if let Some(tap) = guard {
                     self.input.send_all(&tap);

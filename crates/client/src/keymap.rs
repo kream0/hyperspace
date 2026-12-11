@@ -22,17 +22,12 @@ const SC_RALT: u16 = EXT | 0x38;
 const SC_LWIN: u16 = EXT | 0x5b;
 const SC_RWIN: u16 = EXT | 0x5c;
 
-/// What right Command sends with --cmd-as-alt: right Alt, on the same side
-/// as the right Ctrl it sends with --cmd-as-ctrl. Provisional: may change.
-const RIGHT_CMD_AS_ALT: u16 = SC_RALT;
-
 /// The key tapped before a Windows key goes up when its press and release
 /// did not come from typing (see `Held`): a harmless key.
 const WIN_GUARD: u16 = SC_RCTRL;
 
 /// The key tapped before the Alt that Command sends with --cmd-as-alt goes
 /// up, in the same cases as `WIN_GUARD`: none, so nothing extra is sent.
-/// Provisional: may change.
 const ALT_GUARD: Option<u16> = None;
 
 /// What the Command and Option keys send.
@@ -42,7 +37,8 @@ pub enum Mode {
     CmdAsWin,
     /// --cmd-as-ctrl: Command as Ctrl, Option as Alt.
     CmdAsCtrl,
-    /// --cmd-as-alt: Command as Alt, Option as the Windows key.
+    /// --cmd-as-alt: both Command keys as the left Alt, Option as the
+    /// Windows key.
     CmdAsAlt,
 }
 
@@ -61,7 +57,7 @@ impl Mode {
 
 /// The Mac's modifier keys, by position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Modifier {
+pub enum Modifier {
     CmdLeft,
     CmdRight,
     OptionLeft,
@@ -77,15 +73,15 @@ enum Modifier {
 /// What a modifier key sends in each mode. Fn is never sent.
 fn modifier(m: Modifier, mode: Mode) -> Option<u16> {
     Some(match (m, mode) {
-        // Command: the Windows key by default, Ctrl with --cmd-as-ctrl, Alt
-        // with --cmd-as-alt.
+        // Command: the Windows key by default, Ctrl with --cmd-as-ctrl, the
+        // left Alt with --cmd-as-alt.
         (Modifier::CmdLeft, Mode::CmdAsWin) => SC_LWIN,
         (Modifier::CmdRight, Mode::CmdAsWin) => SC_RWIN,
         (Modifier::CmdLeft, Mode::CmdAsCtrl) => SC_LCTRL,
         (Modifier::CmdRight, Mode::CmdAsCtrl) => SC_RCTRL,
-        // --cmd-as-alt: Command as Alt, Option as the Windows key.
-        (Modifier::CmdLeft, Mode::CmdAsAlt) => SC_LALT,
-        (Modifier::CmdRight, Mode::CmdAsAlt) => RIGHT_CMD_AS_ALT,
+        // --cmd-as-alt: both Command keys as the left Alt (`Held` keeps it
+        // down while either is down), Option as the Windows key.
+        (Modifier::CmdLeft | Modifier::CmdRight, Mode::CmdAsAlt) => SC_LALT,
         (Modifier::OptionLeft, Mode::CmdAsAlt) => SC_LWIN,
         (Modifier::OptionRight, Mode::CmdAsAlt) => SC_RWIN,
         (Modifier::OptionLeft, _) => SC_LALT,
@@ -108,17 +104,20 @@ fn tap(sc: u16) -> [InputEvent; 2] {
 /// nothing in between opens the Start menu. When that "tap" is an artefact
 /// (Cmd+Tab away from the window, a local shortcut), a harmless key is
 /// slipped in before the release. The guard follows the key sent, whichever
-/// Mac key sends it.
+/// Mac key sends it. With --cmd-as-alt both Command keys send the left Alt,
+/// which stays down while either is down (see `modifier_key`).
 pub struct Held {
     mode: Mode,
     keys: Vec<u16>,
+    /// With --cmd-as-alt, the Command keys that are down.
+    commands: Vec<Modifier>,
     /// A local shortcut was used while keys were held.
     shortcut: bool,
 }
 
 impl Held {
     pub fn new(mode: Mode) -> Held {
-        Held { mode, keys: Vec::new(), shortcut: false }
+        Held { mode, keys: Vec::new(), commands: Vec::new(), shortcut: false }
     }
 
     pub fn mode(&self) -> Mode {
@@ -164,6 +163,34 @@ impl Held {
         Some((first, InputEvent::Key { scancode: sc, down }))
     }
 
+    /// A Mac modifier key goes down or up: as `key` for the scancode the mode
+    /// sends, except with --cmd-as-alt for the two Command keys, which share
+    /// the left Alt. It goes down when a Command key goes down while the
+    /// other is up, and up when the last Command key down goes up; any other
+    /// Command key event sends nothing (`None`), and so does the release of a
+    /// Command key that is not down (it went up with `release_all`).
+    pub fn modifier_key(&mut self, m: Modifier, down: bool) -> Option<(Option<[InputEvent; 2]>, InputEvent)> {
+        let sc = modifier(m, self.mode)?;
+        let other = match (m, self.mode) {
+            (Modifier::CmdLeft, Mode::CmdAsAlt) => Modifier::CmdRight,
+            (Modifier::CmdRight, Mode::CmdAsAlt) => Modifier::CmdLeft,
+            _ => return self.key(sc, down),
+        };
+        let other_down = self.commands.contains(&other);
+        if down {
+            if !self.commands.contains(&m) {
+                self.commands.push(m);
+            }
+        } else {
+            let i = self.commands.iter().position(|&c| c == m)?;
+            self.commands.swap_remove(i);
+        }
+        if other_down {
+            return None;
+        }
+        self.key(sc, down)
+    }
+
     /// Every held key goes up (the window lost the focus, or the client
     /// stops): the guard taps first, each once, then the keys in reverse
     /// order of the held list. A key that goes up leaves the list by
@@ -177,29 +204,36 @@ impl Held {
             }
         }
         self.shortcut = false;
+        self.commands.clear();
         let mut evs: Vec<InputEvent> = guards.into_iter().flat_map(tap).collect();
         evs.extend(self.keys.drain(..).rev().map(|scancode| InputEvent::Key { scancode, down: false }));
         evs
     }
 }
 
+/// The Mac modifier key a key code is, if it is one.
+#[cfg(target_os = "macos")]
+pub fn mac_modifier(key: KeyCode) -> Option<Modifier> {
+    use KeyCode::*;
+    Some(match key {
+        SuperLeft => Modifier::CmdLeft,
+        SuperRight => Modifier::CmdRight,
+        AltLeft => Modifier::OptionLeft,
+        AltRight => Modifier::OptionRight,
+        ControlLeft => Modifier::ControlLeft,
+        ControlRight => Modifier::ControlRight,
+        ShiftLeft => Modifier::ShiftLeft,
+        ShiftRight => Modifier::ShiftRight,
+        CapsLock => Modifier::CapsLock,
+        KeyCode::Fn => Modifier::Fn,
+        _ => return None,
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub fn scancode(key: KeyCode, mode: Mode) -> Option<u16> {
     use KeyCode::*;
-    let m = match key {
-        SuperLeft => Some(Modifier::CmdLeft),
-        SuperRight => Some(Modifier::CmdRight),
-        AltLeft => Some(Modifier::OptionLeft),
-        AltRight => Some(Modifier::OptionRight),
-        ControlLeft => Some(Modifier::ControlLeft),
-        ControlRight => Some(Modifier::ControlRight),
-        ShiftLeft => Some(Modifier::ShiftLeft),
-        ShiftRight => Some(Modifier::ShiftRight),
-        CapsLock => Some(Modifier::CapsLock),
-        KeyCode::Fn => Some(Modifier::Fn),
-        _ => None,
-    };
-    if let Some(m) = m {
+    if let Some(m) = mac_modifier(key) {
         return modifier(m, mode);
     }
     Some(match key {
@@ -329,6 +363,7 @@ pub fn scancode(key: KeyCode, mode: Mode) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::Modifier::{CmdLeft, CmdRight};
 
     const MODES: [Mode; 3] = [Mode::CmdAsWin, Mode::CmdAsCtrl, Mode::CmdAsAlt];
 
@@ -339,7 +374,7 @@ mod tests {
     const TABLE: [(Modifier, [Option<u16>; 3]); 10] = [
         // Mac key               default      --cmd-as-ctrl  --cmd-as-alt
         (Modifier::CmdLeft, [Some(0x15b), Some(0x1d), Some(0x38)]),
-        (Modifier::CmdRight, [Some(0x15c), Some(0x11d), Some(0x138)]),
+        (Modifier::CmdRight, [Some(0x15c), Some(0x11d), Some(0x38)]),
         (Modifier::OptionLeft, [Some(0x38), Some(0x38), Some(0x15b)]),
         (Modifier::OptionRight, [Some(0x138), Some(0x138), Some(0x15c)]),
         (Modifier::ControlLeft, [Some(0x1d), Some(0x1d), Some(0x1d)]),
@@ -358,10 +393,20 @@ mod tests {
         InputEvent::Key { scancode, down }
     }
 
-    /// Mac key `m` goes down or up, sent as `h`'s mode sends it.
+    /// Mac key `m` goes down or up, sent as the window sends it.
     fn press(h: &mut Held, m: Modifier, down: bool) -> Option<(Option<[InputEvent; 2]>, InputEvent)> {
-        let sc = modifier(m, h.mode()).expect("a key that is sent");
-        h.key(sc, down)
+        h.modifier_key(m, down)
+    }
+
+    /// Mac keys go down and up in --cmd-as-alt, as in `list`: (key, down,
+    /// what that step sends, with no guard; `None`: nothing). Returns the
+    /// keys still held.
+    fn check_steps(list: &[(Modifier, bool, Option<InputEvent>)]) -> Held {
+        let mut h = Held::new(Mode::CmdAsAlt);
+        for (i, &(m, down, want)) in list.iter().enumerate() {
+            assert_eq!(press(&mut h, m, down), want.map(|e| (None, e)), "step {i}: {m:?} down {down}");
+        }
+        h
     }
 
     #[test]
@@ -441,6 +486,11 @@ mod tests {
                 assert_eq!(h.key(sc, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
                 assert_eq!(h.key(sc, false), Some((None, ev(sc, false))), "{m:?} in {mode:?}");
                 assert!(h.release_all().is_empty(), "{m:?} in {mode:?}");
+                // The same through the Mac key, as the window sends it.
+                let mut h = Held::new(mode);
+                assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?} in {mode:?}");
+                assert_eq!(press(&mut h, m, false), Some((None, ev(sc, false))), "{m:?} in {mode:?}");
+                assert!(h.release_all().is_empty(), "{m:?} in {mode:?}");
             }
         }
     }
@@ -455,7 +505,7 @@ mod tests {
             assert_eq!(h.release_all(), [GUARD[0], GUARD[1], ev(sc, false)], "{m:?}");
         }
         // Command sends Alt: no Windows guard, and no Alt guard either.
-        for (m, sc) in [(Modifier::CmdLeft, 0x38), (Modifier::CmdRight, 0x138)] {
+        for (m, sc) in [(Modifier::CmdLeft, 0x38), (Modifier::CmdRight, 0x38)] {
             let mut h = Held::new(Mode::CmdAsAlt);
             assert_eq!(press(&mut h, m, true), Some((None, ev(sc, true))), "{m:?}");
             assert_eq!(h.release_all(), [ev(sc, false)], "{m:?}");
@@ -472,6 +522,111 @@ mod tests {
         assert_eq!(press(&mut h, Modifier::OptionLeft, false), Some((Some(GUARD), ev(0x15b, false))));
         assert_eq!(press(&mut h, Modifier::ControlLeft, false), Some((None, ev(0x1d, false))));
         assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn both_commands_send_one_left_alt_left_released_first() {
+        let mut h = check_steps(&[
+            (CmdLeft, true, Some(ev(0x38, true))),
+            (CmdRight, true, None),
+            (CmdLeft, false, None),
+            (CmdRight, false, Some(ev(0x38, false))),
+        ]);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn both_commands_send_one_left_alt_right_released_first() {
+        let mut h = check_steps(&[
+            (CmdLeft, true, Some(ev(0x38, true))),
+            (CmdRight, true, None),
+            (CmdRight, false, None),
+            (CmdLeft, false, Some(ev(0x38, false))),
+        ]);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn both_commands_send_one_left_alt_right_pressed_first() {
+        // Left released first, then right released first.
+        let mut h = check_steps(&[
+            (CmdRight, true, Some(ev(0x38, true))),
+            (CmdLeft, true, None),
+            (CmdLeft, false, None),
+            (CmdRight, false, Some(ev(0x38, false))),
+        ]);
+        assert!(h.release_all().is_empty());
+        let mut h = check_steps(&[
+            (CmdRight, true, Some(ev(0x38, true))),
+            (CmdLeft, true, None),
+            (CmdRight, false, None),
+            (CmdLeft, false, Some(ev(0x38, false))),
+        ]);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn losing_the_focus_with_both_commands_held_sends_one_left_alt_up() {
+        let mut h = check_steps(&[(CmdLeft, true, Some(ev(0x38, true))), (CmdRight, true, None)]);
+        assert_eq!(h.release_all(), [ev(0x38, false)]);
+        // The Command keys going up afterwards send nothing.
+        assert_eq!(press(&mut h, CmdRight, false), None);
+        assert_eq!(press(&mut h, CmdLeft, false), None);
+        assert!(h.release_all().is_empty());
+        // Pressed again, a Command key sends the left Alt again.
+        assert_eq!(press(&mut h, CmdLeft, true), Some((None, ev(0x38, true))));
+        assert_eq!(press(&mut h, CmdLeft, false), Some((None, ev(0x38, false))));
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_command_release_after_losing_the_focus_keeps_the_left_alt_down() {
+        // Left Command is held as the window loses the focus; right Command
+        // goes down next, then left Command's release arrives.
+        let mut h = check_steps(&[(CmdLeft, true, Some(ev(0x38, true)))]);
+        assert_eq!(h.release_all(), [ev(0x38, false)]);
+        assert_eq!(press(&mut h, CmdRight, true), Some((None, ev(0x38, true))));
+        assert_eq!(press(&mut h, CmdLeft, false), None);
+        assert_eq!(press(&mut h, CmdRight, false), Some((None, ev(0x38, false))));
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_command_down_again_is_sent_again_only_while_the_other_is_up() {
+        // As any key, a Command key down again (a repeat) is sent again and
+        // held once, but only while the other Command key is up.
+        let mut h = check_steps(&[
+            (CmdLeft, true, Some(ev(0x38, true))),
+            (CmdLeft, true, Some(ev(0x38, true))),
+            (CmdRight, true, None),
+            (CmdRight, true, None),
+            (CmdLeft, true, None),
+            (CmdRight, false, None),
+            (CmdLeft, false, Some(ev(0x38, false))),
+        ]);
+        assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn without_cmd_as_alt_the_two_commands_send_two_keys() {
+        for (mode, left, right) in [(Mode::CmdAsWin, 0x15b, 0x15c), (Mode::CmdAsCtrl, 0x1d, 0x11d)] {
+            // Left released first, then right released first.
+            for (first, first_sc, last, last_sc) in [(CmdLeft, left, CmdRight, right), (CmdRight, right, CmdLeft, left)] {
+                let mut h = Held::new(mode);
+                assert_eq!(press(&mut h, CmdLeft, true), Some((None, ev(left, true))), "{mode:?}");
+                assert_eq!(press(&mut h, CmdRight, true), Some((None, ev(right, true))), "{mode:?}");
+                assert_eq!(press(&mut h, first, false), Some((None, ev(first_sc, false))), "{mode:?} {first:?}");
+                assert_eq!(press(&mut h, last, false), Some((None, ev(last_sc, false))), "{mode:?} {first:?}");
+                assert!(h.release_all().is_empty(), "{mode:?} {first:?}");
+            }
+        }
+        // Both held as the window loses the focus: each goes up.
+        let mut h = Held::new(Mode::CmdAsCtrl);
+        press(&mut h, CmdLeft, true);
+        press(&mut h, CmdRight, true);
+        assert_eq!(h.release_all(), [ev(0x11d, false), ev(0x1d, false)]);
+        assert_eq!(press(&mut h, CmdLeft, false), None);
+        assert_eq!(press(&mut h, CmdRight, false), None);
     }
 
     #[test]
