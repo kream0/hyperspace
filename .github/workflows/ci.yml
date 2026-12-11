@@ -20,141 +20,104 @@ env:
   PAIRING_MASK: 's/hs1\.[A-Za-z0-9_-]+/hs1.<masked>/g'
 
 jobs:
-  linux:
-    name: Tests + transport e2e (Linux)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo build --release --workspace
-      - name: Real-binary end-to-end test
-        # The script prints a host's log when a case fails. bash with
-        # pipefail: the script's exit status, not sed's, is the step's.
-        # sed -u passes each line on at once, so the log keeps its timing.
-        shell: bash
-        timeout-minutes: 15
-        run: bash scripts/e2e.sh target/release 2>&1 | LC_ALL=C sed -u -E "$PAIRING_MASK"
-      - name: Relay as a static musl binary
-        # bash with pipefail: a failed command in a pipe fails the step.
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --profile relay -p hyperspace-relay --target x86_64-unknown-linux-musl
-          file target/x86_64-unknown-linux-musl/relay/hyperspace-relay
-          file target/x86_64-unknown-linux-musl/relay/hyperspace-relay | grep -Eq 'statically linked|static-pie linked'
-      - name: Relay smoke test
-        # With pipefail, a failed curl in "curl | tee" fails the step instead
-        # of leaving an empty file that the negative grep below passes on.
-        shell: bash
-        run: |
-          RELAY=target/x86_64-unknown-linux-musl/relay/hyperspace-relay
-          $RELAY --version
-          # Without --allow or --open it must refuse to start (exit 2), not hang.
-          code=0; timeout 5 $RELAY > relay.log 2>&1 || code=$?
-          if [ "$code" != 2 ]; then echo "no-argument run exited $code, expected 2"; cat relay.log; exit 1; fi
-          $RELAY --open --listen 127.0.0.1:47800 > relay.log 2>&1 &
-          PID=$!
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:47800/health
-          curl -fsS http://127.0.0.1:47800/ | tee status.txt
-          grep -q 'host(s) online' status.txt
-          # Through the reverse proxy (it adds X-Forwarded-For): no counts.
-          curl -fsS -H "X-Forwarded-For: 192.0.2.1" http://127.0.0.1:47800/ | tee status.txt
-          if grep -q 'host(s)' status.txt; then echo "counts shown to a proxied request"; exit 1; fi
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:47800/nope)" = 404
-          # A WebSocket upgrade on /v1 is accepted (101); curl then waits on
-          # the open connection until --max-time (exit 28).
-          code=0
-          status=$(curl -sS --http1.1 -o /dev/null -w "%{http_code}" --max-time 3 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" http://127.0.0.1:47800/v1) || code=$?
-          echo "upgrade: HTTP $status, curl exit $code"
-          test "$status" = 101
-          test "$code" = 0 || test "$code" = 28
-          kill $PID
-          echo "--- relay log"; cat relay.log
-      - name: Collect the Linux binaries
-        run: |
-          mkdir -p dist
-          cp target/release/hyperspace-host target/release/hyperspace-client dist/
-          cp target/x86_64-unknown-linux-musl/relay/hyperspace-relay dist/
-          ls -la dist
-          sha256sum dist/*
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-x64
-          path: dist/
-          retention-days: 7
-      - name: Find the host through the public lookup network (live internet)
-        # Depends on the public BitTorrent DHT being reachable from the runner.
-        continue-on-error: true
-        run: |
-          D=$(mktemp -d)
-          target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45990 --no-upnp --config-dir $D/host > host.log 2>&1 &
-          for i in $(seq 90); do grep -q "address published" host.log && break; sleep 1; done
-          LC_ALL=C sed -E "$PAIRING_MASK" host.log
-          grep -q "address published" host.log
-          # The client knows only the key - no address at all.
-          KEY=$(cut -d. -f2 $D/host/pairing.txt)
-          target/release/hyperspace-client pair "hs1.$KEY." --config-dir $D/client
-          target/release/hyperspace-client --headless --frames 60 --connect-timeout 60 --config-dir $D/client
-          echo "--- remembered for next time:"; cut -d. -f3- $D/client/host.txt
-
+  # Throwaway interop branch, never merged: the PUBLISHED v0.4.0 host,
+  # downloaded from the public release and checked by sha256, against the
+  # 0.5.0 test client built here. The Linux and macOS jobs are removed on
+  # this branch. The Windows job keeps the build, then runs the desktop
+  # streaming step and the clipboard step with the published host.
   windows:
-    name: Host (Windows)
+    name: Published 0.4.0 host + 0.5.0 client (Windows)
     runs-on: windows-latest
+    env:
+      # The v0.4.0 release's Windows zip, and the host exe at its root.
+      HOST040_ZIP_SHA256: c7a3ee9151431ffd4573a1db7021610710f50885595717a6b2c68ffdee9eba98
+      HOST040_EXE_SHA256: 4ae6d61b7d40b0158dbbe94f8dd155146f823d37bb5e1a897af364e1b564cb95
+      HOST040: published-0.4.0/hyperspace-host.exe
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
       - run: cargo build --release --workspace
-      - name: List displays and encoders
-        run: target\release\hyperspace-host.exe --list
-      - name: Capture + encode self-test
-        run: target\release\hyperspace-host.exe --self-test 30 --dump selftest.bin
-      - name: Desktop streaming over loopback
-        shell: bash
-        run: |
-          target/release/hyperspace-host.exe --once --port 45811 --dump desktop.bin --no-dht --config-dir hostcfg > host.log 2>&1 &
-          for i in $(seq 100); do [ -s hostcfg/pairing.txt ] && break; sleep 0.2; done
-          target/release/hyperspace-client.exe pair "$(cat hostcfg/pairing.txt)" --config-dir clientcfg
-          status=0
-          target/release/hyperspace-client.exe 127.0.0.1:45811 --config-dir clientcfg --headless --frames 30 --test-input --test-keyframes --stats || status=$?
-          sleep 2
-          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" host.log
-          exit $status
-      - name: Launcher (Start hyperspace host.cmd)
-        shell: pwsh
-        timeout-minutes: 5
-        run: ./scripts/test-launcher.ps1 -Bin target/release -Stream testdata/testsrc_720p.h264
-      - name: Desktop streaming through the relay over loopback
-        # The address in the pairing string never answers (192.0.2.1 is a
-        # documentation address): the session must go through the relay
-        # built in this job.
+      - name: "Interop: download and check the published 0.4.0 host"
+        # From the public v0.4.0 release. The step fails if the zip's or the
+        # exe's sha256 differs from the values above, or a version is not
+        # the one expected.
         shell: bash
         timeout-minutes: 5
         run: |
-          target/release/hyperspace-host.exe --relay-id --config-dir relayhostcfg > relay.allow
-          target/release/hyperspace-relay.exe --listen 127.0.0.1:47813 --allow relay.allow > relay.log 2>&1 &
-          RELAY_PID=$!
-          for i in $(seq 50); do grep -q "listening on" relay.log && break; sleep 0.2; done
-          target/release/hyperspace-host.exe --once --port 45813 --no-upnp --no-dht --relay ws://127.0.0.1:47813 --config-dir relayhostcfg > relay-host.log 2>&1 &
+          I=INTEROP
+          mkdir -p published-0.4.0-zip
+          curl -fsSL --retry 3 -o published-0.4.0-zip/hyperspace-host-windows-x64.zip \
+            https://github.com/kream0/hyperspace/releases/download/v0.4.0/hyperspace-host-windows-x64.zip
+          sha256sum published-0.4.0-zip/hyperspace-host-windows-x64.zip
+          got=$(sha256sum published-0.4.0-zip/hyperspace-host-windows-x64.zip | cut -d' ' -f1)
+          if [ "$got" != "$HOST040_ZIP_SHA256" ]; then echo "$I FAILED: zip sha256 $got, expected $HOST040_ZIP_SHA256"; exit 1; fi
+          echo "$I OK: zip sha256 $got"
+          pwsh -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath "published-0.4.0-zip/hyperspace-host-windows-x64.zip" -DestinationPath "published-0.4.0"'
+          ls -la published-0.4.0
+          sha256sum "$HOST040"
+          got=$(sha256sum "$HOST040" | cut -d' ' -f1)
+          if [ "$got" != "$HOST040_EXE_SHA256" ]; then echo "$I FAILED: host exe sha256 $got, expected $HOST040_EXE_SHA256"; exit 1; fi
+          echo "$I OK: host exe sha256 $got"
+          hv=$("$HOST040" --version | tr -d '\r')
+          cv=$(target/release/hyperspace-client.exe --version | tr -d '\r')
+          echo "host --version: $hv"
+          echo "client --version: $cv"
+          if [ "$hv" != "hyperspace-host 0.4.0" ]; then echo "$I FAILED: host version '$hv', expected 'hyperspace-host 0.4.0'"; exit 1; fi
+          if [ "$cv" != "hyperspace-client 0.5.0" ]; then echo "$I FAILED: client version '$cv', expected 'hyperspace-client 0.5.0'"; exit 1; fi
+          echo "$I OK: versions: host 0.4.0 (published), client 0.5.0 (this branch)"
+      - name: "Interop: desktop streaming over loopback (published 0.4.0 host, 0.5.0 client)"
+        # The flags of the desktop streaming step, with a test port and config
+        # dirs of its own and --no-upnp, then checks on both logs. Without the
+        # test seam the client shares no clipboard: the host's "not shared by
+        # the client" line shows it read the client's features byte.
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          I=INTEROP
+          sha256sum "$HOST040"
+          got=$(sha256sum "$HOST040" | cut -d' ' -f1)
+          if [ "$got" != "$HOST040_EXE_SHA256" ]; then echo "$I FAILED: host exe sha256 $got, expected $HOST040_EXE_SHA256"; exit 1; fi
+          echo "$I OK: the host started below is the published 0.4.0 exe"
+          "$HOST040" --once --port 45841 --dump desktop.bin --no-upnp --no-dht --config-dir interop-hostcfg > host.log 2>&1 &
           HOST_PID=$!
-          for i in $(seq 100); do grep -q "relay: connected to" relay-host.log && break; sleep 0.2; done
-          KEY=$(cut -d. -f2 relayhostcfg/host.key)
-          target/release/hyperspace-client.exe pair "hs1.$KEY.192.0.2.1/45813,relay=ws://127.0.0.1:47813/v1" --config-dir relayclientcfg
+          for i in $(seq 100); do [ -s interop-hostcfg/pairing.txt ] && break; sleep 0.2; done
+          target/release/hyperspace-client.exe pair "$(cat interop-hostcfg/pairing.txt)" --config-dir interop-clientcfg 2>&1 | LC_ALL=C sed -E "$PAIRING_MASK"
           status=0
-          target/release/hyperspace-client.exe --config-dir relayclientcfg --headless --no-lookup --frames 30 --test-input --stats > relay-client.log 2>&1 || status=$?
-          sleep 2
-          LC_ALL=C sed -E "$PAIRING_MASK" relay-client.log
-          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" relay-host.log
-          echo "--- relay log"; LC_ALL=C sed -E "$PAIRING_MASK" relay.log
-          grep -q "CLIENT OK" relay-client.log || status=1
-          grep -q "authenticated with the host through the relay" relay-client.log || status=1
-          grep -q "connected through the relay" relay-host.log || status=1
-          kill $HOST_PID $RELAY_PID 2>/dev/null || true
-          exit $status
-      - name: Clipboard on the PC's own clipboard over loopback
+          target/release/hyperspace-client.exe 127.0.0.1:45841 --config-dir interop-clientcfg --headless --frames 30 --test-input --test-keyframes --stats > client.log 2>&1 || status=$?
+          # --once: the host exits when the session ends.
+          host_status=running
+          for i in $(seq 50); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.2; done
+          if kill -0 $HOST_PID 2>/dev/null; then kill $HOST_PID 2>/dev/null || true; else host_status=0; wait $HOST_PID || host_status=$?; fi
+          echo "--- client log"; LC_ALL=C sed -E "$PAIRING_MASK" client.log
+          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" host.log
+          echo "--- checks"
+          fails=0
+          check() {
+            local what=$1; shift
+            if "$@"; then echo "$I OK: $what"; else echo "$I FAILED: $what"; fails=$((fails + 1)); fi
+          }
+          old="older than"
+          absent() { ! grep -Fq "$@"; }
+          check "session started (host: client 127.0.0.1 connected)" grep -Eq 'client 127\.0\.0\.1:[0-9]+ connected \(' host.log
+          check "session started (client: authenticated with 127.0.0.1:45841)" grep -Fq 'authenticated with 127.0.0.1:45841' client.log
+          check "features byte: the host read the client's (clipboard: off (not shared by the client))" grep -Fq 'clipboard: off (not shared by the client)' host.log
+          check "neither log has the older-than-0.4.0 line" absent "$old 0.4.0" host.log client.log
+          check "video: the client's frames, none invalid" grep -Eq ': [1-9][0-9]* frames \(0 invalid\)' client.log
+          check "input: the client's test events acked (input acked: true)" grep -Fq 'input acked: true' client.log
+          check "input: the host counted 5 input events" grep -Fq ', 5 input events' host.log
+          check "client said CLIENT OK" grep -Fq 'CLIENT OK' client.log
+          check "client exited 0 (exit $status)" test "$status" = 0
+          check "clean end: host says disconnected: peer quit" grep -Fq 'disconnected: peer quit' host.log
+          check "clean end: host says session 1 ended" grep -Fq 'session 1 ended after' host.log
+          check "clean end: host exited 0 after the session (--once) (exit $host_status)" test "$host_status" = 0
+          if [ "$fails" -ne 0 ]; then echo "$I FAILED: $fails desktop streaming check(s) failed"; exit 1; fi
+          echo "$I OK: desktop streaming, all checks passed"
+      - name: "Interop: clipboard on the PC's own clipboard over loopback (published 0.4.0 host, 0.5.0 client)"
+        # The clipboard step of the main CI, with the PUBLISHED 0.4.0 host
+        # (sha256 checked again here) in place of the host built here, and
+        # checks added: "clipboard: on" on both sides, no older-than-0.4.0
+        # line on either side. Its end force-stops both programs, so the
+        # clean end is checked by the desktop streaming step.
         # The host shares this runner's own clipboard; the headless test
         # client shares files (HYPERSPACE_TEST_CLIPBOARD). Every copy is made
         # here at run time and compared by size and sha256 only: no copy is
@@ -446,6 +409,8 @@ jobs:
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $root = (Get-Location).Path
           $bin = Join-Path $root 'target\release'
+          $pubHost = Join-Path $root 'published-0.4.0\hyperspace-host.exe'
+          $tag = 'INTEROP'
           $work = Join-Path $env:RUNNER_TEMP 'clip-pc'
           $seam = Join-Path $work 'client'
           New-Item -ItemType Directory -Force -Path $seam | Out-Null
@@ -493,11 +458,19 @@ jobs:
           $fmtCloud = [Clip]::RegisterClipboardFormatW('CanUploadToCloudClipboard')
           $privateLine = 'clipboard: not sent \(marked private by the app\)$'
 
+          $pubSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $pubHost).Hash.ToLowerInvariant()
+          Write-Host "$pubSha  published-0.4.0/hyperspace-host.exe"
+          if ($pubSha -ne $env:HOST040_EXE_SHA256) {
+            Write-Host "$tag FAILED: host exe sha256 $pubSha, expected $env:HOST040_EXE_SHA256"
+            exit 1
+          }
+          Write-Host "$tag OK: the host started below is the published 0.4.0 exe"
+
           try {
             # The host uses this runner's own clipboard: it starts before the
             # test seam's variable is set, and only the client gets it.
             $hostArgs = "--file `"$root\testdata\testsrc_720p.h264`" --bitrate 32 --once --port 45815 --no-upnp --no-dht --config-dir `"$work\hostcfg`""
-            $procs.Add((Start-Process -FilePath "$bin\hyperspace-host.exe" -ArgumentList $hostArgs -WorkingDirectory $root `
+            $procs.Add((Start-Process -FilePath $pubHost -ArgumentList $hostArgs -WorkingDirectory $root `
               -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr -NoNewWindow -PassThru))
 
             # On the PC's clipboard before the session: never sent.
@@ -521,6 +494,7 @@ jobs:
               -WorkingDirectory $root -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -NoNewWindow -PassThru))
             Remove-Item Env:HYPERSPACE_TEST_CLIPBOARD
             if (-not (Wait-Log $hostErr 'clipboard: on$' 1 30000)) { throw 'the host never said "clipboard: on"' }
+            if (-not (Wait-Log $cliErr 'clipboard: on$' 1 30000)) { throw 'the client never said "clipboard: on"' }
 
             # PC -> client: text (CRLF on the PC, LF at the client).
             $m1 = Mark; $marks.Add($m1)
@@ -675,6 +649,23 @@ jobs:
           foreach ($f in @($hostErr, $hostOut, $cliErr, $cliOut, $pairOut, $pairErr)) {
             Show-Masked (Split-Path -Leaf $f) (Read-Shared $f)
           }
+          # Interop checks, on top of the ones above. Each prints a line
+          # when it passes, and adds a failure when it does not.
+          $old = 'older than'
+          function Interop-Side([string]$side, [string]$path) {
+            if ((Count-Lines $path 'clipboard: on$') -ge 1) { Write-Host "$tag OK: the $side says clipboard: on" }
+            else { $fail.Add("the $side never said ""clipboard: on""") }
+            if ((Count-Lines $path "$old 0\.4\.0") -eq 0) { Write-Host "$tag OK: the $side log has no older-than-0.4.0 line" }
+            else { $fail.Add("the $side log has the older-than-0.4.0 line") }
+          }
+          Interop-Side 'host' $hostErr
+          Interop-Side 'client' $cliErr
+          if ($ranAll -and $sent -eq 4 -and ($ns -join ',') -eq '1,2,3,4') {
+            Write-Host "$tag OK: copies from the host's clipboard to the client: 4 sent, transfers 1,2,3,4 received"
+          }
+          if ((Count-Lines $hostErr 'clipboard: received ') -eq 1) {
+            Write-Host "$tag OK: copy from the client to the host: 1 received by the host"
+          } else { $fail.Add('interop: the host did not receive exactly one copy from the client') }
           Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
           if ($fail.Count -gt 0) {
             Show-Masked 'FAILED' ($fail -join "`n")
@@ -685,796 +676,5 @@ jobs:
             exit 1
           }
           Write-Host 'clipboard over the PC clipboard: OK'
+          Write-Host "$tag OK: clipboard step, all checks passed"
           exit 0
-      - name: Paste during a copy on the PC's own clipboard over loopback
-        # Keep this step the last one that sends input.
-        # The host shares this runner's own clipboard. The headless test
-        # client copies a 128 KiB text generated here (HYPERSPACE_TEST_CLIPBOARD)
-        # and sends Ctrl+V after its first chunk (HYPERSPACE_TEST_PASTE); the
-        # host must hold V until the copy is on the PC's clipboard. A missing
-        # settled() override is caught every time by the unit test
-        # settled_until_the_thread_is_done_writing in win/clipboard.rs. This
-        # step adds a check on the order: a low-level keyboard hook notes the
-        # clipboard sequence number as each injected key goes down (it opens
-        # no clipboard and passes every key on), and V must go down after the
-        # write. If settled() turned true before CloseClipboard, V would go
-        # out at the host's next 2 ms poll, racing the write, so the check
-        # catches that only sometimes; a green run shows only the real path.
-        # A larger copy is the wrong lever: past about 1 MB its estimate goes
-        # over the 1 s hold limit, and then nothing is held; a smaller
-        # increase risks the hold ending on its time limit when the copy
-        # arrives slower than estimated, which this step fails. The text is
-        # compared by sha256 and never printed; only the logs' clipboard and
-        # test lines (type and size) are printed, through PAIRING_MASK.
-        shell: pwsh
-        timeout-minutes: 5
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Collections.Generic;
-          using System.Runtime.InteropServices;
-          using System.Threading;
-
-          public static class Paste {
-              [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
-              [DllImport("user32.dll", SetLastError = true)] static extern bool CloseClipboard();
-              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr GetClipboardData(uint fmt);
-              [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
-              [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr mem);
-              [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalUnlock(IntPtr mem);
-              [DllImport("kernel32.dll", SetLastError = true)] static extern UIntPtr GlobalSize(IntPtr mem);
-
-              // The whole block a format holds, or null.
-              public static byte[] Get(uint fmt) {
-                  bool open = false;
-                  for (int i = 0; i < 100 && !open; i++) {
-                      open = OpenClipboard(IntPtr.Zero);
-                      if (!open) Thread.Sleep(20);
-                  }
-                  if (!open) return null;
-                  try {
-                      IntPtr mem = GetClipboardData(fmt);
-                      if (mem == IntPtr.Zero) return null;
-                      int n = (int)GlobalSize(mem).ToUInt64();
-                      IntPtr p = GlobalLock(mem);
-                      if (p == IntPtr.Zero) return null;
-                      try {
-                          byte[] b = new byte[n];
-                          Marshal.Copy(p, b, 0, n);
-                          return b;
-                      } finally { GlobalUnlock(mem); }
-                  } finally { CloseClipboard(); }
-              }
-
-              delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
-              [StructLayout(LayoutKind.Sequential)] public struct KeyInfo { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
-              [StructLayout(LayoutKind.Sequential)] public struct Msg {
-                  public IntPtr Wnd; public uint Message; public UIntPtr WParam; public IntPtr LParam;
-                  public uint Time; public int X, Y; public uint Private;
-              }
-              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int id, HookProc fn, IntPtr module, uint thread);
-              [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
-              [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
-              [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, IntPtr wnd, uint min, uint max);
-              [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint thread, uint msg, UIntPtr wParam, IntPtr lParam);
-              [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
-
-              class Key { public uint Scan, Seq; public bool Down; }
-              static readonly HookProc proc = OnKey;
-              static readonly List<Key> keys = new List<Key>();
-              static readonly ManualResetEvent ready = new ManualResetEvent(false);
-              static IntPtr hook;
-              static uint hookThread;
-              static Thread thread;
-              public static int HookError;
-
-              // Notes each injected key (LLKHF_INJECTED) with the clipboard
-              // sequence number as it comes. It opens no clipboard, and every
-              // key goes on as usual.
-              static IntPtr OnKey(int code, IntPtr wParam, IntPtr lParam) {
-                  if (code >= 0) {
-                      KeyInfo k = Marshal.PtrToStructure<KeyInfo>(lParam);
-                      if ((k.Flags & 0x10) != 0) {
-                          uint seq = GetClipboardSequenceNumber();
-                          lock (keys) keys.Add(new Key { Scan = k.Scan, Seq = seq, Down = (k.Flags & 0x80) == 0 });
-                      }
-                  }
-                  return CallNextHookEx(hook, code, wParam, lParam);
-              }
-
-              // A low-level keyboard hook (WH_KEYBOARD_LL) on a thread of its
-              // own, which pumps that thread's messages until StopHook.
-              public static bool StartHook() {
-                  thread = new Thread(() => {
-                      hookThread = GetCurrentThreadId();
-                      hook = SetWindowsHookExW(13, proc, GetModuleHandleW(null), 0);
-                      if (hook == IntPtr.Zero) HookError = Marshal.GetLastWin32Error();
-                      ready.Set();
-                      if (hook == IntPtr.Zero) return;
-                      Msg m;
-                      while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { }
-                      UnhookWindowsHookEx(hook);
-                  });
-                  thread.IsBackground = true;
-                  thread.Start();
-                  ready.WaitOne(5000);
-                  return hook != IntPtr.Zero;
-              }
-
-              public static void StopHook() {
-                  if (thread == null || hook == IntPtr.Zero) return;
-                  PostThreadMessageW(hookThread, 0x12, UIntPtr.Zero, IntPtr.Zero);
-                  thread.Join(5000);
-              }
-
-              public static int Count() { lock (keys) return keys.Count; }
-
-              // The injected keys in order, by name: "Ctrl down, V down, ...".
-              public static string Order() {
-                  lock (keys) {
-                      var s = new List<string>();
-                      foreach (Key k in keys) {
-                          string name = k.Scan == 29 ? "Ctrl" : k.Scan == 47 ? "V" : k.Scan == 42 ? "Shift" : "another key";
-                          s.Add(name + (k.Down ? " down" : " up"));
-                      }
-                      return string.Join(", ", s);
-                  }
-              }
-
-              // The clipboard sequence number as that key went down, or -1
-              // unless it went down exactly once.
-              public static long SeqAtDown(uint scan) {
-                  lock (keys) {
-                      long seq = -1;
-                      int n = 0;
-                      foreach (Key k in keys) if (k.Scan == scan && k.Down) { seq = k.Seq; n++; }
-                      return n == 1 ? seq : -1;
-                  }
-              }
-          }
-          '@
-
-          function Read-Shared([string]$path) {
-            if (-not (Test-Path -LiteralPath $path)) { return '' }
-            try {
-              $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-              $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
-              try { return [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)).ReadToEnd() }
-              finally { $fs.Dispose() }
-            } catch { return '' }
-          }
-          # The lines of $text after the workflow's PAIRING_MASK, or $null if
-          # sed did not run cleanly.
-          function Mask-Lines([string]$text) {
-            $tmpIn = (Join-Path $work 'mask-in.txt').Replace('\', '/')
-            [IO.File]::WriteAllText($tmpIn, $text, $utf8)
-            try {
-              $out = @(& $sed -E -f $maskPath $tmpIn 2>$null)
-              if ($LASTEXITCODE -ne 0) { return $null }
-              return ,$out
-            } catch {
-              return $null
-            } finally {
-              Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
-            }
-          }
-          # Whether $text holds $pattern, in either case.
-          function Has-Leak([string]$text, [string]$pattern) {
-            $text.IndexOf($pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0
-          }
-          # Prints $text through the mask. A line that shows copied content
-          # (the copy's marker or a leak pattern) is not printed; if the mask
-          # did not run, nothing is.
-          function Show-Masked([string]$label, [string]$text) {
-            Write-Host "--- $label"
-            if (-not $text) { return }
-            $lines = Mask-Lines $text
-            if ($null -eq $lines) {
-              Write-Host '<not printed: the mask did not run>'
-              $maskState.failed = $true
-              return
-            }
-            foreach ($l in $lines) {
-              $l = $l.TrimEnd("`r")
-              if (-not $l) { continue }
-              $hit = $false
-              foreach ($m in $marks) { if (Has-Leak $l $m) { $hit = $true } }
-              foreach ($m in $leaks) { if (Has-Leak $l $m) { $hit = $true } }
-              if ($hit) { Write-Host '<line not printed: it shows copied content>' } else { Write-Host $l }
-            }
-          }
-          # Only a log's clipboard and test lines, which give type and size.
-          function Show-Clip([string]$path) {
-            $l = @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -match '\] (clipboard|test): ' })
-            Show-Masked "$(Split-Path -Leaf $path): clipboard and test lines" ($l -join "`n")
-          }
-          function Sha([byte[]]$b) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() }
-          function Mark { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
-          function Count-Lines([string]$path, [string]$pattern) {
-            @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -match $pattern }).Count
-          }
-          function Wait-Log([string]$path, [string]$pattern, [int]$count, [int]$limitMs) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt $limitMs) {
-              if ((Count-Lines $path $pattern) -ge $count) { return $true }
-              Start-Sleep -Milliseconds 20
-            }
-            return ((Count-Lines $path $pattern) -ge $count)
-          }
-
-          $fail = [Collections.Generic.List[string]]::new()
-          $marks = [Collections.Generic.List[string]]::new()
-          # Slices of the generated text, and what no log may show (filled at
-          # the end, never printed).
-          $slices = [Collections.Generic.List[string]]::new()
-          $leaks = [Collections.Generic.List[string]]::new()
-          $ranAll = $false
-          $hooked = $false
-          $procs = [Collections.Generic.List[Diagnostics.Process]]::new()
-          $clock = [Diagnostics.Stopwatch]::StartNew()
-          $root = (Get-Location).Path
-          $bin = Join-Path $root 'target\release'
-          $work = Join-Path $env:RUNNER_TEMP 'clip-paste'
-          $seam = Join-Path $work 'client'
-          New-Item -ItemType Directory -Force -Path $seam | Out-Null
-          $hostOut = Join-Path $work 'host.out'
-          $hostErr = Join-Path $work 'host.err'
-          $cliOut = Join-Path $work 'client.out'
-          $cliErr = Join-Path $work 'client.err'
-          $pairOut = Join-Path $work 'pair.out'
-          $pairErr = Join-Path $work 'pair.err'
-          $received = Join-Path $seam 'received'
-          $utf8 = [Text.UTF8Encoding]::new($false)
-          $maskState = @{ failed = $false }
-
-          # The sed of Git for Windows, which the bash steps run.
-          $sed = $null
-          $gitCmd = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($gitCmd) {
-            $c = Join-Path (Split-Path -Parent (Split-Path -Parent $gitCmd.Source)) 'usr\bin\sed.exe'
-            if (Test-Path -LiteralPath $c) { $sed = $c }
-          }
-          if (-not $sed) {
-            $c = Get-Command sed.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($c) { $sed = $c.Source }
-          }
-          $env:LC_ALL = 'C'
-          $maskPath = (Join-Path $work 'pairing-mask.sed').Replace('\', '/')
-          [IO.File]::WriteAllText($maskPath, "$env:PAIRING_MASK`n", $utf8)
-          # The mask is checked on a made-up pairing string before the test
-          # starts: if it fails, the test does not run and nothing is printed.
-          $probeKey = Mark
-          $probe = $null
-          if ($sed) { $probe = Mask-Lines ('before hs' + '1.' + $probeKey + "-_x after`n") }
-          if ($null -eq $probe -or $probe.Count -ne 1 -or $probe[0].Contains($probeKey) -or $probe[0] -match 'hs1\.[A-Za-z0-9_-]' -or
-              -not $probe[0].StartsWith('before hs1.') -or -not $probe[0].TrimEnd("`r").EndsWith(' after')) {
-            Write-Host 'the log mask failed its check: the test did not run'
-            exit 1
-          }
-          $textLen = 131072
-          $pasteLine = 'clipboard: paste \(ctrl-v\) during a copy: '
-          $heldLine = $pasteLine + 'held [0-9]+ ms \(the copy arrived, 5 input events\), [0-9]+ bytes left, estimated [0-9]+ ms$'
-
-          try {
-            # The host uses this runner's own clipboard: it starts before the
-            # test seam's variables are set, and only the client gets them.
-            $hostArgs = "--file `"$root\testdata\testsrc_720p.h264`" --bitrate 32 --once --port 45816 --no-upnp --no-dht --config-dir `"$work\hostcfg`""
-            $procs.Add((Start-Process -FilePath "$bin\hyperspace-host.exe" -ArgumentList $hostArgs -WorkingDirectory $root `
-              -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr -NoNewWindow -PassThru))
-
-            $pairFile = Join-Path $work 'hostcfg\pairing.txt'
-            for ($i = 0; $i -lt 100 -and -not ((Test-Path $pairFile) -and (Get-Item $pairFile).Length -gt 0); $i++) { Start-Sleep -Milliseconds 200 }
-            $pairing = (Get-Content -Raw $pairFile).Trim()
-            $pp = Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "pair `"$pairing`" --config-dir `"$work\clientcfg`"" `
-              -RedirectStandardOutput $pairOut -RedirectStandardError $pairErr -NoNewWindow -PassThru -Wait
-            $pairing = $null
-            if ($pp.ExitCode -ne 0) { throw 'the client could not pair' }
-
-            # The client's copy, made before it starts: exactly 128 KiB of
-            # ASCII text, a random marker then base64, with no line break.
-            $m1 = Mark; $marks.Add($m1)
-            $b64 = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(98304))
-            $t1 = $m1 + ' ' + $b64.Substring(0, $textLen - $m1.Length - 1)
-            $slices.Add($t1.Substring($textLen / 2, 32))
-            $b1 = [Text.Encoding]::ASCII.GetBytes($t1)
-            if ($b1.Length -ne $textLen) { throw "the generated text has $($b1.Length) bytes, not $textLen" }
-            $want = Sha $b1
-            [IO.File]::WriteAllBytes((Join-Path $seam 'text'), $b1)
-            [IO.File]::WriteAllText((Join-Path $seam 'seq.tmp'), '1')
-            Move-Item -Force (Join-Path $seam 'seq.tmp') (Join-Path $seam 'seq')
-
-            if (-not [Paste]::StartHook()) { throw "the keyboard hook could not be set (error $([Paste]::HookError))" }
-            $hooked = $true
-            $seq0 = [long][Paste]::GetClipboardSequenceNumber()
-
-            $env:HYPERSPACE_TEST_CLIPBOARD = $seam
-            $env:HYPERSPACE_TEST_PASTE = '1'
-            $procs.Add((Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "127.0.0.1:45816 --config-dir `"$work\clientcfg`" --headless" `
-              -WorkingDirectory $root -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -NoNewWindow -PassThru))
-            Remove-Item Env:HYPERSPACE_TEST_CLIPBOARD
-            Remove-Item Env:HYPERSPACE_TEST_PASTE
-            if (-not (Wait-Log $hostErr 'clipboard: on$' 1 30000)) { throw 'the host never said "clipboard: on"' }
-
-            # The host says how long it held the paste once it lets V go.
-            if (-not (Wait-Log $hostErr $pasteLine 1 20000)) { $fail.Add('the host logged no paste line within 20 s') }
-
-            # The client's text on the PC's clipboard, read between two equal
-            # sequence numbers; only whether it matches is printed.
-            $textSeq = -1
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt 15000) {
-              $s1 = [long][Paste]::GetClipboardSequenceNumber()
-              $b = [Paste]::Get(13)
-              $s2 = [long][Paste]::GetClipboardSequenceNumber()
-              if ($b -and $s1 -eq $s2) {
-                $s = [Text.Encoding]::Unicode.GetString($b)
-                $z = $s.IndexOf([char]0)
-                if ($z -ge 0) { $s = $s.Substring(0, $z) }
-                if ((Sha ([Text.Encoding]::UTF8.GetBytes($s))) -eq $want) { $textSeq = $s1; break }
-              }
-              Start-Sleep -Milliseconds 20
-            }
-            Write-Host "clipboard text on the PC matches the copy: $(if ($textSeq -ge 0) { 'yes' } else { 'no' })"
-            if ($textSeq -lt 0) { $fail.Add("the PC's clipboard text does not match the client's copy") }
-
-            # The six keys the host injected, in order, and the clipboard's
-            # sequence number as V went down: past the one before the copy
-            # (the write came first), and still the final one.
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ([Paste]::Count() -lt 6 -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 20 }
-            Start-Sleep -Milliseconds 500
-            $order = [Paste]::Order()
-            $final = [long][Paste]::GetClipboardSequenceNumber()
-            Write-Host "keys the host injected, in order: $order"
-            if ([Paste]::Count() -eq 0) {
-              $fail.Add('the keyboard hook saw no injected key')
-            } elseif ($order -ne 'Ctrl down, V down, V up, Ctrl up, Shift down, Shift up') {
-              $fail.Add('expected Ctrl down, V down, V up, Ctrl up, Shift down, Shift up, each once')
-            }
-            $vSeq = [Paste]::SeqAtDown(47)
-            $atV = if ($vSeq -ge 0) { "$vSeq" } else { 'none' }
-            Write-Host "clipboard sequence number: before the copy $seq0, at V $atV, final $final"
-            if ($vSeq -ge 0 -and $vSeq -eq $seq0) { $fail.Add('V went down before the copy was written to the PC''s clipboard') }
-            if ($vSeq -ge 0 -and $vSeq -ne $final) { $fail.Add('the clipboard sequence number at V is not the final one') }
-            if ($textSeq -ge 0 -and $textSeq -ne $final) { $fail.Add('the client''s text was read at a sequence number other than the final one') }
-
-            $pastes = Count-Lines $hostErr $pasteLine
-            $held = Count-Lines $hostErr $heldLine
-            $early = Count-Lines $hostErr ($pasteLine + '.*(time limit|not held|already waited)')
-            if ($pastes -ne 1 -or $held -ne 1 -or $early -ne 0) {
-              $fail.Add("expected one paste line, held until the copy arrived; got $pastes paste lines, $held of them held until the copy arrived")
-            }
-            if ((Count-Lines $cliErr 'test: Ctrl\+V sent after the first chunk of a copy$') -ne 1) { $fail.Add('the client did not say once that it sent Ctrl+V') }
-            if ((Count-Lines $hostErr "clipboard: received text \($textLen bytes\)$") -ne 1) { $fail.Add("the host did not receive the $textLen-byte text exactly once") }
-            $ranAll = $true
-          } catch {
-            $fail.Add("the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
-          } finally {
-            foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
-            Start-Sleep -Milliseconds 500
-            if ($hooked) { [Paste]::StopHook() }
-          }
-
-          # No log shows copied content: the marker and a slice from the
-          # middle of the text, each as it is and as a decimal list (a
-          # derived Debug of its UTF-8 bytes or UTF-16 units, and of its
-          # UTF-16 bytes). The patterns stay in memory and only file names
-          # are printed; lines that show a pattern are not printed either.
-          function Dec([byte[]]$b) { ($b | ForEach-Object { [string]$_ }) -join ', ' }
-          foreach ($m in $marks) {
-            $leaks.Add($m)
-            $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($m))))
-            $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($m))))
-          }
-          foreach ($s in $slices) {
-            $leaks.Add($s)
-            $leaks.Add((Dec ([Text.Encoding]::ASCII.GetBytes($s))))
-            $leaks.Add((Dec ([Text.Encoding]::Unicode.GetBytes($s))))
-          }
-          # The search proves something only with every pattern there and
-          # none empty, and with a search that finds what it looks for.
-          $empty = @($leaks | Where-Object { -not $_ }).Count
-          if ($empty -ne 0 -or $leaks.Count -ne (3 * $marks.Count + 3 * $slices.Count) -or
-              ($ranAll -and ($marks.Count -ne 1 -or $slices.Count -ne 1)) -or
-              (Dec ([byte[]](1, 22, 255))) -ne '1, 22, 255' -or -not (Has-Leak 'x 0A1B y' '0a1b')) {
-            $fail.Add('the leak search patterns are missing or empty, so the search proves nothing')
-          }
-          foreach ($f in @($hostOut, $hostErr, $cliOut, $cliErr, $pairOut, $pairErr, $received)) {
-            $t = Read-Shared $f
-            $hits = @($leaks | Where-Object { Has-Leak $t $_ }).Count
-            if ($hits -gt 0) { $fail.Add("$(Split-Path -Leaf $f) shows copied content") }
-          }
-          Show-Clip $hostErr
-          Show-Clip $cliErr
-          Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
-          if ($fail.Count -gt 0) {
-            Show-Masked 'FAILED' ($fail -join "`n")
-            exit 1
-          }
-          if ($maskState.failed) {
-            Write-Host 'FAILED: a log was not printed because the mask did not run'
-            exit 1
-          }
-          Write-Host 'paste during a copy on the PC clipboard: OK'
-          exit 0
-      - name: Find the host through the public lookup network (live internet)
-        # Depends on the public BitTorrent DHT being reachable from the runner.
-        continue-on-error: true
-        shell: bash
-        run: |
-          target/release/hyperspace-host.exe --file testdata/testsrc_720p.h264 --once --port 45990 --no-upnp --config-dir lookup-host > lookup-host.log 2>&1 &
-          for i in $(seq 90); do grep -q "address published" lookup-host.log && break; sleep 1; done
-          LC_ALL=C sed -E "$PAIRING_MASK" lookup-host.log
-          grep -q "address published" lookup-host.log
-          KEY=$(cut -d. -f2 lookup-host/pairing.txt)
-          target/release/hyperspace-client.exe pair "hs1.$KEY." --config-dir lookup-client
-          target/release/hyperspace-client.exe --headless --frames 60 --connect-timeout 60 --config-dir lookup-client
-          echo "--- remembered for next time:"; cut -d. -f3- lookup-client/host.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-capture-dumps
-          path: |
-            selftest.bin
-            desktop.bin
-          if-no-files-found: ignore
-      - name: Windows test client (for a check on a real PC; not part of any release)
-        # The job's last step, so a red job publishes no client. Pushes to this
-        # repository only: a pull request from a fork must not publish an
-        # executable under this name.
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-test-client-${{ github.sha }}
-          path: target/release/hyperspace-client.exe
-          retention-days: 7
-
-  macos:
-    name: Client (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo build --release --workspace
-      - name: Window + VideoToolbox + Metal over loopback
-        timeout-minutes: 5
-        run: |
-          for codec in h264 h265; do
-            target/release/hyperspace-host --file testdata/testsrc_720p.$codec --once --port 45812 --no-upnp --no-dht --config-dir hostcfg > host-$codec.log 2>&1 &
-            for i in $(seq 50); do [ -s hostcfg/pairing.txt ] && break; sleep 0.2; done
-            target/release/hyperspace-client pair "$(cat hostcfg/pairing.txt)" --config-dir clientcfg
-            (sleep 3; screencapture -x shot-$codec.png || true) &
-            status=0
-            target/release/hyperspace-client 127.0.0.1:45812 --config-dir clientcfg --frames 360 --stats > client-$codec.log 2>&1 || status=$?
-            LC_ALL=C sed -E "$PAIRING_MASK" client-$codec.log
-            echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" host-$codec.log
-            grep -q "CLIENT OK" client-$codec.log || status=1
-            wait
-            if [ $status -ne 0 ]; then exit $status; fi
-          done
-      - name: Window through the relay over loopback
-        # As on Windows: the pairing string's address never answers, the
-        # relay built in this job carries the session.
-        timeout-minutes: 5
-        run: |
-          target/release/hyperspace-host --relay-id --config-dir relayhostcfg > relay.allow
-          target/release/hyperspace-relay --listen 127.0.0.1:47814 --allow relay.allow > relay.log 2>&1 &
-          RELAY_PID=$!
-          for i in $(seq 50); do grep -q "listening on" relay.log && break; sleep 0.2; done
-          target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45814 --no-upnp --no-dht --relay ws://127.0.0.1:47814 --config-dir relayhostcfg > relay-host.log 2>&1 &
-          HOST_PID=$!
-          for i in $(seq 100); do grep -q "relay: connected to" relay-host.log && break; sleep 0.2; done
-          KEY=$(cut -d. -f2 relayhostcfg/host.key)
-          target/release/hyperspace-client pair "hs1.$KEY.192.0.2.1/45814,relay=ws://127.0.0.1:47814/v1" --config-dir relayclientcfg
-          (sleep 3; screencapture -x shot-relay.png || true) &
-          SHOT_PID=$!
-          status=0
-          target/release/hyperspace-client --config-dir relayclientcfg --no-lookup --frames 360 --stats > client-relay.log 2>&1 || status=$?
-          for i in $(seq 25); do kill -0 $HOST_PID 2>/dev/null || break; sleep 0.2; done
-          LC_ALL=C sed -E "$PAIRING_MASK" client-relay.log
-          echo "--- host log"; LC_ALL=C sed -E "$PAIRING_MASK" relay-host.log
-          echo "--- relay log"; LC_ALL=C sed -E "$PAIRING_MASK" relay.log
-          grep -q "CLIENT OK" client-relay.log || status=1
-          grep -q "authenticated with the host through the relay" client-relay.log || status=1
-          grep -q "connected through the relay" relay-host.log || status=1
-          kill $HOST_PID $RELAY_PID 2>/dev/null || true
-          wait $SHOT_PID || true
-          exit $status
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: macos-client-screenshots
-          path: shot-*.png
-          if-no-files-found: ignore
-      - name: Pasteboard both ways over loopback
-        # The window client shares the Mac's own pasteboard (read at once
-        # when the clipboard comes on, then every 200 ms, by a test hook)
-        # with a host on the file seam. Everything copied is made here at
-        # run time and checked by size and sha256 only: no log holds it.
-        timeout-minutes: 4
-        run: |
-          W=$(mktemp -d "$RUNNER_TEMP/pb.XXXXXX")
-          HC=$W/host
-          mkdir -p "$HC"
-          MARK=pbmark$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-          dec() { # [od-args] [file]: bytes (stdin without a file) as a derived Debug shows them: "1, 22, 255"
-            od -An -v -tu1 "$@" | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? ", " : ""), $i }'
-          }
-          # What no log may show, searched for at the end and kept out of the logs
-          # printed: the marker as it is, as hex, and as a decimal list of its
-          # bytes (or UTF-16 units) and of its UTF-16 bytes, from each text made
-          # here a 16-character slice of its middle, and from each image made
-          # here (and the PNG the host received from the TIFF) a 16-byte slice
-          # of its middle, as hex (either case) and as a decimal list. Kept in
-          # memory only, never printed.
-          LEAKS=("$MARK" "$(printf '%s' "$MARK" | od -An -v -tx1 | tr -d ' \n')" "$(printf '%s' "$MARK" | dec)" \
-            "$(printf '%s' "$MARK" | iconv -f UTF-8 -t UTF-16LE | dec)")
-          IMAGES=0
-          leak_image() { # file: adds its middle slice to the patterns
-            local n
-            n=$(wc -c <"$1" | tr -d ' ')
-            LEAKS+=("$(od -An -v -tx1 -j $((n / 2)) -N 16 "$1" | tr -d ' \n')")
-            LEAKS+=("$(dec -j $((n / 2)) -N 16 "$1")")
-            IMAGES=$((IMAGES + 1))
-          }
-          TEXTS=0
-          leak_text() { # file: adds a 16-character slice of its middle (the text is ASCII)
-            local n
-            n=$(wc -c <"$1" | tr -d ' ')
-            LEAKS+=("$(head -c $((n / 2 + 16)) "$1" | tail -c 16)")
-            TEXTS=$((TEXTS + 1))
-          }
-          leak_args() { # LEAK_ARGS: -e and each pattern
-            LEAK_ARGS=()
-            for p in "${LEAKS[@]}"; do LEAK_ARGS+=(-e "$p"); done
-          }
-          shown() { # file: printed through the mask, with a line that shows a pattern withheld
-            [ -f "$1" ] || return 0
-            leak_args
-            LC_ALL=C sed -E "$PAIRING_MASK" "$1" >"$W/shown.txt" 2>/dev/null || { echo "<not printed: the mask did not run>"; return 0; }
-            # -a: a log with a NUL byte is searched as text, line by line. With
-            # no line number for a match, nothing of the log is printed.
-            found=0
-            LC_ALL=C grep -qaiF "${LEAK_ARGS[@]}" -- "$W/shown.txt" || found=$?
-            case $found in
-              0) ;;
-              1) cat "$W/shown.txt"; return 0 ;;
-              *) echo "<not printed: the search for copied content did not run>"; return 0 ;;
-            esac
-            hits=$(LC_ALL=C grep -naiF "${LEAK_ARGS[@]}" -- "$W/shown.txt" | cut -d: -f1 | tr '\n' ' ' || true)
-            numbers='^([0-9]+ )+$'
-            [[ $hits =~ $numbers ]] || { echo "<not printed: a line shows copied content, and which one could not be read>"; return 0; }
-            awk -v hits="$hits" 'BEGIN { n = split(hits, h, " "); for (i = 1; i <= n; i++) hit[h[i]] = 1 }
-              (FNR in hit) { print "<line not printed: it shows copied content>"; next } { print }' "$W/shown.txt" || true
-          }
-          CLIENT_PID=
-          HOST_PID=
-          finish() {
-            rc=$?
-            if [ -n "$CLIENT_PID" ]; then kill -9 "$CLIENT_PID" 2>/dev/null || true; fi
-            if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null || true; fi
-            echo "--- client log"; shown "$W/client.log" || true
-            echo "--- host log"; shown "$W/host.log" || true
-            echo "--- what the host's sink recorded (transfer, kind, size, sha256)"; shown "$HC/received" || true
-            echo "step time: $SECONDS s"
-            exit $rc
-          }
-          trap finish EXIT
-          die() { echo "FAIL: $*"; exit 1; }
-          sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-          size() { wc -c <"$1" | tr -d ' '; }
-          # The printer above, on a log with a NUL byte: the line with the
-          # marker is withheld, the others printed. Its output is not shown.
-          printf 'first line\nx\000y %s\n%s\nlast line\n' "$MARK" "$MARK" >"$W/nul.log"
-          shown "$W/nul.log" >"$W/nul.out"
-          if LC_ALL=C grep -qaF -- "$MARK" "$W/nul.out" || ! grep -qxF "first line" "$W/nul.out" \
-            || ! grep -qxF "last line" "$W/nul.out" || ! grep -qxF "<line not printed: it shows copied content>" "$W/nul.out"; then
-            die "the log printer does not withhold the lines with copied content of a log with a NUL byte"
-          fi
-          until_line() { # secs file ERE: until a line of the file matches
-            for _ in $(seq $(($1 * 10))); do grep -qE -- "$3" "$2" 2>/dev/null && return 0; sleep 0.1; done
-            return 1
-          }
-          until_rec() { # secs line: until the host's sink holds exactly that line
-            for _ in $(seq $(($1 * 10))); do grep -qxF -- "$2" "$HC/received" 2>/dev/null && return 0; sleep 0.1; done
-            return 1
-          }
-          want() { echo "$1 $2 $(size "$3") $(sha "$3")"; } # n kind file: the sink's line for that copy
-          mk_text() { # file bytes: the marker, a space, then random base64, that many bytes in all
-            head -c "$2" /dev/urandom | base64 | tr -d '\n' >"$1.b64"
-            printf '%s ' "$MARK" >"$1"
-            head -c $(($2 - ${#MARK} - 1)) "$1.b64" >>"$1"
-          }
-          cat >"$W/png.py" <<'PY'
-          import os, struct, sys, zlib
-          path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-          raw = b"".join(b"\0" + os.urandom(3 * w) for _ in range(h))
-          def chunk(kind, data):
-              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-          ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-          with open(path, "wb") as f:
-              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
-          PY
-          cat >"$W/set.js" <<'JS'
-          ObjC.import("AppKit");
-          function run(argv) {
-            var pb = $.NSPasteboard.generalPasteboard;
-            pb.clearContents;
-            var data = $.NSData.dataWithContentsOfFile(argv[0]);
-            return pb.setDataForType(data, argv[1]) ? "set" : "refused";
-          }
-          JS
-          # The PNG this Mac makes from a TIFF, made as the client makes it.
-          cat >"$W/topng.js" <<'JS'
-          ObjC.import("AppKit");
-          function run(argv) {
-            var data = $.NSData.dataWithContentsOfFile(argv[0]);
-            if (!data || data.isNil()) return "none";
-            var rep = $.NSBitmapImageRep.imageRepWithData(data);
-            if (!rep || rep.isNil()) return "none";
-            var png = rep.representationUsingTypeProperties(4, $.NSDictionary.dictionary);
-            if (!png || png.isNil()) return "none";
-            return png.writeToFileAtomically(argv[1], true) ? "saved" : "failed";
-          }
-          JS
-          cat >"$W/get.js" <<'JS'
-          ObjC.import("AppKit");
-          function run(argv) {
-            var data = $.NSPasteboard.generalPasteboard.dataForType(argv[1]);
-            if (!data || data.isNil()) return "none";
-            return data.writeToFileAtomically(argv[0], true) ? "saved" : "failed";
-          }
-          JS
-          # Text with a private marker, set as apps set it: a type with no
-          # data. The marker goes first, so no read ever sees the text alone.
-          cat >"$W/private.js" <<'JS'
-          ObjC.import("AppKit");
-          function run(argv) {
-            var pb = $.NSPasteboard.generalPasteboard;
-            pb.clearContents;
-            var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
-            if (!pb.setDataForType($.NSData.data, argv[1])) return "refused";
-            return pb.setStringForType(text, "public.utf8-plain-text") ? "set" : "refused";
-          }
-          JS
-          pb_set() { # file type
-            [ "$(osascript -l JavaScript "$W/set.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
-          }
-          pb_private() { # file marker
-            [ "$(osascript -l JavaScript "$W/private.js" "$1" "$2")" = set ] || die "the pasteboard refused the $2 test copy"
-          }
-          PRIVATE="clipboard: not sent (marked private by the app)"
-          privs() { grep -cF -- "] $PRIVATE" "$W/client.log" || true; } # lines of the client's log saying so
-
-          # A copy made before the session: sent once, when the clipboard comes on.
-          mk_text "$W/t0.txt" 3000
-          leak_text "$W/t0.txt"
-          pbcopy <"$W/t0.txt"
-          HYPERSPACE_TEST_CLIPBOARD=$HC target/release/hyperspace-host --file testdata/testsrc_720p.h264 --once --port 45816 --no-upnp --no-dht --config-dir "$W/hostcfg" >"$W/host.log" 2>&1 &
-          HOST_PID=$!
-          for i in $(seq 50); do [ -s "$W/hostcfg/pairing.txt" ] && break; sleep 0.2; done
-          target/release/hyperspace-client pair "$(cat "$W/hostcfg/pairing.txt")" --config-dir "$W/cc" >"$W/pair.log" 2>&1 \
-            || { shown "$W/pair.log"; die "pairing failed"; }
-          HYPERSPACE_TEST_PASTEBOARD_POLL=1 target/release/hyperspace-client 127.0.0.1:45816 --config-dir "$W/cc" >"$W/client.log" 2>&1 &
-          CLIENT_PID=$!
-          until_line 20 "$W/host.log" "clipboard: on$" || die "the host's clipboard did not come on"
-          until_line 5 "$W/client.log" "clipboard: on$" || die "the client's clipboard did not come on"
-          until_rec 20 "$(want 1 text "$W/t0.txt")" || die "the copy made before the session did not reach the host"
-
-          # Mac to host: a PNG, a TIFF (sent as PNG), then 64 KiB of text.
-          python3 "$W/png.py" "$W/a.png" 64 48
-          leak_image "$W/a.png"
-          pb_set "$W/a.png" public.png
-          until_rec 20 "$(want 2 png "$W/a.png")" || die "the PNG copy did not reach the host"
-          python3 "$W/png.py" "$W/b.png" 40 30
-          sips -s format tiff "$W/b.png" --out "$W/b.tiff" >/dev/null
-          leak_image "$W/b.tiff"
-          pb_set "$W/b.tiff" public.tiff
-          until_line 20 "$HC/received" "^3 png [1-9][0-9]* [0-9a-f]{64}$" || die "the TIFF copy did not reach the host as a PNG"
-          # The PNG the host received, made again here (its sink keeps no
-          # bytes): the same size and sha256, then its middle joins the patterns.
-          [ "$(osascript -l JavaScript "$W/topng.js" "$W/b.tiff" "$W/bt.png")" = saved ] || die "no PNG could be made here from the TIFF copy"
-          got3=$(grep -m 1 -E "^3 png " "$HC/received" || true)
-          if [ "$got3" != "$(want 3 png "$W/bt.png")" ]; then
-            die "the PNG made again here from the TIFF differs from the host's (size or sha256: $(size "$W/bt.png") bytes here, $(echo "$got3" | cut -d' ' -f3) there); AppKit's encode may not be repeatable"
-          fi
-          leak_image "$W/bt.png"
-          mk_text "$W/t64.txt" 65536
-          leak_text "$W/t64.txt"
-          pbcopy <"$W/t64.txt"
-          until_rec 20 "$(want 4 text "$W/t64.txt")" || die "the 64 KiB text did not reach the host"
-          SINK_MS=$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns // 1000000)' "$HC/received")
-          READ_MS=$(grep -E "clipboard: test read text \(65536 bytes\) at [0-9]+ ms$" "$W/client.log" | tail -n 1 | sed -E 's/.* at ([0-9]+) ms$/\1/' || true)
-          [ -n "$READ_MS" ] || die "no test read line for the 64 KiB text"
-
-          # Copies marked private (concealed, then transient): never read,
-          # one line each in the client's log, nothing sent.
-          mk_text "$W/p1.txt" 500
-          leak_text "$W/p1.txt"
-          pb_private "$W/p1.txt" org.nspasteboard.ConcealedType
-          for _ in $(seq 100); do [ "$(privs)" = 1 ] && break; sleep 0.1; done
-          [ "$(privs)" = 1 ] || die "the concealed copy was not taken as private"
-          mk_text "$W/p2.txt" 500
-          leak_text "$W/p2.txt"
-          pb_private "$W/p2.txt" org.nspasteboard.TransientType
-          for _ in $(seq 100); do [ "$(privs)" = 2 ] && break; sleep 0.1; done
-          [ "$(privs)" = 2 ] || die "the transient copy was not taken as private"
-
-          # Host to Mac: text and an image together.
-          mk_text "$W/h.txt" 2000
-          leak_text "$W/h.txt"
-          python3 "$W/png.py" "$W/h.png" 40 30
-          leak_image "$W/h.png"
-          cp "$W/h.txt" "$HC/text"
-          cp "$W/h.png" "$HC/image.png"
-          echo 1 >"$HC/seq.tmp"
-          mv "$HC/seq.tmp" "$HC/seq"
-          HT=$(sha "$W/h.txt")
-          HP=$(sha "$W/h.png")
-          got=
-          for _ in $(seq 200); do
-            if [ "$(pbpaste | shasum -a 256 | cut -d' ' -f1)" = "$HT" ] \
-              && [ "$(osascript -l JavaScript "$W/get.js" "$W/got.png" public.png)" = saved ] \
-              && [ "$(sha "$W/got.png")" = "$HP" ]; then
-              got=1
-              break
-            fi
-            sleep 0.1
-          done
-          [ -n "$got" ] || die "the host's text and image did not both reach the Mac's pasteboard"
-
-          # No echo, nothing sent twice: a second of hook reads changes nothing.
-          sleep 1.5
-          n=$(cut -d' ' -f1 "$HC/received" | sort -u | wc -l | tr -d ' ')
-          [ "$n" = 4 ] || die "the host recorded $n transfers from the Mac, not 4"
-          [ "$(grep -c " $(sha "$W/t0.txt")$" "$HC/received")" = 1 ] || die "the copy made before the session went more than once"
-          [ "$(privs)" = 2 ] || die "a private copy was logged more than once"
-          for f in p1 p2; do
-            if grep -q " $(sha "$W/$f.txt")$" "$HC/received"; then die "a private copy reached the host"; fi
-          done
-          [ "$(grep -c "clipboard: sent " "$W/client.log")" = 4 ] || die "the client did not send exactly 4 copies"
-          [ "$(grep -c "clipboard: received " "$W/client.log")" = 1 ] || die "the client did not receive exactly 1 copy"
-          [ "$(grep -c "clipboard: sent " "$W/host.log")" = 1 ] || die "the host did not send exactly 1 copy"
-          [ "$(grep -c "clipboard: received " "$W/host.log")" = 4 ] || die "the host did not receive exactly 4 copies"
-
-          kill -INT "$CLIENT_PID"
-          for _ in $(seq 100); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
-          if kill -0 "$CLIENT_PID" 2>/dev/null; then die "the client was still running 10 s after Ctrl+C"; fi
-          RC=0
-          wait "$CLIENT_PID" || RC=$?
-          CLIENT_PID=
-          [ "$RC" = 0 ] || [ "$RC" = 130 ] || die "the client exited with $RC after Ctrl+C"
-          for _ in $(seq 50); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.2; done
-          # Nothing copied in any log or in the sink's record: the patterns
-          # above (in either case), nor the marker's start as decimal bytes,
-          # nor a PNG's or a TIFF's start as bytes, hex or base64. The search
-          # proves something only with every pattern there and none empty,
-          # the marker in the copies, and a search that finds what it looks
-          # for. Only file names are printed, never a pattern.
-          leak_args
-          empty=0
-          for p in "${LEAKS[@]}"; do [ -n "$p" ] || empty=$((empty + 1)); done
-          if [ "$empty" != 0 ] || [ "${#LEAKS[@]}" != $((4 + 2 * IMAGES + TEXTS)) ] || [ "$IMAGES" != 4 ] \
-            || [ "$TEXTS" != 5 ] || ! LC_ALL=C grep -qiF "${LEAK_ARGS[@]}" -- "$W/t0.txt" \
-            || ! grep -qF -- "$MARK" "$W/t0.txt" || [ "$(printf '\001\026\377' | dec)" != "1, 22, 255" ] \
-            || ! printf 'x 0A1B y\n' | grep -qiF -e 0a1b; then
-            die "the leak search patterns are missing or empty, so the search proves nothing"
-          fi
-          for f in client.log host.log pair.log host/received; do
-            [ -f "$W/$f" ] || die "$f is missing"
-            if LC_ALL=C grep -qiF "${LEAK_ARGS[@]}" -- "$W/$f"; then die "$f shows copied content"; fi
-            for leak in "112, 98, 109, 97, 114, 107" "137, 80, 78, 71" "73, 73, 42, 0" "77, 77, 0, 42" 89504e47 89504E47 iVBORw0KGgo; do
-              if grep -qF -- "$leak" "$W/$f"; then die "$f shows copied content"; fi
-            done
-          done
-          echo "no copied content in the logs or the sink's record: $((4 + 2 * IMAGES + TEXTS)) patterns ($IMAGES images, $TEXTS texts)"
-
-          echo "Mac to host (made here; the sink's lines are below):"
-          shasum -a 256 "$W/t0.txt" "$W/a.png" "$W/b.tiff" "$W/bt.png" "$W/t64.txt"
-          echo "host to Mac (made here, then read back from the pasteboard):"
-          shasum -a 256 "$W/h.txt" "$W/h.png" "$W/got.png"
-          echo "pbpaste: $(pbpaste | shasum -a 256 | cut -d' ' -f1)"
-          echo "64 KiB text, from the pasteboard read to the host's sink: $((SINK_MS - READ_MS)) ms"
