@@ -687,7 +687,7 @@ jobs:
           Write-Host 'clipboard over the PC clipboard: OK'
           exit 0
       - name: Paste during a copy on the PC's own clipboard over loopback
-        # Keep this step the last one that sends input.
+        # Only the modifier-key step after this one sends input; keep both last.
         # The host shares this runner's own clipboard. The headless test
         # client copies a 128 KiB text generated here (HYPERSPACE_TEST_CLIPBOARD)
         # and sends Ctrl+V after its first chunk (HYPERSPACE_TEST_PASTE); the
@@ -1112,6 +1112,307 @@ jobs:
           target/release/hyperspace-client.exe pair "hs1.$KEY." --config-dir lookup-client
           target/release/hyperspace-client.exe --headless --frames 60 --connect-timeout 60 --config-dir lookup-client
           echo "--- remembered for next time:"; cut -d. -f3- lookup-client/host.txt
+      - name: Modifier keys from the test client over loopback (HYPERSPACE_TEST_KEYS)
+        # Keep this step the last one that sends input.
+        # The headless test client presses five cases of modifier keys
+        # (HYPERSPACE_TEST_KEYS="LAlt+V RAlt+V LAlt RCtrl LWin+V") and the
+        # host injects them on this runner. A low-level keyboard hook records
+        # every key event (scan code, extended and injected flags) and passes
+        # each one on; down or up comes from LLKHF_UP, which also covers the
+        # WM_SYSKEYDOWN and WM_SYSKEYUP that Alt chords give. The injected
+        # events must be exactly the planned ones, in order, and only their
+        # key codes are printed. The hook is stopped before the step sends one
+        # Escape, which closes what Win+V or an Alt tap may have opened. The
+        # logs are printed through PAIRING_MASK.
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+
+          public static class Keys {
+              delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+              [StructLayout(LayoutKind.Sequential)] public struct KeyInfo { public uint Vk, Scan, Flags, Time; public UIntPtr Extra; }
+              [StructLayout(LayoutKind.Sequential)] public struct Msg {
+                  public IntPtr Wnd; public uint Message; public UIntPtr WParam; public IntPtr LParam;
+                  public uint Time; public int X, Y; public uint Private;
+              }
+              [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int id, HookProc fn, IntPtr module, uint thread);
+              [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+              [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+              [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, IntPtr wnd, uint min, uint max);
+              [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint thread, uint msg, UIntPtr wParam, IntPtr lParam);
+              [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+              [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+              class Key { public uint Scan, Vk; public bool Ext, Injected, Down; }
+              static readonly HookProc proc = OnKey;
+              static readonly List<Key> keys = new List<Key>();
+              static readonly ManualResetEvent ready = new ManualResetEvent(false);
+              static IntPtr hook;
+              static uint hookThread;
+              static Thread thread;
+              static volatile bool frozen;
+              public static int HookError;
+
+              // Records every key event until StopHook; every key goes on as
+              // usual. LLKHF_EXTENDED 0x01, LLKHF_INJECTED 0x10, LLKHF_UP 0x80.
+              static IntPtr OnKey(int code, IntPtr wParam, IntPtr lParam) {
+                  if (code >= 0 && !frozen) {
+                      KeyInfo k = Marshal.PtrToStructure<KeyInfo>(lParam);
+                      Key e = new Key { Scan = k.Scan, Vk = k.Vk, Ext = (k.Flags & 0x01) != 0, Injected = (k.Flags & 0x10) != 0, Down = (k.Flags & 0x80) == 0 };
+                      lock (keys) keys.Add(e);
+                  }
+                  return CallNextHookEx(hook, code, wParam, lParam);
+              }
+
+              // A low-level keyboard hook (WH_KEYBOARD_LL) on a thread of its
+              // own, which pumps that thread's messages until StopHook.
+              public static bool StartHook() {
+                  thread = new Thread(() => {
+                      hookThread = GetCurrentThreadId();
+                      hook = SetWindowsHookExW(13, proc, GetModuleHandleW(null), 0);
+                      if (hook == IntPtr.Zero) HookError = Marshal.GetLastWin32Error();
+                      ready.Set();
+                      if (hook == IntPtr.Zero) return;
+                      Msg m;
+                      while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { }
+                      UnhookWindowsHookEx(hook);
+                  });
+                  thread.IsBackground = true;
+                  thread.Start();
+                  ready.WaitOne(5000);
+                  return hook != IntPtr.Zero;
+              }
+
+              // Recording stops at once, then the hook is removed.
+              public static void StopHook() {
+                  frozen = true;
+                  if (thread == null || hook == IntPtr.Zero) return;
+                  PostThreadMessageW(hookThread, 0x12, UIntPtr.Zero, IntPtr.Zero);
+                  thread.Join(5000);
+              }
+
+              public static int Count() { lock (keys) return keys.Count; }
+
+              static string Code(Key k) { return "0x" + k.Scan.ToString("x2") + (k.Ext ? " ext" : "") + (k.Down ? " down" : " up"); }
+
+              // The injected (or the other) events in order: "0x38 down, 0x2f down, ...".
+              public static string List(bool injected) {
+                  lock (keys) {
+                      var s = new List<string>();
+                      foreach (Key k in keys) if (k.Injected == injected) s.Add(Code(k));
+                      return string.Join(", ", s);
+                  }
+              }
+
+              // Every event with its virtual-key code, for a failure.
+              public static string Detail() {
+                  lock (keys) {
+                      var s = new List<string>();
+                      foreach (Key k in keys) s.Add(Code(k) + " (vk 0x" + k.Vk.ToString("x2") + (k.Injected ? ", injected)" : ")"));
+                      return string.Join(", ", s);
+                  }
+              }
+
+              public static void Escape() {
+                  keybd_event(0x1B, 0x01, 0, UIntPtr.Zero);
+                  keybd_event(0x1B, 0x01, 2, UIntPtr.Zero);
+              }
+          }
+          '@
+
+          function Read-Shared([string]$path) {
+            if (-not (Test-Path -LiteralPath $path)) { return '' }
+            try {
+              $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+              $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+              try { return [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)).ReadToEnd() }
+              finally { $fs.Dispose() }
+            } catch { return '' }
+          }
+          # The lines of $text after the workflow's PAIRING_MASK, or $null if
+          # sed did not run cleanly.
+          function Mask-Lines([string]$text) {
+            $tmpIn = (Join-Path $work 'mask-in.txt').Replace('\', '/')
+            [IO.File]::WriteAllText($tmpIn, $text, $utf8)
+            try {
+              $out = @(& $sed -E -f $maskPath $tmpIn 2>$null)
+              if ($LASTEXITCODE -ne 0) { return $null }
+              return ,$out
+            } catch {
+              return $null
+            } finally {
+              Remove-Item -LiteralPath $tmpIn -Force -ErrorAction SilentlyContinue
+            }
+          }
+          # Prints $text through the mask; if the mask did not run, nothing.
+          function Show-Masked([string]$label, [string]$text) {
+            Write-Host "--- $label"
+            if (-not $text) { return }
+            $lines = Mask-Lines $text
+            if ($null -eq $lines) {
+              Write-Host '<not printed: the mask did not run>'
+              $maskState.failed = $true
+              return
+            }
+            foreach ($l in $lines) {
+              $l = $l.TrimEnd("`r")
+              if ($l) { Write-Host $l }
+            }
+          }
+          function Count-Lines([string]$path, [string]$pattern) {
+            @(((Read-Shared $path) -split "`r?`n") | Where-Object { $_ -cmatch $pattern }).Count
+          }
+          function Wait-Log([string]$path, [string]$pattern, [int]$count, [int]$limitMs) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $limitMs) {
+              if ((Count-Lines $path $pattern) -ge $count) { return $true }
+              Start-Sleep -Milliseconds 20
+            }
+            return ((Count-Lines $path $pattern) -ge $count)
+          }
+
+          $fail = [Collections.Generic.List[string]]::new()
+          $hooked = $false
+          $procs = [Collections.Generic.List[Diagnostics.Process]]::new()
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $root = (Get-Location).Path
+          $bin = Join-Path $root 'target\release'
+          $work = Join-Path $env:RUNNER_TEMP 'test-keys'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $hostOut = Join-Path $work 'host.out'
+          $hostErr = Join-Path $work 'host.err'
+          $cliOut = Join-Path $work 'client.out'
+          $cliErr = Join-Path $work 'client.err'
+          $pairOut = Join-Path $work 'pair.out'
+          $pairErr = Join-Path $work 'pair.err'
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $maskState = @{ failed = $false }
+
+          # The sed of Git for Windows, which the bash steps run.
+          $sed = $null
+          $gitCmd = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($gitCmd) {
+            $c = Join-Path (Split-Path -Parent (Split-Path -Parent $gitCmd.Source)) 'usr\bin\sed.exe'
+            if (Test-Path -LiteralPath $c) { $sed = $c }
+          }
+          if (-not $sed) {
+            $c = Get-Command sed.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) { $sed = $c.Source }
+          }
+          $env:LC_ALL = 'C'
+          $maskPath = (Join-Path $work 'pairing-mask.sed').Replace('\', '/')
+          [IO.File]::WriteAllText($maskPath, "$env:PAIRING_MASK`n", $utf8)
+          # The mask is checked on a made-up pairing string before the test
+          # starts: if it fails, the test does not run and nothing is printed.
+          $probeKey = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant()
+          $probe = $null
+          if ($sed) { $probe = Mask-Lines ('before hs' + '1.' + $probeKey + "-_x after`n") }
+          if ($null -eq $probe -or $probe.Count -ne 1 -or $probe[0].Contains($probeKey) -or $probe[0] -match 'hs1\.[A-Za-z0-9_-]' -or
+              -not $probe[0].StartsWith('before hs1.') -or -not $probe[0].TrimEnd("`r").EndsWith(' after')) {
+            Write-Host 'the log mask failed its check: the test did not run'
+            exit 1
+          }
+          $cases = 'LAlt+V RAlt+V LAlt RCtrl LWin+V'
+          $want = '0x38 down, 0x2f down, 0x2f up, 0x38 up, ' +
+            '0x38 ext down, 0x2f down, 0x2f up, 0x38 ext up, ' +
+            '0x38 down, 0x38 up, ' +
+            '0x1d ext down, 0x1d ext up, ' +
+            '0x5b ext down, 0x2f down, 0x2f up, 0x5b ext up'
+
+          try {
+            $hostArgs = "--file `"$root\testdata\testsrc_720p.h264`" --bitrate 32 --once --port 45817 --no-upnp --no-dht --config-dir `"$work\hostcfg`""
+            $hp = Start-Process -FilePath "$bin\hyperspace-host.exe" -ArgumentList $hostArgs -WorkingDirectory $root `
+              -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr -NoNewWindow -PassThru
+            $null = $hp.Handle
+            $procs.Add($hp)
+
+            $pairFile = Join-Path $work 'hostcfg\pairing.txt'
+            for ($i = 0; $i -lt 100 -and -not ((Test-Path $pairFile) -and (Get-Item $pairFile).Length -gt 0); $i++) { Start-Sleep -Milliseconds 200 }
+            $pairing = (Get-Content -Raw $pairFile).Trim()
+            $pp = Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "pair `"$pairing`" --config-dir `"$work\clientcfg`"" `
+              -RedirectStandardOutput $pairOut -RedirectStandardError $pairErr -NoNewWindow -PassThru -Wait
+            $pairing = $null
+            if ($pp.ExitCode -ne 0) { throw 'the client could not pair' }
+
+            if (-not [Keys]::StartHook()) { throw "the keyboard hook could not be set (error $([Keys]::HookError))" }
+            $hooked = $true
+
+            # Only the client gets the variable.
+            $env:HYPERSPACE_TEST_KEYS = $cases
+            $cp = Start-Process -FilePath "$bin\hyperspace-client.exe" -ArgumentList "127.0.0.1:45817 --config-dir `"$work\clientcfg`" --headless" `
+              -WorkingDirectory $root -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -NoNewWindow -PassThru
+            $null = $cp.Handle
+            $procs.Add($cp)
+            Remove-Item Env:HYPERSPACE_TEST_KEYS
+
+            # About 21 s: 10 s, then the five cases 2 s apart, then 2 s.
+            if (-not $cp.WaitForExit(60000)) { throw 'the client did not end within 60 s' }
+            $cp.WaitForExit()
+            Write-Host "client exit code: $($cp.ExitCode)"
+            if ($cp.ExitCode -ne 0) { $fail.Add("the client ended with exit code $($cp.ExitCode), not 0") }
+            if (-not (Wait-Log $hostErr 'session [0-9]+ ended after ' 1 15000)) { $fail.Add('the host logged no "session N ended" line within 15 s') }
+            # The host (--once) ends after the session; its log is then complete.
+            $null = $hp.WaitForExit(10000)
+          } catch {
+            $fail.Add("the test stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
+          } finally {
+            foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+            Start-Sleep -Milliseconds 500
+            [Keys]::StopHook()
+          }
+
+          # The recording is over: the hook is stopped before the Escape.
+          $recorded = [Keys]::Count()
+          $got = [Keys]::List($true)
+          $other = [Keys]::List($false)
+          Write-Host "keyboard hook stopped with $recorded key events recorded"
+          Write-Host "injected key events, in order: $(if ($got) { $got } else { 'none' })"
+          Write-Host "key events not injected: $(if ($other) { $other } else { 'none' })"
+          if ($hooked -and $got -cne $want) {
+            $fail.Add("expected exactly these injected key events: $want")
+            Write-Host "every recorded key event: $([Keys]::Detail())"
+          }
+
+          $lines = @{
+            'test: key case [0-9]+ of 5: ' = 5
+            'test: key [A-Za-z]+ \(0x[0-9a-f]+\) (down|up)$' = 16
+            'test: all key cases sent$' = 1
+          }
+          foreach ($k in $lines.Keys) {
+            $n = Count-Lines $cliErr $k
+            if ($n -ne $lines[$k]) { $fail.Add("the client log has $n lines matching '$k', not $($lines[$k])") }
+          }
+          if ((Count-Lines $cliOut 'CLIENT OK$') -ne 1) { $fail.Add('the client did not print CLIENT OK') }
+          if ((Count-Lines $hostErr 'session [0-9]+ ended after .*, 16 input events, ') -ne 1) {
+            $fail.Add('the host''s "session N ended" line does not give 16 input events, none refused')
+          }
+          Show-Masked 'client log' (Read-Shared $cliErr)
+          Show-Masked 'host log' (Read-Shared $hostErr)
+
+          # One Escape for what Win+V or an Alt tap may have opened, sent
+          # after the hook stopped: it is not recorded.
+          [Keys]::Escape()
+          Start-Sleep -Milliseconds 200
+          Write-Host "one Escape sent after the hook stopped; key events recorded: $recorded before it, $([Keys]::Count()) after"
+          if ([Keys]::Count() -ne $recorded) { $fail.Add('the hook recorded a key event after it was stopped') }
+          Write-Host "step time: $([int]$clock.Elapsed.TotalSeconds) s"
+          if ($fail.Count -gt 0) {
+            Show-Masked 'FAILED' ($fail -join "`n")
+            exit 1
+          }
+          if ($maskState.failed) {
+            Write-Host 'FAILED: a log was not printed because the mask did not run'
+            exit 1
+          }
+          Write-Host 'modifier keys from the test client: OK'
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
