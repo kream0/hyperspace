@@ -558,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_that_finds_a_monitor_is_not_lost_when_it_goes_off_again() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.add_failed();
+        assert!(p.retry_due(RETRY_FIRST));
+        // A monitor was there at that moment, then went off again before
+        // anything could capture it: the add is still allowed.
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert_eq!(p.decide(false), Action::Add);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
+    }
+
+    #[test]
     fn a_virtual_display_turned_off_by_someone_is_not_added_again() {
         let s = Duration::from_secs;
         let mut p = Policy::new(VirtualDisplayMode::Auto);

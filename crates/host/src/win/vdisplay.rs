@@ -17,7 +17,7 @@
 use super::capture::{enumerate_outputs, Capture, SECURE_DESKTOP};
 use super::{hr_str, wide_to_string};
 use crate::pipeline::Config;
-use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode, DEFAULT_MODE};
+use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode, CHECK_EVERY, DEFAULT_MODE};
 use hyperspace_proto::log;
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut};
@@ -904,20 +904,28 @@ impl Displays {
         // no virtual display could be added: wait for it as long as it takes,
         // as the session did before virtual displays (the monitor comes back
         // some day, or the session is stopped). Meanwhile, while no monitor
-        // is connected, a virtual display is tried again now and then
-        // (`retry_after`): whichever comes first is captured.
+        // is connected, a virtual display is tried again: every CHECK_EVERY
+        // while an add is allowed, the same two looks in a row as `poll`,
+        // and after an add that failed only once `retry_after` has passed.
+        // Whichever comes first is captured.
         let started = Instant::now();
         let mut said = false;
+        let mut looked = Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if self.policy.retry_due(self.failed_at.elapsed()) && !monitor_present() {
-                if let Ok(cap) = self.try_add(stop, Some(size)) {
-                    return Some(cap);
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return None;
+            self.policy.retry_due(self.failed_at.elapsed());
+            if looked.elapsed() >= CHECK_EVERY && self.policy.decide(false) == Action::Add {
+                let since = looked.elapsed();
+                looked = Instant::now();
+                if self.policy.check(monitor_present(), since) == Action::Add {
+                    if let Ok(cap) = self.try_add(stop, Some(size)) {
+                        return Some(cap);
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return None;
+                    }
                 }
             }
             match Capture::new(cfg.display) {
