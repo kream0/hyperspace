@@ -516,7 +516,9 @@ impl VirtualDisplay {
     /// session only, like `set_mode`; nothing is done once a monitor is
     /// connected again.
     fn put_back(&self) {
-        if self.previous.is_empty() {
+        // A monitor that came back brings its own mode: do not wait for the
+        // displays saved before, which may never come back under their name.
+        if self.previous.is_empty() || monitor_present() {
             return;
         }
         let deadline = Instant::now() + RESTORE_WAIT;
