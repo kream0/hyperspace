@@ -16,7 +16,7 @@
 use super::capture::{enumerate_outputs, Capture};
 use super::{hr_str, wide_to_string};
 use crate::pipeline::Config;
-use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode};
+use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode, DEFAULT_MODE};
 use hyperspace_proto::log;
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut};
@@ -73,9 +73,6 @@ const MAX_INDEX: u32 = 16;
 
 /// How long a new display may take to reach the desktop.
 const ATTACH_WAIT: Duration = Duration::from_secs(10);
-
-/// The size a virtual display gets when the ghost's cannot be used.
-const DEFAULT_MODE: (u32, u32, u32) = (1920, 1080, 60);
 
 const DRIVER_NAME: &str = "Parsec Virtual Display Driver";
 
@@ -501,17 +498,17 @@ impl Drop for VirtualDisplay {
 }
 
 /// Add a virtual display, wait until it is on the desktop, give it `size`
-/// (by default the size of the primary display, the ghost) and open it for
-/// capture.
+/// (when a session starts, `None`: see `vdisplay_policy::start_mode`) and
+/// open it for capture.
 fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, Capture), VddError> {
     let before = our_active_sources().unwrap_or_default();
-    let ghost = size
-        .or_else(|| {
-            let outs = enumerate_outputs().ok()?;
+    let wanted = match size {
+        Some((w, h)) if w >= 640 && h >= 480 => (w, h, DEFAULT_MODE.2),
+        Some(_) => DEFAULT_MODE,
+        None => vdisplay_policy::start_mode(enumerate_outputs().ok().and_then(|outs| {
             outs.into_iter().find(|o| o.primary).map(|o| (o.rect.2 as u32, o.rect.3 as u32))
-        })
-        .filter(|&(w, h)| w >= 640 && h >= 480)
-        .map(|(w, h)| (w, h, DEFAULT_MODE.2));
+        })),
+    };
     let vdd = Arc::new(Vdd::open()?);
     let minor = vdd.version().ok_or_else(|| VddError::Refused("it does not answer".into()))?;
     let index = vdd.add().ok_or_else(|| VddError::Refused("it did not add a display".into()))?;
@@ -532,7 +529,6 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
         std::thread::sleep(Duration::from_millis(100));
     };
 
-    let wanted = ghost.unwrap_or(DEFAULT_MODE);
     if let Err(e) = set_mode(&vd.name, wanted) {
         if wanted == DEFAULT_MODE || set_mode(&vd.name, DEFAULT_MODE).is_err() {
             log!("virtual display: keeping its own mode ({e})");

@@ -97,6 +97,22 @@ pub fn monitor_present(display_config: Option<bool>, devices: Option<bool>) -> b
     }
 }
 
+/// The mode a virtual display gets when nothing better is known.
+pub const DEFAULT_MODE: (u32, u32, u32) = (1920, 1080, 60);
+
+/// The mode of a virtual display added when a session starts, from the size
+/// of the primary display (the ghost) just before. The ghost's size is used
+/// only when it is at least as large as DEFAULT_MODE: Windows brings a ghost
+/// back at 1024x768 after a virtual display has left the desktop, so a small
+/// ghost says nothing about the monitor that was there.
+pub fn start_mode(ghost: Option<(u32, u32)>) -> (u32, u32, u32) {
+    let (dw, dh, hz) = DEFAULT_MODE;
+    match ghost {
+        Some((w, h)) if u64::from(w) * u64::from(h) >= u64::from(dw) * u64::from(dh) => (w, h, hz),
+        _ => DEFAULT_MODE,
+    }
+}
+
 /// How often a session looks for the monitor while it matters.
 pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -266,6 +282,23 @@ mod tests {
         assert_eq!(VirtualDisplayMode::parse("OFF"), Ok(VirtualDisplayMode::Off));
         assert!(VirtualDisplayMode::parse("on").unwrap_err().contains("auto or off"));
         assert!(VirtualDisplayMode::parse("").is_err());
+    }
+
+    #[test]
+    fn a_small_or_unknown_ghost_gives_the_default_size() {
+        // The size Windows gives a ghost after a virtual display left.
+        assert_eq!(start_mode(Some((1024, 768))), (1920, 1080, 60));
+        assert_eq!(start_mode(Some((1600, 1200))), (1920, 1080, 60));
+        assert_eq!(start_mode(None), (1920, 1080, 60));
+        assert_eq!(start_mode(Some((0, 0))), (1920, 1080, 60));
+    }
+
+    #[test]
+    fn a_large_ghost_keeps_its_size() {
+        assert_eq!(start_mode(Some((1920, 1080))), (1920, 1080, 60));
+        assert_eq!(start_mode(Some((2560, 1440))), (2560, 1440, 60));
+        assert_eq!(start_mode(Some((3440, 1440))), (3440, 1440, 60));
+        assert_eq!(start_mode(Some((1920, 1200))), (1920, 1200, 60));
     }
 
     #[test]
