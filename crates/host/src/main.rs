@@ -8,6 +8,8 @@ mod inject;
 mod pipeline;
 mod reach;
 mod server;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod vdisplay_policy;
 #[cfg(windows)]
 mod win;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -15,6 +17,7 @@ mod yuv;
 
 use hyperspace_proto::{log, wire, Codec, DEFAULT_PORT};
 use pipeline::{Config, EncoderPref, SourceKind};
+use vdisplay_policy::VirtualDisplayMode;
 use hyperspace_proto::pairing::{config_dir, Pairing};
 use hyperspace_bridge::{plain_error, HostBridge, RelayUrl};
 use hyperspace_proto::relay::RoomKey;
@@ -45,6 +48,8 @@ OPTIONS:
     --relay-check <URL>   Check that a relay answers at URL (DNS, TCP, TLS, WebSocket),
                           then exit
     --display <N>         Display to capture, see --list [default: primary]
+    --virtual-display <auto|off>  With no monitor connected, stream a virtual display
+                          (needs the Parsec Virtual Display Driver) [default: auto]
     --codec <h264|hevc>   Force a codec [default: hevc if both sides support it]
     --encoder <auto|hw|sw>  Encoder selection [default: auto = hardware, else software]
     --bitrate <MBIT>      Video bitrate; overrides the client's request
@@ -89,6 +94,10 @@ struct Extra {
 }
 
 fn parse_args() -> Result<(Config, Mode, Extra), String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl Iterator<Item = String>) -> Result<(Config, Mode, Extra), String> {
     let mut extra = Extra {
         upnp: true,
         dht: true,
@@ -104,6 +113,7 @@ fn parse_args() -> Result<(Config, Mode, Extra), String> {
         key: Key::from_bytes([0; 32]),
         source: SourceKind::Desktop,
         display: usize::MAX,
+        virtual_display: VirtualDisplayMode::Auto,
         codec: None,
         encoder: EncoderPref::Auto,
         bitrate_kbps: 0,
@@ -115,7 +125,7 @@ fn parse_args() -> Result<(Config, Mode, Extra), String> {
         file_size: (1280, 720),
     };
     let mut mode = Mode::Serve;
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = args.peekable();
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -154,6 +164,7 @@ fn parse_args() -> Result<(Config, Mode, Extra), String> {
             "--relay-id" => mode = Mode::RelayId,
             "--relay-check" => mode = Mode::RelayCheck(val("--relay-check")?),
             "--display" => cfg.display = val("--display")?.parse().map_err(|_| "invalid --display")?,
+            "--virtual-display" => cfg.virtual_display = VirtualDisplayMode::parse(&val("--virtual-display")?)?,
             "--codec" => {
                 cfg.codec = Some(match val("--codec")?.as_str() {
                     "h264" | "avc" => Codec::H264,
@@ -671,6 +682,7 @@ mod tests {
             key: Key::generate(),
             source: SourceKind::Desktop,
             display: usize::MAX,
+            virtual_display: VirtualDisplayMode::Auto,
             codec: None,
             encoder: EncoderPref::Auto,
             bitrate_kbps: 0,
@@ -681,6 +693,24 @@ mod tests {
             view_only: false,
             file_size: (1280, 720),
         }
+    }
+
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        parse_args_from(args.iter().map(|s| s.to_string())).map(|(cfg, _, _)| cfg)
+    }
+
+    #[test]
+    fn the_virtual_display_is_on_unless_turned_off() {
+        assert_eq!(parse(&[]).unwrap().virtual_display, VirtualDisplayMode::Auto);
+        assert_eq!(parse(&["--virtual-display", "auto"]).unwrap().virtual_display, VirtualDisplayMode::Auto);
+        assert_eq!(parse(&["--virtual-display", "off"]).unwrap().virtual_display, VirtualDisplayMode::Off);
+        assert_eq!(
+            parse(&["--port", "45821", "--virtual-display", "OFF", "--once"]).unwrap().virtual_display,
+            VirtualDisplayMode::Off
+        );
+        assert!(parse(&["--virtual-display", "on"]).unwrap_err().contains("auto or off"));
+        assert_eq!(parse(&["--virtual-display"]).unwrap_err(), "--virtual-display needs a value");
+        assert!(HELP.contains("--virtual-display <auto|off>"));
     }
 
     #[test]

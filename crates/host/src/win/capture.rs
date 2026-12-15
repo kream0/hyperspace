@@ -110,8 +110,20 @@ impl Capture {
         } else {
             return Err(format!("--display {display} does not exist ({} displays, see --list)", outs.len()));
         };
-        let out = outs.swap_remove(pick);
+        Capture::open(outs.swap_remove(pick))
+    }
 
+    /// The display Windows calls `name` (`\\.\DISPLAY3`), once it is attached
+    /// to the desktop.
+    pub fn by_name(name: &str) -> Result<Capture, String> {
+        let out = enumerate_outputs()?
+            .into_iter()
+            .find(|o| o.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("{name} is not attached to the desktop"))?;
+        Capture::open(out)
+    }
+
+    fn open(out: OutputInfo) -> Result<Capture, String> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
         let mut context = None;

@@ -1,0 +1,683 @@
+//! A virtual display to stream while the monitor is off, through the Parsec
+//! Virtual Display Driver.
+//!
+//! The driver interface follows core/parsec-vdd.h of parsec-vdd
+//! (https://github.com/nomi-san/parsec-vdd/, BSD-2-Clause, Copyright (c) 2023
+//! Nguyen Duy): the same device interface, IOCTL codes, buffers and call
+//! order, written again in Rust. Nothing is installed and nothing is written
+//! to the registry: the driver has to be there already.
+//!
+//! The driver unplugs its displays once nobody pings it any more, so a
+//! virtual display lives only while a thread of this process pings it. A
+//! host that crashes or is killed leaves no display behind.
+//!
+//! When to add or remove one is decided in vdisplay_policy.rs.
+
+use super::capture::{enumerate_outputs, Capture};
+use super::{hr_str, wide_to_string};
+use crate::pipeline::Config;
+use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode};
+use hyperspace_proto::log;
+use std::ffi::c_void;
+use std::ptr::{addr_of, addr_of_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    GUID_DEVCLASS_MONITOR, HDEVINFO, SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
+    QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, LUID,
+};
+use windows::Win32::Graphics::Gdi::{
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResultEx, OVERLAPPED};
+
+/// The driver's device interface (`VDD_ADAPTER_GUID`).
+const ADAPTER_GUID: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
+
+// `VddCtlCode`.
+const IOCTL_ADD: u32 = 0x0022_e004;
+const IOCTL_REMOVE: u32 = 0x0022_a008;
+const IOCTL_UPDATE: u32 = 0x0022_a00c;
+const IOCTL_VERSION: u32 = 0x0022_e010;
+
+/// `VddIoControl` waits this long for an answer.
+const IOCTL_WAIT_MS: u32 = 5000;
+
+/// The header asks for a ping more often than every 100 ms.
+const PING_EVERY: Duration = Duration::from_millis(50);
+
+/// A display index the driver can hand out: `VDD_MAX_DISPLAYS` is 8, and the
+/// header notes up to 16 per adapter.
+const MAX_INDEX: u32 = 16;
+
+/// How long a new display may take to reach the desktop.
+const ATTACH_WAIT: Duration = Duration::from_secs(10);
+
+/// The size a virtual display gets when the ghost's cannot be used.
+const DEFAULT_MODE: (u32, u32, u32) = (1920, 1080, 60);
+
+const DRIVER_NAME: &str = "Parsec Virtual Display Driver";
+
+/// `STATUS_PENDING` in `OVERLAPPED.Internal`: the request is still in flight.
+const STATUS_PENDING: usize = 0x103;
+
+enum VddError {
+    /// The driver is not installed.
+    NotFound,
+    /// It is there but gave us no display.
+    Refused(String),
+    /// The session ended meanwhile.
+    Stopped,
+}
+
+impl VddError {
+    /// The one line a session logs when it carries on without a virtual display.
+    fn line(&self) -> String {
+        match self {
+            VddError::NotFound => format!(
+                "no monitor is connected and the {DRIVER_NAME} is not installed: streaming with the monitor off needs it; carrying on as before"
+            ),
+            VddError::Refused(why) => format!(
+                "no monitor is connected and the {DRIVER_NAME} gave no virtual display ({why}): streaming with the monitor off needs it; carrying on as before"
+            ),
+            VddError::Stopped => "the session ended".into(),
+        }
+    }
+}
+
+/// An open handle on the driver (`OpenDeviceHandle`).
+struct Vdd(HANDLE);
+
+// The handle is only used for overlapped DeviceIoControl calls, each with its
+// own OVERLAPPED and buffers, which Windows allows from any thread at once.
+unsafe impl Send for Vdd {}
+unsafe impl Sync for Vdd {}
+
+impl Drop for Vdd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct DevInfo(HDEVINFO);
+
+impl Drop for DevInfo {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(self.0);
+        }
+    }
+}
+
+impl Vdd {
+    /// `OpenDeviceHandle`: the first interface of the adapter that opens.
+    fn open() -> Result<Vdd, VddError> {
+        let set = unsafe {
+            SetupDiGetClassDevsW(Some(&ADAPTER_GUID as *const GUID), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        }
+        .map_err(|e| VddError::Refused(format!("cannot list its devices: {}", hr_str(&e))))?;
+        let set = DevInfo(set);
+        let mut open_error = None;
+        let mut i = 0;
+        loop {
+            let mut iface = SP_DEVICE_INTERFACE_DATA { cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
+            if unsafe { SetupDiEnumDeviceInterfaces(set.0, None, &ADAPTER_GUID, i, &mut iface) }.is_err() {
+                break;
+            }
+            i += 1;
+            let mut needed = 0u32;
+            let _ = unsafe { SetupDiGetDeviceInterfaceDetailW(set.0, &iface, None, 0, Some(&mut needed), None) };
+            if (needed as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
+                continue;
+            }
+            // u64 storage keeps the structure aligned.
+            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+            let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            let opened = unsafe {
+                (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                if SetupDiGetDeviceInterfaceDetailW(set.0, &iface, Some(detail), needed, None, None).is_err() {
+                    continue;
+                }
+                CreateFileW(
+                    PCWSTR(addr_of!((*detail).DevicePath) as *const u16),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_WRITE_THROUGH,
+                    None,
+                )
+            };
+            match opened {
+                Ok(h) if !h.is_invalid() => return Ok(Vdd(h)),
+                Ok(_) => {}
+                Err(e) => open_error = Some(e),
+            }
+        }
+        Err(match open_error {
+            Some(e) => VddError::Refused(format!("cannot open it: {}", hr_str(&e))),
+            None => VddError::NotFound,
+        })
+    }
+
+    /// `VddIoControl`: 32 zeroed bytes in (the start overwritten by `data`),
+    /// one DWORD out, an answer awaited for up to 5 s. `None` where the header
+    /// returns -1; unlike the header, a request the driver turns down at once
+    /// is not waited for.
+    fn ioctl(&self, code: u32, data: &[u8]) -> Option<u32> {
+        #[repr(C)]
+        struct Io {
+            input: [u8; 32],
+            output: u32,
+            ov: OVERLAPPED,
+        }
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let mut io = Box::new(Io { input: [0; 32], output: 0, ov: OVERLAPPED { hEvent: event, ..Default::default() } });
+        let n = data.len().min(io.input.len());
+        io.input[..n].copy_from_slice(&data[..n]);
+        // On the heap and freed by hand: should the driver never answer, the
+        // buffers must outlive this call.
+        let io = Box::into_raw(io);
+        unsafe {
+            let free = move || {
+                drop(Box::from_raw(io));
+                let _ = CloseHandle(event);
+            };
+            if let Err(e) = DeviceIoControl(
+                self.0,
+                code,
+                Some(addr_of!((*io).input) as *const c_void),
+                32,
+                Some(addr_of_mut!((*io).output) as *mut c_void),
+                4,
+                None,
+                Some(addr_of_mut!((*io).ov)),
+            ) {
+                if e.code() != ERROR_IO_PENDING.to_hresult() {
+                    free();
+                    return None;
+                }
+            }
+            let mut transferred = 0u32;
+            if GetOverlappedResultEx(self.0, addr_of!((*io).ov), &mut transferred, IOCTL_WAIT_MS, false).is_ok() {
+                let out = (*io).output;
+                free();
+                return Some(out);
+            }
+            let _ = CancelIoEx(self.0, Some(addr_of!((*io).ov)));
+            let _ = GetOverlappedResultEx(self.0, addr_of!((*io).ov), &mut transferred, 1000, false);
+            if std::ptr::read_volatile(addr_of!((*io).ov.Internal)) != STATUS_PENDING {
+                free();
+            }
+            // else: still in flight even after cancelling; leave the buffers to it.
+            None
+        }
+    }
+
+    /// `VddVersion`: the driver's minor version (0.minor).
+    fn version(&self) -> Option<u32> {
+        self.ioctl(IOCTL_VERSION, &[])
+    }
+
+    /// `VddUpdate`: the keep-alive ping.
+    fn update(&self) -> bool {
+        self.ioctl(IOCTL_UPDATE, &[]).is_some()
+    }
+
+    /// `VddAddDisplay`: the new display's index.
+    fn add(&self) -> Option<u32> {
+        let index = self.ioctl(IOCTL_ADD, &[]);
+        self.update();
+        index.filter(|&i| i < MAX_INDEX)
+    }
+
+    /// `VddRemoveDisplay`: the index goes in big-endian, as the header sends it.
+    fn remove(&self, index: u32) -> bool {
+        let done = self.ioctl(IOCTL_REMOVE, &(index as u16).to_be_bytes()).is_some();
+        self.update();
+        done
+    }
+}
+
+fn query_paths(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    // The configuration can change between the two calls: try again then.
+    for _ in 0..3 {
+        let (mut n_paths, mut n_modes) = (0u32, 0u32);
+        if unsafe { GetDisplayConfigBufferSizes(flags, &mut n_paths, &mut n_modes) } != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+        let r = unsafe { QueryDisplayConfig(flags, &mut n_paths, paths.as_mut_ptr(), &mut n_modes, modes.as_mut_ptr(), None) };
+        if r == ERROR_SUCCESS {
+            paths.truncate(n_paths as usize);
+            return Some(paths);
+        }
+        if r != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+    }
+    None
+}
+
+/// (friendly name, device path) of the monitor on a target.
+fn target_name(adapter: LUID, id: u32) -> Option<(String, String)> {
+    let mut n = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: adapter,
+            id,
+        },
+        ..Default::default()
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut n.header) } == 0)
+        .then(|| (wide_to_string(&n.monitorFriendlyDeviceName), wide_to_string(&n.monitorDevicePath)))
+}
+
+/// GDI name (`\\.\DISPLAY3`) of a source.
+fn source_name(adapter: LUID, id: u32) -> Option<String> {
+    let mut n = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: adapter,
+            id,
+        },
+        ..Default::default()
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut n.header) } == 0).then(|| wide_to_string(&n.viewGdiDeviceName))
+}
+
+/// Every display target, once each: a target shows up in one path per
+/// source it could be driven from.
+fn display_config_targets() -> Option<Vec<Target>> {
+    let paths = query_paths(QDC_ALL_PATHS)?;
+    let mut targets: Vec<((u32, i32, u32), Target)> = Vec::new();
+    for p in &paths {
+        let t = &p.targetInfo;
+        let key = (t.adapterId.LowPart, t.adapterId.HighPart, t.id);
+        let available = t.targetAvailable.as_bool();
+        match targets.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, e)) => {
+                e.available |= available;
+                e.status_flags |= t.statusFlags;
+            }
+            None => targets.push((
+                key,
+                Target { available, status_flags: t.statusFlags, technology: t.outputTechnology.0, ..Default::default() },
+            )),
+        }
+    }
+    for ((low, high, id), t) in &mut targets {
+        if t.available {
+            if let Some((name, path)) = target_name(LUID { LowPart: *low, HighPart: *high }, *id) {
+                t.friendly_name = name;
+                t.device_path = path;
+            }
+        }
+    }
+    Some(targets.into_iter().map(|(_, t)| t).collect())
+}
+
+fn hardware_ids(set: &DevInfo, dev: &SP_DEVINFO_DATA) -> Vec<String> {
+    let mut buf = vec![0u8; 512];
+    for _ in 0..2 {
+        let mut needed = 0u32;
+        match unsafe { SetupDiGetDeviceRegistryPropertyW(set.0, dev, SPDRP_HARDWAREID, None, Some(&mut buf), Some(&mut needed)) } {
+            Ok(()) => {
+                let (pairs, _) = buf[..(needed as usize).min(buf.len())].as_chunks::<2>();
+                let wide: Vec<u16> = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
+                return wide.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+            }
+            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && needed as usize > buf.len() => {
+                buf.resize(needed as usize, 0)
+            }
+            Err(_) => break,
+        }
+    }
+    Vec::new()
+}
+
+/// Whether a monitor device that is not ours is present (`None`: cannot tell).
+fn pnp_monitor_present() -> Option<bool> {
+    let set = unsafe { SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_MONITOR as *const GUID), PCWSTR::null(), None, DIGCF_PRESENT) }.ok()?;
+    let set = DevInfo(set);
+    let mut i = 0;
+    loop {
+        let mut dev = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+        if let Err(e) = unsafe { SetupDiEnumDeviceInfo(set.0, i, &mut dev) } {
+            return (e.code() == ERROR_NO_MORE_ITEMS.to_hresult()).then_some(false);
+        }
+        i += 1;
+        if vdisplay_policy::is_physical_monitor_device(&hardware_ids(&set, &dev)) {
+            return Some(true);
+        }
+    }
+}
+
+/// Whether a monitor is connected. The display configuration answers first;
+/// the PnP devices are only asked when it sees none.
+fn monitor_present() -> bool {
+    let display_config = display_config_targets().map(|t| vdisplay_policy::any_physical(&t));
+    if display_config == Some(true) {
+        return true;
+    }
+    vdisplay_policy::monitor_present(display_config, pnp_monitor_present())
+}
+
+/// GDI names of the virtual displays attached to the desktop (`None`: cannot tell).
+fn our_active_sources() -> Option<Vec<String>> {
+    let paths = query_paths(QDC_ONLY_ACTIVE_PATHS)?;
+    Some(
+        paths
+            .iter()
+            .filter(|p| {
+                target_name(p.targetInfo.adapterId, p.targetInfo.id).is_some_and(|(name, path)| {
+                    Target { device_path: path, friendly_name: name, ..Default::default() }.is_ours()
+                })
+            })
+            .filter_map(|p| source_name(p.sourceInfo.adapterId, p.sourceInfo.id))
+            .collect(),
+    )
+}
+
+fn attached(name: &str) -> bool {
+    enumerate_outputs().is_ok_and(|outs| outs.iter().any(|o| o.name.eq_ignore_ascii_case(name)))
+}
+
+/// Switch a display to `w`x`h` @ `hz` for this session only: no
+/// CDS_UPDATEREGISTRY, so nothing is stored.
+fn set_mode(name: &str, (w, h, hz): (u32, u32, u32)) -> Result<(), String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let device = PCWSTR(wide.as_ptr());
+    let blank = || DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let mut current = blank();
+    if unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut current) }.as_bool()
+        && (current.dmPelsWidth, current.dmPelsHeight, current.dmDisplayFrequency) == (w, h, hz)
+    {
+        return Ok(());
+    }
+    let mut best: Option<DEVMODEW> = None;
+    let mut i = 0;
+    loop {
+        let mut m = blank();
+        if !unsafe { EnumDisplaySettingsW(device, ENUM_DISPLAY_SETTINGS_MODE(i), &mut m) }.as_bool() {
+            break;
+        }
+        i += 1;
+        if (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency) == (w, h, hz)
+            && best.is_none_or(|b| m.dmBitsPerPel > b.dmBitsPerPel)
+        {
+            best = Some(m);
+        }
+    }
+    let mut mode = best.ok_or_else(|| format!("it offers no {w}x{h} @ {hz} Hz"))?;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+    let r = unsafe { ChangeDisplaySettingsExW(device, Some(&mode as *const DEVMODEW), None, CDS_TYPE(0), None) };
+    if r == DISP_CHANGE_SUCCESSFUL {
+        Ok(())
+    } else {
+        Err(format!("Windows refused {w}x{h} @ {hz} Hz ({})", r.0))
+    }
+}
+
+/// A display the driver added for us. Dropping it removes it.
+struct VirtualDisplay {
+    vdd: Arc<Vdd>,
+    index: u32,
+    /// GDI name, once it reached the desktop.
+    name: String,
+    stop: Arc<AtomicBool>,
+    pinger: Option<JoinHandle<()>>,
+}
+
+impl VirtualDisplay {
+    fn new(vdd: Arc<Vdd>, index: u32) -> Result<VirtualDisplay, VddError> {
+        let mut vd = VirtualDisplay { vdd, index, name: String::new(), stop: Arc::new(AtomicBool::new(false)), pinger: None };
+        let (vdd, stop) = (vd.vdd.clone(), vd.stop.clone());
+        let pinger = std::thread::Builder::new()
+            .name("vdd-keepalive".into())
+            .spawn(move || {
+                unsafe {
+                    // A busy machine must not starve the pings.
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+                let mut warned = false;
+                while !stop.load(Ordering::Relaxed) {
+                    if !vdd.update() && !warned {
+                        warned = true;
+                        log!("virtual display: the driver did not answer a keep-alive ping");
+                    }
+                    std::thread::sleep(PING_EVERY);
+                }
+            })
+            // vd drops here and removes the display.
+            .map_err(|e| VddError::Refused(format!("cannot start the keep-alive thread: {e}")))?;
+        vd.pinger = Some(pinger);
+        Ok(vd)
+    }
+}
+
+impl Drop for VirtualDisplay {
+    fn drop(&mut self) {
+        // Removed while the pings still run; were that to fail, the driver
+        // removes it anyway once they stop.
+        let removed = self.vdd.remove(self.index);
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.pinger.take() {
+            let _ = t.join();
+        }
+        let name = if self.name.is_empty() { format!("#{}", self.index) } else { self.name.clone() };
+        if removed {
+            log!("virtual display removed: {name}");
+        } else {
+            log!("virtual display removed: {name} (by stopping its keep-alive)");
+        }
+    }
+}
+
+/// Add a virtual display, wait until it is on the desktop, give it `size`
+/// (by default the size of the primary display, the ghost) and open it for
+/// capture.
+fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, Capture), VddError> {
+    let before = our_active_sources().unwrap_or_default();
+    let ghost = size
+        .or_else(|| {
+            let outs = enumerate_outputs().ok()?;
+            outs.into_iter().find(|o| o.primary).map(|o| (o.rect.2 as u32, o.rect.3 as u32))
+        })
+        .filter(|&(w, h)| w >= 640 && h >= 480)
+        .map(|(w, h)| (w, h, DEFAULT_MODE.2));
+    let vdd = Arc::new(Vdd::open()?);
+    let minor = vdd.version().ok_or_else(|| VddError::Refused("it does not answer".into()))?;
+    let index = vdd.add().ok_or_else(|| VddError::Refused("it did not add a display".into()))?;
+    let mut vd = VirtualDisplay::new(vdd, index)?;
+
+    let deadline = Instant::now() + ATTACH_WAIT;
+    vd.name = loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(VddError::Stopped);
+        }
+        let new = our_active_sources().unwrap_or_default().into_iter().find(|n| !before.contains(n) && attached(n));
+        if let Some(name) = new {
+            break name;
+        }
+        if Instant::now() >= deadline {
+            return Err(VddError::Refused("the display it added never reached the desktop".into()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let wanted = ghost.unwrap_or(DEFAULT_MODE);
+    if let Err(e) = set_mode(&vd.name, wanted) {
+        if wanted == DEFAULT_MODE || set_mode(&vd.name, DEFAULT_MODE).is_err() {
+            log!("virtual display: keeping its own mode ({e})");
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let cap = loop {
+        match Capture::by_name(&vd.name) {
+            Ok(c) => break c,
+            Err(e) if Instant::now() >= deadline => return Err(VddError::Refused(format!("cannot capture it: {e}"))),
+            Err(_) if stop.load(Ordering::Relaxed) => return Err(VddError::Stopped),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    log!("virtual display added: {} {}x{} @ {} Hz (driver 0.{minor})", vd.name, cap.width, cap.height, cap.refresh_hz);
+    Ok((vd, cap))
+}
+
+/// Which display a session captures: the monitor's, or a virtual one while
+/// no monitor is connected. Dropping it removes the virtual display, so it
+/// must outlive the `Capture` it hands out.
+pub struct Displays {
+    policy: Policy,
+    vd: Option<VirtualDisplay>,
+    last_check: Instant,
+    pending: Action,
+}
+
+impl Displays {
+    pub fn new(mode: VirtualDisplayMode) -> Displays {
+        Displays { policy: Policy::new(mode), vd: None, last_check: Instant::now(), pending: Action::Keep }
+    }
+
+    /// The display to capture when a session starts. `--display` does not
+    /// apply while a virtual display stands in.
+    pub fn open(&mut self, cfg: &Config, stop: &AtomicBool) -> Result<Capture, String> {
+        if self.policy.decide(false) == Action::Add && !monitor_present() {
+            if let Some(cap) = self.try_add(stop, None) {
+                return Ok(cap);
+            }
+        }
+        Capture::new(cfg.display)
+    }
+
+    /// Whether the display captured now is a virtual one.
+    pub fn is_virtual(&self) -> bool {
+        self.policy.active()
+    }
+
+    fn try_add(&mut self, stop: &AtomicBool, size: Option<(u32, u32)>) -> Option<Capture> {
+        match add(stop, size) {
+            Ok((vd, cap)) => {
+                self.vd = Some(vd);
+                self.policy.added();
+                Some(cap)
+            }
+            Err(VddError::Stopped) => None,
+            Err(e) => {
+                self.policy.add_failed();
+                log!("{}", e.line());
+                None
+            }
+        }
+    }
+
+    /// Called by the frame loop on every turn; cheap unless a check is due.
+    /// True: the display to capture changes, call `switch`.
+    pub fn poll(&mut self, since_image: Duration) -> bool {
+        if !self.policy.should_check(since_image, self.last_check.elapsed()) {
+            return false;
+        }
+        self.last_check = Instant::now();
+        if let Some(vd) = &self.vd {
+            if our_active_sources().is_some_and(|names| !names.iter().any(|n| n.eq_ignore_ascii_case(&vd.name))) {
+                // Someone turned it off in the display settings: respect that
+                // for the rest of the session.
+                log!("virtual display {} left the desktop", vd.name);
+                self.vd = None;
+                self.policy.removed();
+                self.policy.add_failed();
+                self.pending = Action::Keep;
+                return true;
+            }
+        }
+        self.pending = self.policy.decide(monitor_present());
+        match self.pending {
+            Action::Add => log!("no monitor is connected any more: switching to a virtual display"),
+            Action::Remove => log!("a monitor is connected again: removing the virtual display"),
+            Action::Keep => {}
+        }
+        self.pending != Action::Keep
+    }
+
+    /// Do what `poll` decided. `old` is released first: its duplication holds
+    /// the output. A new virtual display gets the size of the picture so far,
+    /// so the stream keeps its size. `None`: the session was stopped meanwhile.
+    pub fn switch(&mut self, cfg: &Config, stop: &AtomicBool, old: Capture) -> Result<Option<Capture>, String> {
+        let size = (old.width, old.height);
+        drop(old);
+        match std::mem::replace(&mut self.pending, Action::Keep) {
+            Action::Add => {
+                if let Some(cap) = self.try_add(stop, Some(size)) {
+                    return Ok(Some(cap));
+                }
+            }
+            Action::Remove => {
+                if let Some(vd) = self.vd.take() {
+                    let name = vd.name.clone();
+                    drop(vd);
+                    self.policy.removed();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while attached(&name) && Instant::now() < deadline {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            Action::Keep => {}
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            match Capture::new(cfg.display) {
+                Ok(cap) => return Ok(Some(cap)),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+}
+
+/// For `--list`: whether a monitor is connected, and the driver's state.
+pub fn describe() -> (bool, String) {
+    let driver = match Vdd::open() {
+        Ok(vdd) => match vdd.version() {
+            Some(minor) => format!("{DRIVER_NAME} 0.{minor}"),
+            None => format!("{DRIVER_NAME} (does not answer)"),
+        },
+        Err(VddError::Refused(why)) => format!("{DRIVER_NAME} ({why})"),
+        Err(_) => format!("none (streaming with the monitor off needs the {DRIVER_NAME})"),
+    };
+    (monitor_present(), driver)
+}

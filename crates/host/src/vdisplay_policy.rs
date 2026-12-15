@@ -1,0 +1,327 @@
+//! When the host stands a virtual display in for a monitor that is off.
+//!
+//! With every monitor off or unplugged, Windows keeps a "ghost" of the last
+//! one attached to the desktop: Desktop Duplication on it delivers a frame or
+//! none at all, so the client shows black. A virtual display (win/vdisplay.rs)
+//! gives Windows a screen to draw on again. This file holds the decisions,
+//! free of Windows calls, so they are tested on every platform.
+
+use std::time::Duration;
+
+/// `--virtual-display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualDisplayMode {
+    /// Add a virtual display while no monitor is connected.
+    Auto,
+    /// Never add one.
+    Off,
+}
+
+impl VirtualDisplayMode {
+    pub fn parse(s: &str) -> Result<VirtualDisplayMode, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(VirtualDisplayMode::Auto),
+            "off" => Ok(VirtualDisplayMode::Off),
+            other => Err(format!("unknown --virtual-display '{other}' (auto or off)")),
+        }
+    }
+}
+
+/// `DISPLAYCONFIG_PATH_TARGET_INFO.statusFlags`: the target is only kept
+/// available by Windows (at boot, for a path, or by the system), not by a
+/// monitor that answers. The ghost of a monitor that was turned off carries
+/// `FORCED_AVAILABILITY_SYSTEM`.
+const FORCED_AVAILABILITY: u32 = 0x4 | 0x8 | 0x10;
+
+/// `DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL`: a display that only
+/// exists in software.
+const INDIRECT_VIRTUAL: i32 = 17;
+
+/// Monitor id of the Parsec virtual display (in its device path and its
+/// hardware id), and the name it reports.
+pub const VDD_MONITOR_ID: &str = "PSCCDD0";
+pub const VDD_MONITOR_NAME: &str = "ParsecVDA";
+
+/// One display target, as QueryDisplayConfig and DisplayConfigGetDeviceInfo
+/// describe it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    /// `targetAvailable`.
+    pub available: bool,
+    /// `statusFlags`.
+    pub status_flags: u32,
+    /// `outputTechnology`.
+    pub technology: i32,
+    /// `monitorDevicePath` (empty for a ghost).
+    pub device_path: String,
+    /// `monitorFriendlyDeviceName` (a ghost keeps the last monitor's name).
+    pub friendly_name: String,
+}
+
+impl Target {
+    /// A virtual display added by this host (or anyone else using the same driver).
+    pub fn is_ours(&self) -> bool {
+        self.device_path.to_ascii_uppercase().contains(VDD_MONITOR_ID) || self.friendly_name == VDD_MONITOR_NAME
+    }
+
+    /// A monitor that is really there: available, not kept available by
+    /// Windows alone, and not a display that only exists in software.
+    pub fn is_physical(&self) -> bool {
+        self.available
+            && self.status_flags & FORCED_AVAILABILITY == 0
+            && self.technology != INDIRECT_VIRTUAL
+            && !self.is_ours()
+    }
+}
+
+/// Whether the display configuration shows a physical monitor.
+pub fn any_physical(targets: &[Target]) -> bool {
+    targets.iter().any(Target::is_physical)
+}
+
+/// Whether a PnP monitor device that is present is a real monitor (not the
+/// Parsec virtual display), from its hardware ids.
+pub fn is_physical_monitor_device(hardware_ids: &[String]) -> bool {
+    !hardware_ids.iter().any(|id| id.to_ascii_uppercase().contains(VDD_MONITOR_ID))
+}
+
+/// Whether a monitor is connected, from two independent views: the display
+/// configuration and the PnP monitor devices that are present (`None`: that
+/// query failed). "Absent" only when every view that answered says so and at
+/// least one answered: a wrong "absent" would extend the desktop of someone
+/// sitting at the PC, a wrong "present" only leaves things as they were.
+pub fn monitor_present(display_config: Option<bool>, devices: Option<bool>) -> bool {
+    match (display_config, devices) {
+        (None, None) => true,
+        (a, b) => a.unwrap_or(false) || b.unwrap_or(false),
+    }
+}
+
+/// How often a session looks for the monitor while it matters.
+pub const CHECK_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Keep,
+    /// Add a virtual display and capture it.
+    Add,
+    /// Remove the virtual display and capture the monitor again.
+    Remove,
+}
+
+/// Per-session state: whether a virtual display stands in, and whether the
+/// driver already said no.
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    mode: VirtualDisplayMode,
+    active: bool,
+    unavailable: bool,
+}
+
+impl Policy {
+    pub fn new(mode: VirtualDisplayMode) -> Policy {
+        Policy { mode, active: false, unavailable: false }
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn decide(&self, monitor_present: bool) -> Action {
+        match (self.mode, self.active, monitor_present) {
+            (VirtualDisplayMode::Auto, false, false) if !self.unavailable => Action::Add,
+            (VirtualDisplayMode::Auto, true, true) => Action::Remove,
+            _ => Action::Keep,
+        }
+    }
+
+    pub fn added(&mut self) {
+        self.active = true;
+    }
+
+    /// The driver is missing or refused: the session carries on as before
+    /// and does not ask again.
+    pub fn add_failed(&mut self) {
+        self.unavailable = true;
+    }
+
+    pub fn removed(&mut self) {
+        self.active = false;
+    }
+
+    /// Whether to look for the monitor now. While a virtual display stands
+    /// in: every CHECK_EVERY, to give the screen back once the monitor
+    /// returns. Otherwise only once the picture has been still for
+    /// CHECK_EVERY: a monitor turned off stops it, and so does a desktop
+    /// where nothing moves, which the check tells apart. A moving picture
+    /// costs nothing.
+    pub fn should_check(&self, since_image: Duration, since_check: Duration) -> bool {
+        if self.mode == VirtualDisplayMode::Off || since_check < CHECK_EVERY {
+            return false;
+        }
+        self.active || (!self.unavailable && since_image >= CHECK_EVERY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(available: bool, status_flags: u32, technology: i32, path: &str, name: &str) -> Target {
+        Target { available, status_flags, technology, device_path: path.into(), friendly_name: name.into() }
+    }
+
+    /// A monitor on DisplayPort: in use, nothing forced.
+    fn monitor() -> Target {
+        target(true, 0x1, 10, r"\\?\DISPLAY#ABC1234#5&1a2b3c4d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}", "Monitor")
+    }
+
+    /// What is left of it once it is turned off: still in use and
+    /// available, kept so by the system, no device path, the old name.
+    fn ghost() -> Target {
+        target(true, 0x1 | 0x10, 10, "", "Monitor")
+    }
+
+    fn parsec() -> Target {
+        target(
+            true,
+            0x1,
+            16,
+            r"\\?\DISPLAY#PSCCDD0#4&2b3c4d5e&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            "ParsecVDA",
+        )
+    }
+
+    #[test]
+    fn a_monitor_counts_and_its_ghost_does_not() {
+        assert!(monitor().is_physical());
+        assert!(!ghost().is_physical());
+        assert!(any_physical(&[ghost(), monitor()]));
+        assert!(!any_physical(&[ghost()]));
+        assert!(!any_physical(&[]));
+    }
+
+    #[test]
+    fn every_forced_availability_marks_a_ghost() {
+        for forced in [0x4, 0x8, 0x10] {
+            let mut t = monitor();
+            t.status_flags |= forced;
+            assert!(!t.is_physical(), "status 0x{:x}", t.status_flags);
+        }
+        // In use and forcible are what a connected monitor shows.
+        let mut t = monitor();
+        t.status_flags = 0x1 | 0x2;
+        assert!(t.is_physical());
+    }
+
+    #[test]
+    fn an_unavailable_target_is_no_monitor() {
+        let mut t = monitor();
+        t.available = false;
+        assert!(!t.is_physical());
+    }
+
+    #[test]
+    fn virtual_displays_are_no_monitor() {
+        assert!(parsec().is_ours());
+        assert!(!parsec().is_physical());
+        // Found by name alone, or by device path alone.
+        let mut by_name = parsec();
+        by_name.device_path.clear();
+        assert!(by_name.is_ours());
+        let mut by_path = parsec();
+        by_path.friendly_name.clear();
+        assert!(by_path.is_ours());
+        // Another product's display that says it is virtual.
+        assert!(!target(true, 0x1, 17, r"\\?\DISPLAY#XYZ0001#1", "Virtual").is_physical());
+        // A USB monitor (indirect, wired) is a monitor.
+        assert!(target(true, 0x1, 16, r"\\?\DISPLAY#DLX0001#1", "USB monitor").is_physical());
+        assert!(!any_physical(&[ghost(), parsec()]));
+    }
+
+    #[test]
+    fn monitor_devices_other_than_parsec_count() {
+        assert!(is_physical_monitor_device(&["MONITOR\\ABC1234".into(), "MONITOR\\GENERIC".into()]));
+        assert!(!is_physical_monitor_device(&["MONITOR\\PSCCDD0".into()]));
+        assert!(!is_physical_monitor_device(&["monitor\\psccdd0".into()]));
+        assert!(is_physical_monitor_device(&[]));
+    }
+
+    #[test]
+    fn absent_only_when_every_answer_says_so() {
+        assert!(!monitor_present(Some(false), Some(false)));
+        assert!(!monitor_present(Some(false), None));
+        assert!(!monitor_present(None, Some(false)));
+        assert!(monitor_present(Some(true), Some(false)));
+        assert!(monitor_present(Some(false), Some(true)));
+        assert!(monitor_present(Some(true), None));
+        // Nothing answered: leave things as they are.
+        assert!(monitor_present(None, None));
+    }
+
+    #[test]
+    fn mode_parses() {
+        assert_eq!(VirtualDisplayMode::parse("auto"), Ok(VirtualDisplayMode::Auto));
+        assert_eq!(VirtualDisplayMode::parse("off"), Ok(VirtualDisplayMode::Off));
+        assert_eq!(VirtualDisplayMode::parse("OFF"), Ok(VirtualDisplayMode::Off));
+        assert!(VirtualDisplayMode::parse("on").unwrap_err().contains("auto or off"));
+        assert!(VirtualDisplayMode::parse("").is_err());
+    }
+
+    #[test]
+    fn a_monitor_keeps_things_as_they_are() {
+        let p = Policy::new(VirtualDisplayMode::Auto);
+        assert_eq!(p.decide(true), Action::Keep);
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn added_while_the_monitor_is_off_and_removed_when_it_returns() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        assert_eq!(p.decide(false), Action::Add);
+        p.added();
+        assert!(p.active());
+        // Kept while the monitor stays off.
+        assert_eq!(p.decide(false), Action::Keep);
+        assert_eq!(p.decide(true), Action::Remove);
+        p.removed();
+        assert!(!p.active());
+        assert_eq!(p.decide(true), Action::Keep);
+        // Off again later in the same session: added again.
+        assert_eq!(p.decide(false), Action::Add);
+    }
+
+    #[test]
+    fn a_driver_that_says_no_is_not_asked_again() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        assert_eq!(p.decide(false), Action::Add);
+        p.add_failed();
+        assert_eq!(p.decide(false), Action::Keep);
+        assert_eq!(p.decide(true), Action::Keep);
+        assert!(!p.should_check(Duration::from_secs(60), Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn off_never_adds_nor_checks() {
+        let p = Policy::new(VirtualDisplayMode::Off);
+        assert_eq!(p.decide(false), Action::Keep);
+        assert_eq!(p.decide(true), Action::Keep);
+        assert!(!p.should_check(Duration::from_secs(60), Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn checks_only_when_the_picture_stops_or_a_virtual_display_stands_in() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        // A moving picture: no check.
+        assert!(!p.should_check(ms(16), s(60)));
+        // Still for two seconds: check, but not more often than every two.
+        assert!(p.should_check(s(2), s(60)));
+        assert!(!p.should_check(s(30), ms(1500)));
+        p.added();
+        // Standing in: check even while the picture moves.
+        assert!(p.should_check(ms(16), s(2)));
+        assert!(!p.should_check(ms(16), ms(500)));
+    }
+}

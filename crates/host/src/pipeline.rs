@@ -29,6 +29,8 @@ pub struct Config {
     pub key: Key,
     pub source: SourceKind,
     pub display: usize,
+    /// Whether to stand a virtual display in for a monitor that is off.
+    pub virtual_display: crate::vdisplay_policy::VirtualDisplayMode,
     pub codec: Option<Codec>,
     pub encoder: EncoderPref,
     /// 0 = derive from resolution.
@@ -152,6 +154,7 @@ mod tests {
             key: Key::generate(),
             source: SourceKind::Desktop,
             display: 0,
+            virtual_display: crate::vdisplay_policy::VirtualDisplayMode::Auto,
             codec: None,
             encoder: EncoderPref::Auto,
             bitrate_kbps: 0,

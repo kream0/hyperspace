@@ -6,6 +6,7 @@ pub mod clipboard;
 mod convert;
 mod encoder;
 pub mod input;
+mod vdisplay;
 
 use crate::pipeline::{choose_bitrate, Config, Control, EncoderPref, Sink, StreamInfo, StreamRequest};
 use capture::{Acquired, Capture};
@@ -140,6 +141,9 @@ pub fn list() -> Result<(), String> {
     for e in encs {
         println!("  {e}");
     }
+    let (monitor, driver) = vdisplay::describe();
+    println!("Monitor connected: {}", if monitor { "yes" } else { "no" });
+    println!("Virtual display driver: {driver}");
     Ok(())
 }
 
@@ -151,6 +155,8 @@ enum Outcome {
     HardwareFailed(String),
     /// Rebuild the encoder (it cannot emit a keyframe on demand).
     Restart,
+    /// The monitor went away or came back: capture another display.
+    SwitchDisplay,
 }
 
 /// Software path: read the frame back and convert on the CPU.
@@ -211,21 +217,16 @@ pub fn run(cfg: &Config, req: StreamRequest, ctl: Arc<Control>, sink: Arc<dyn Si
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let result = (|| {
-        let mut cap = Capture::new(cfg.display)?;
-        log!(
-            "capturing {} ({}x{} @ {} Hz) on {}{}",
-            cap.output_name,
-            cap.width,
-            cap.height,
-            cap.refresh_hz,
-            cap.adapter_name,
-            if cap.software_adapter { " [software adapter]" } else { "" }
-        );
+        // Declared before the capture so it is dropped after it: dropping it
+        // removes the virtual display, on every way out of here.
+        let mut displays = vdisplay::Displays::new(cfg.virtual_display);
+        let mut cap = displays.open(cfg, &ctl.stop)?;
+        log_capture(&cap, &displays);
         let mut force_software = cfg.encoder == EncoderPref::Software;
         // Bitrate the client last asked for; survives encoder restarts.
         let mut bitrate_override = None;
         loop {
-            match run_mode(cfg, req, &ctl, &sink, &mut cap, force_software, &mut bitrate_override)? {
+            match run_mode(cfg, req, &ctl, &sink, &mut cap, &mut displays, force_software, &mut bitrate_override)? {
                 Outcome::Stopped => return Ok(()),
                 Outcome::ModeChanged => log!("display mode changed to {}x{}: restarting encoder", cap.width, cap.height),
                 Outcome::HardwareFailed(e) => {
@@ -241,6 +242,19 @@ pub fn run(cfg: &Config, req: StreamRequest, ctl: Arc<Control>, sink: Arc<dyn Si
                 Outcome::Restart => {
                     let _ = cap.reopen();
                 }
+                Outcome::SwitchDisplay => {
+                    let before = (cap.width, cap.height);
+                    cap = match displays.switch(cfg, &ctl.stop, cap)? {
+                        Some(cap) => cap,
+                        None => return Ok(()),
+                    };
+                    log_capture(&cap, &displays);
+                    if (cap.width, cap.height) != before {
+                        // Handled like a display mode change: the client gets a
+                        // new keyframe at the new size.
+                        log!("the picture changes size: {}x{} -> {}x{}", before.0, before.1, cap.width, cap.height);
+                    }
+                }
             }
         }
     })();
@@ -250,12 +264,27 @@ pub fn run(cfg: &Config, req: StreamRequest, ctl: Arc<Control>, sink: Arc<dyn Si
     result
 }
 
+fn log_capture(cap: &Capture, displays: &vdisplay::Displays) {
+    log!(
+        "capturing {} ({}x{} @ {} Hz) on {}{}{}",
+        cap.output_name,
+        cap.width,
+        cap.height,
+        cap.refresh_hz,
+        cap.adapter_name,
+        if displays.is_virtual() { " [virtual display]" } else { "" },
+        if cap.software_adapter { " [software adapter]" } else { "" }
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_mode(
     cfg: &Config,
     req: StreamRequest,
     ctl: &Arc<Control>,
     sink: &Arc<dyn Sink>,
     cap: &mut Capture,
+    displays: &mut vdisplay::Displays,
     force_software: bool,
     bitrate_override: &mut Option<u32>,
 ) -> Result<Outcome, String> {
@@ -334,7 +363,8 @@ fn run_mode(
             .expect("spawn encoder event thread")
     });
 
-    let outcome = frame_loop(cap, ctl, sink, &enc, &target, gpu.as_mut(), cpu.as_mut(), fps, (w, h), bitrate_kbps, bitrate_override);
+    let outcome =
+        frame_loop(cap, displays, ctl, sink, &enc, &target, gpu.as_mut(), cpu.as_mut(), fps, (w, h), bitrate_kbps, bitrate_override);
 
     // Wind the encoder down; never let a misbehaving driver hang the session teardown.
     enc.begin_shutdown();
@@ -366,6 +396,7 @@ fn run_mode(
 #[allow(clippy::too_many_arguments)]
 fn frame_loop(
     cap: &mut Capture,
+    displays: &mut vdisplay::Displays,
     ctl: &Control,
     sink: &Arc<dyn Sink>,
     enc: &Encoder,
@@ -394,6 +425,9 @@ fn frame_loop(
     let mut submitted = 0u64;
     let mut first_submit: Option<Instant> = None;
     let mut starved_since: Option<Instant> = None;
+    // When the desktop image last changed: a picture that stops for a while
+    // may mean the monitor was turned off.
+    let mut last_image = Instant::now();
     let sink_ref: &dyn Sink = &**sink;
 
     loop {
@@ -423,6 +457,7 @@ fn frame_loop(
                 pending_image = true;
                 have_image = true;
                 converted = false;
+                last_image = Instant::now();
             }
             Acquired::Frame { image: false } | Acquired::Timeout => {}
             Acquired::Lost => {
@@ -433,6 +468,8 @@ fn frame_loop(
                     }
                     match cap.reopen() {
                         Ok(()) => break,
+                        // The display may be gone for good.
+                        Err(_) if displays.poll(last_image.elapsed()) => return Ok(Outcome::SwitchDisplay),
                         Err(_) => std::thread::sleep(Duration::from_millis(100)),
                     }
                 }
@@ -442,6 +479,9 @@ fn frame_loop(
                 force_key = true;
                 continue;
             }
+        }
+        if displays.poll(last_image.elapsed()) {
+            return Ok(Outcome::SwitchDisplay);
         }
         if ctl.keyframe.swap(false, Ordering::Relaxed) {
             force_key = true;
