@@ -74,6 +74,10 @@ const MAX_INDEX: u32 = 16;
 /// How long a new display may take to reach the desktop.
 const ATTACH_WAIT: Duration = Duration::from_secs(10);
 
+/// How long, once a virtual display is removed, the displays that were there
+/// before may take to come back.
+const RESTORE_WAIT: Duration = Duration::from_secs(5);
+
 const DRIVER_NAME: &str = "Parsec Virtual Display Driver";
 
 /// `STATUS_PENDING` in `OVERLAPPED.Internal`: the request is still in flight.
@@ -406,18 +410,37 @@ fn attached(name: &str) -> bool {
     enumerate_outputs().is_ok_and(|outs| outs.iter().any(|o| o.name.eq_ignore_ascii_case(name)))
 }
 
+fn attached_names() -> Vec<String> {
+    enumerate_outputs().map(|outs| outs.into_iter().map(|o| o.name).collect()).unwrap_or_default()
+}
+
+fn has_name(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+fn show_mode((w, h, hz): (u32, u32, u32)) -> String {
+    format!("{w}x{h} @ {hz} Hz")
+}
+
+/// A display's current mode: width, height, refresh rate.
+fn current_mode(name: &str) -> Option<(u32, u32, u32)> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut m) }
+        .as_bool()
+        .then_some((m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency))
+        .filter(|&(w, h, _)| w > 0 && h > 0)
+}
+
 /// Switch a display to `w`x`h` @ `hz` for this session only: no
 /// CDS_UPDATEREGISTRY, so nothing is stored.
 fn set_mode(name: &str, (w, h, hz): (u32, u32, u32)) -> Result<(), String> {
+    if current_mode(name) == Some((w, h, hz)) {
+        return Ok(());
+    }
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let device = PCWSTR(wide.as_ptr());
     let blank = || DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    let mut current = blank();
-    if unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut current) }.as_bool()
-        && (current.dmPelsWidth, current.dmPelsHeight, current.dmDisplayFrequency) == (w, h, hz)
-    {
-        return Ok(());
-    }
     let mut best: Option<DEVMODEW> = None;
     let mut i = 0;
     loop {
@@ -442,7 +465,8 @@ fn set_mode(name: &str, (w, h, hz): (u32, u32, u32)) -> Result<(), String> {
     }
 }
 
-/// A display the driver added for us. Dropping it removes it.
+/// A display the driver added for us. Dropping it removes it, then puts the
+/// displays that were there before back in their mode.
 struct VirtualDisplay {
     vdd: Arc<Vdd>,
     index: u32,
@@ -450,11 +474,20 @@ struct VirtualDisplay {
     name: String,
     stop: Arc<AtomicBool>,
     pinger: Option<JoinHandle<()>>,
+    /// Each display's mode just before this one was added.
+    previous: Vec<(String, (u32, u32, u32))>,
 }
 
 impl VirtualDisplay {
     fn new(vdd: Arc<Vdd>, index: u32) -> Result<VirtualDisplay, VddError> {
-        let mut vd = VirtualDisplay { vdd, index, name: String::new(), stop: Arc::new(AtomicBool::new(false)), pinger: None };
+        let mut vd = VirtualDisplay {
+            vdd,
+            index,
+            name: String::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            pinger: None,
+            previous: Vec::new(),
+        };
         let (vdd, stop) = (vd.vdd.clone(), vd.stop.clone());
         let pinger = std::thread::Builder::new()
             .name("vdd-keepalive".into())
@@ -477,6 +510,42 @@ impl VirtualDisplay {
         vd.pinger = Some(pinger);
         Ok(vd)
     }
+
+    /// Once this display is gone, give the displays that were there before
+    /// it their mode again: Windows brings a ghost back at 1024x768. For this
+    /// session only, like `set_mode`; nothing is done once a monitor is
+    /// connected again.
+    fn put_back(&self) {
+        if self.previous.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + RESTORE_WAIT;
+        let names = loop {
+            let names = attached_names();
+            let gone = self.name.is_empty() || !has_name(&names, &self.name);
+            if (gone && self.previous.iter().all(|(p, _)| has_name(&names, p))) || Instant::now() >= deadline {
+                break names;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let now: Vec<_> = self
+            .previous
+            .iter()
+            .filter(|(p, _)| has_name(&names, p))
+            .filter_map(|(p, _)| current_mode(p).map(|m| (p.clone(), m)))
+            .collect();
+        for (name, mode) in vdisplay_policy::restore_plan(&self.previous, &now, monitor_present()) {
+            let was = now.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(_, m)| *m).unwrap_or_default();
+            match set_mode(&name, mode) {
+                Ok(()) => log!(
+                    "{name} put back to {} (Windows brought it back at {})",
+                    show_mode(current_mode(&name).unwrap_or(mode)),
+                    show_mode(was)
+                ),
+                Err(e) => log!("{name} stays at {}: cannot put back {} ({e})", show_mode(was), show_mode(mode)),
+            }
+        }
+    }
 }
 
 impl Drop for VirtualDisplay {
@@ -494,6 +563,7 @@ impl Drop for VirtualDisplay {
         } else {
             log!("virtual display removed: {name} (by stopping its keep-alive)");
         }
+        self.put_back();
     }
 }
 
@@ -502,17 +572,21 @@ impl Drop for VirtualDisplay {
 /// open it for capture.
 fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, Capture), VddError> {
     let before = our_active_sources().unwrap_or_default();
+    let outs = enumerate_outputs().unwrap_or_default();
+    let previous: Vec<_> = outs.iter().filter_map(|o| current_mode(&o.name).map(|m| (o.name.clone(), m))).collect();
     let wanted = match size {
         Some((w, h)) if w >= 640 && h >= 480 => (w, h, DEFAULT_MODE.2),
         Some(_) => DEFAULT_MODE,
-        None => vdisplay_policy::start_mode(enumerate_outputs().ok().and_then(|outs| {
-            outs.into_iter().find(|o| o.primary).map(|o| (o.rect.2 as u32, o.rect.3 as u32))
-        })),
+        None => vdisplay_policy::start_mode(
+            outs.iter().find(|o| o.primary).map(|o| (o.rect.2 as u32, o.rect.3 as u32)),
+        ),
     };
+    drop(outs);
     let vdd = Arc::new(Vdd::open()?);
     let minor = vdd.version().ok_or_else(|| VddError::Refused("it does not answer".into()))?;
     let index = vdd.add().ok_or_else(|| VddError::Refused("it did not add a display".into()))?;
     let mut vd = VirtualDisplay::new(vdd, index)?;
+    vd.previous = previous;
 
     let deadline = Instant::now() + ATTACH_WAIT;
     vd.name = loop {
@@ -602,17 +676,17 @@ impl Displays {
             return false;
         }
         self.last_check = Instant::now();
-        if let Some(vd) = &self.vd {
-            if our_active_sources().is_some_and(|names| !names.iter().any(|n| n.eq_ignore_ascii_case(&vd.name))) {
-                // Someone turned it off in the display settings: respect that
-                // for the rest of the session.
-                log!("virtual display {} left the desktop", vd.name);
-                self.vd = None;
-                self.policy.removed();
-                self.policy.add_failed();
-                self.pending = Action::Keep;
-                return true;
-            }
+        let left = |vd: &mut VirtualDisplay| our_active_sources().is_some_and(|names| !has_name(&names, &vd.name));
+        if let Some(mut vd) = self.vd.take_if(left) {
+            // Someone turned it off in the display settings: respect that
+            // for the rest of the session, and the modes they chose.
+            log!("virtual display {} left the desktop", vd.name);
+            vd.previous.clear();
+            drop(vd);
+            self.policy.removed();
+            self.policy.add_failed();
+            self.pending = Action::Keep;
+            return true;
         }
         self.pending = self.policy.decide(monitor_present());
         match self.pending {

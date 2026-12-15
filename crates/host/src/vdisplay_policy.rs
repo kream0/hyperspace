@@ -113,6 +113,27 @@ pub fn start_mode(ghost: Option<(u32, u32)>) -> (u32, u32, u32) {
     }
 }
 
+/// The displays to put back in their mode once a virtual display is gone:
+/// `saved` holds each display's mode just before it was added, `now` the
+/// modes after it left. Windows brings a ghost back at 1024x768, so a ghost
+/// whose mode changed gets its old one again. A display that is not back is
+/// left alone, and so is everything once a monitor is connected: the monitor
+/// brings its own mode.
+pub fn restore_plan(
+    saved: &[(String, (u32, u32, u32))],
+    now: &[(String, (u32, u32, u32))],
+    monitor_present: bool,
+) -> Vec<(String, (u32, u32, u32))> {
+    if monitor_present {
+        return Vec::new();
+    }
+    saved
+        .iter()
+        .filter(|(name, mode)| now.iter().any(|(n, m)| n.eq_ignore_ascii_case(name) && m != mode))
+        .cloned()
+        .collect()
+}
+
 /// How often a session looks for the monitor while it matters.
 pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -299,6 +320,41 @@ mod tests {
         assert_eq!(start_mode(Some((2560, 1440))), (2560, 1440, 60));
         assert_eq!(start_mode(Some((3440, 1440))), (3440, 1440, 60));
         assert_eq!(start_mode(Some((1920, 1200))), (1920, 1200, 60));
+    }
+
+    fn modes(list: &[(&str, (u32, u32, u32))]) -> Vec<(String, (u32, u32, u32))> {
+        list.iter().map(|(n, m)| (n.to_string(), *m)).collect()
+    }
+
+    #[test]
+    fn a_ghost_brought_back_smaller_gets_its_mode_again() {
+        let saved = modes(&[(r"\\.\DISPLAY1", (1920, 1080, 60))]);
+        let now = modes(&[(r"\\.\display1", (1024, 768, 60))]);
+        assert_eq!(restore_plan(&saved, &now, false), saved);
+        // Only the rate changed.
+        let now = modes(&[(r"\\.\DISPLAY1", (1920, 1080, 59))]);
+        assert_eq!(restore_plan(&saved, &now, false), saved);
+    }
+
+    #[test]
+    fn nothing_to_put_back() {
+        let saved = modes(&[(r"\\.\DISPLAY1", (1920, 1080, 60)), (r"\\.\DISPLAY2", (2560, 1440, 144))]);
+        // Same mode as before.
+        assert!(restore_plan(&saved, &saved, false).is_empty());
+        // A display that did not come back.
+        assert!(restore_plan(&saved, &[], false).is_empty());
+        // A monitor is connected again: it brings its own mode.
+        let now = modes(&[(r"\\.\DISPLAY1", (1024, 768, 60))]);
+        assert!(restore_plan(&saved, &now, true).is_empty());
+        // Nothing was saved.
+        assert!(restore_plan(&[], &now, false).is_empty());
+    }
+
+    #[test]
+    fn only_the_displays_that_changed_are_put_back() {
+        let saved = modes(&[(r"\\.\DISPLAY1", (1920, 1080, 60)), (r"\\.\DISPLAY2", (2560, 1440, 144))]);
+        let now = modes(&[(r"\\.\DISPLAY2", (2560, 1440, 144)), (r"\\.\DISPLAY1", (1024, 768, 60))]);
+        assert_eq!(restore_plan(&saved, &now, false), modes(&[(r"\\.\DISPLAY1", (1920, 1080, 60))]));
     }
 
     #[test]

@@ -388,10 +388,14 @@ driver answers.
   test PC).
 - Without the driver, or if it refuses, the host logs one line and streams as
   before. `--virtual-display off` turns all of this off.
-- After a virtual display leaves with the monitor still off, Windows may give
-  the screen it kept a smaller size (1024x768 on a test PC). The next session
-  still gets a 1920x1080 virtual display; a monitor turned on again is
-  expected to come back at its own size (not yet checked).
+- When a virtual display leaves with the monitor still off, Windows brings
+  back the screen it kept at a smaller size (1024x768 on a test PC). The host
+  then gives that screen the mode it had before the virtual display came
+  (1920x1080 at 60 Hz again on the same test PC). This lasts until Windows
+  changes its displays again; nothing is written to its settings. If the
+  host stops without warning, the smaller size stays (from the code). A
+  monitor turned on again is expected to come back at its own size (not yet
+  checked).
 
 ## Security
 
