@@ -67,6 +67,11 @@ pub fn enumerate_outputs() -> Result<Vec<OutputInfo>, String> {
     Ok(outs)
 }
 
+/// How `reopen` (and so `Capture::new` and `by_name`, at the end of their
+/// error) says the secure desktop is in front: this passes once the UAC
+/// prompt or the lock screen is gone.
+pub const SECURE_DESKTOP: &str = "access denied (secure desktop is active)";
+
 pub enum Acquired {
     /// Nothing changed within the timeout.
     Timeout,
@@ -193,14 +198,14 @@ impl Capture {
     }
 
     /// (Re)create the duplication. Fails while the secure desktop (UAC prompt,
-    /// lock screen) is showing; the caller retries.
+    /// lock screen) is showing, with SECURE_DESKTOP; the caller retries.
     pub fn reopen(&mut self) -> Result<(), String> {
         self.dupl = None;
         self.holding_frame = false;
         self.first_after_open = true;
         let dupl = unsafe { self.output.DuplicateOutput(&self.device) }.map_err(|e| {
             if e.code() == E_ACCESSDENIED {
-                "access denied (secure desktop is active)".to_string()
+                SECURE_DESKTOP.to_string()
             } else {
                 hr_str(&e)
             }

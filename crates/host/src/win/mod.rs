@@ -244,7 +244,7 @@ pub fn run(cfg: &Config, req: StreamRequest, ctl: Arc<Control>, sink: Arc<dyn Si
                 }
                 Outcome::SwitchDisplay => {
                     let before = (cap.width, cap.height);
-                    cap = match displays.switch(cfg, &ctl.stop, cap)? {
+                    cap = match displays.switch(cfg, &ctl.stop, cap) {
                         Some(cap) => cap,
                         None => return Ok(()),
                     };

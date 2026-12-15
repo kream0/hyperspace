@@ -33,6 +33,10 @@ impl VirtualDisplayMode {
 /// `FORCED_AVAILABILITY_SYSTEM`.
 const FORCED_AVAILABILITY: u32 = 0x4 | 0x8 | 0x10;
 
+/// `DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED`: a USB monitor, and also
+/// what the Parsec virtual display reports.
+const INDIRECT_WIRED: i32 = 16;
+
 /// `DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL`: a display that only
 /// exists in software.
 const INDIRECT_VIRTUAL: i32 = 17;
@@ -56,6 +60,9 @@ pub struct Target {
     pub device_path: String,
     /// `monitorFriendlyDeviceName` (a ghost keeps the last monitor's name).
     pub friendly_name: String,
+    /// Whether the two names above could be read: false when Windows
+    /// refused the question or answered with both names empty.
+    pub named: bool,
 }
 
 impl Target {
@@ -65,11 +72,16 @@ impl Target {
     }
 
     /// A monitor that is really there: available, not kept available by
-    /// Windows alone, and not a display that only exists in software.
+    /// Windows alone, and not a display that only exists in software. A
+    /// target whose names cannot be read is unknown when it is indirect and
+    /// wired, as the Parsec virtual display is: it does not count, and the
+    /// PnP devices decide. On any other connector it cannot be ours, and it
+    /// counts: a wrong "absent" is the costly side.
     pub fn is_physical(&self) -> bool {
         self.available
             && self.status_flags & FORCED_AVAILABILITY == 0
             && self.technology != INDIRECT_VIRTUAL
+            && (self.named || self.technology != INDIRECT_WIRED)
             && !self.is_ours()
     }
 }
@@ -80,21 +92,19 @@ pub fn any_physical(targets: &[Target]) -> bool {
 }
 
 /// Whether a PnP monitor device that is present is a real monitor (not the
-/// Parsec virtual display), from its hardware ids.
+/// Parsec virtual display), from its hardware ids. A device whose ids
+/// cannot be read is unknown and does not count: it may be ours.
 pub fn is_physical_monitor_device(hardware_ids: &[String]) -> bool {
-    !hardware_ids.iter().any(|id| id.to_ascii_uppercase().contains(VDD_MONITOR_ID))
+    !hardware_ids.is_empty() && !hardware_ids.iter().any(|id| id.to_ascii_uppercase().contains(VDD_MONITOR_ID))
 }
 
 /// Whether a monitor is connected, from two independent views: the display
 /// configuration and the PnP monitor devices that are present (`None`: that
-/// query failed). "Absent" only when every view that answered says so and at
-/// least one answered: a wrong "absent" would extend the desktop of someone
-/// sitting at the PC, a wrong "present" only leaves things as they were.
+/// query failed). "Absent" only when both answered and both say so: a wrong
+/// "absent" would extend the desktop of someone sitting at the PC, a wrong
+/// "present" only leaves things as they were.
 pub fn monitor_present(display_config: Option<bool>, devices: Option<bool>) -> bool {
-    match (display_config, devices) {
-        (None, None) => true,
-        (a, b) => a.unwrap_or(false) || b.unwrap_or(false),
-    }
+    !matches!((display_config, devices), (Some(false), Some(false)))
 }
 
 /// The mode a virtual display gets when nothing better is known.
@@ -153,17 +163,22 @@ pub struct Policy {
     mode: VirtualDisplayMode,
     active: bool,
     unavailable: bool,
+    /// What the last check would have done, waiting for the next one to agree.
+    last: Option<Action>,
+    /// Checks in a row that did not find the virtual display on the desktop.
+    missing: u32,
 }
 
 impl Policy {
     pub fn new(mode: VirtualDisplayMode) -> Policy {
-        Policy { mode, active: false, unavailable: false }
+        Policy { mode, active: false, unavailable: false, last: None, missing: 0 }
     }
 
     pub fn active(&self) -> bool {
         self.active
     }
 
+    /// What to do now, from this answer alone (when a session starts).
     pub fn decide(&self, monitor_present: bool) -> Action {
         match (self.mode, self.active, monitor_present) {
             (VirtualDisplayMode::Auto, false, false) if !self.unavailable => Action::Add,
@@ -172,18 +187,51 @@ impl Policy {
         }
     }
 
+    /// What to do after a check during a session: only what two checks in a
+    /// row agree on, the previous one at most two check periods ago. A
+    /// monitor in standby can vanish and come back for a moment; one such
+    /// blip must not switch the display twice.
+    pub fn check(&mut self, monitor_present: bool, since_last_check: Duration) -> Action {
+        let want = self.decide(monitor_present);
+        if want != Action::Keep && self.last == Some(want) && since_last_check <= 2 * CHECK_EVERY {
+            self.last = None;
+            return want;
+        }
+        self.last = (want != Action::Keep).then_some(want);
+        Action::Keep
+    }
+
+    /// Whether the virtual display left the desktop for good: someone turned
+    /// it off in the display settings. `missing`: this check did not find it.
+    /// Only after two checks in a row, and only while no monitor is
+    /// connected: when one is, Windows may have taken the display off itself,
+    /// and `check` removes it as usual.
+    pub fn left_desktop(&mut self, missing: bool, monitor_present: bool) -> bool {
+        if !self.active || !missing || monitor_present {
+            self.missing = 0;
+            return false;
+        }
+        self.missing += 1;
+        self.missing >= 2
+    }
+
     pub fn added(&mut self) {
         self.active = true;
+        self.last = None;
+        self.missing = 0;
     }
 
     /// The driver is missing or refused: the session carries on as before
     /// and does not ask again.
     pub fn add_failed(&mut self) {
         self.unavailable = true;
+        self.last = None;
     }
 
     pub fn removed(&mut self) {
         self.active = false;
+        self.last = None;
+        self.missing = 0;
     }
 
     /// Whether to look for the monitor now. While a virtual display stands
@@ -205,7 +253,12 @@ mod tests {
     use super::*;
 
     fn target(available: bool, status_flags: u32, technology: i32, path: &str, name: &str) -> Target {
-        Target { available, status_flags, technology, device_path: path.into(), friendly_name: name.into() }
+        Target { available, status_flags, technology, device_path: path.into(), friendly_name: name.into(), named: true }
+    }
+
+    /// The same target, its names unreadable.
+    fn unnamed(t: Target) -> Target {
+        Target { device_path: String::new(), friendly_name: String::new(), named: false, ..t }
     }
 
     /// A monitor on DisplayPort: in use, nothing forced.
@@ -277,21 +330,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_indirect_target_may_be_ours_and_does_not_count() {
+        // Our own display, its names unreadable: indirect and wired.
+        assert!(!unnamed(parsec()).is_physical());
+        assert!(!any_physical(&[ghost(), unnamed(parsec())]));
+        // A monitor on DisplayPort or HDMI cannot be ours: it still counts.
+        assert!(unnamed(monitor()).is_physical());
+        // Unreadable and kept by Windows alone: a ghost all the same.
+        assert!(!unnamed(ghost()).is_physical());
+    }
+
+    #[test]
     fn monitor_devices_other_than_parsec_count() {
         assert!(is_physical_monitor_device(&["MONITOR\\ABC1234".into(), "MONITOR\\GENERIC".into()]));
         assert!(!is_physical_monitor_device(&["MONITOR\\PSCCDD0".into()]));
         assert!(!is_physical_monitor_device(&["monitor\\psccdd0".into()]));
-        assert!(is_physical_monitor_device(&[]));
+        // Ids that cannot be read: it may be ours.
+        assert!(!is_physical_monitor_device(&[]));
     }
 
     #[test]
-    fn absent_only_when_every_answer_says_so() {
+    fn absent_only_when_both_answers_say_so() {
         assert!(!monitor_present(Some(false), Some(false)));
-        assert!(!monitor_present(Some(false), None));
-        assert!(!monitor_present(None, Some(false)));
         assert!(monitor_present(Some(true), Some(false)));
         assert!(monitor_present(Some(false), Some(true)));
         assert!(monitor_present(Some(true), None));
+        // One view failed: the other does not decide "absent" alone.
+        assert!(monitor_present(Some(false), None));
+        assert!(monitor_present(None, Some(false)));
         // Nothing answered: leave things as they are.
         assert!(monitor_present(None, None));
     }
@@ -412,5 +478,102 @@ mod tests {
         // Standing in: check even while the picture moves.
         assert!(p.should_check(ms(16), s(2)));
         assert!(!p.should_check(ms(16), ms(500)));
+    }
+
+    const NEXT: Duration = CHECK_EVERY;
+
+    #[test]
+    fn two_checks_in_a_row_must_agree() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        // The monitor goes: nothing on the first check, added on the second.
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
+        p.added();
+        // It comes back: the same.
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert_eq!(p.check(true, NEXT), Action::Remove);
+        p.removed();
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+    }
+
+    #[test]
+    fn a_blip_switches_nothing() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        // A monitor in standby vanishes for one check.
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        // Standing in, the monitor shows up for one check.
+        p.added();
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+    }
+
+    #[test]
+    fn an_old_answer_does_not_count() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        // The picture moved meanwhile, so the next check came much later.
+        assert_eq!(p.check(false, Duration::from_secs(30)), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
+    }
+
+    #[test]
+    fn what_was_done_starts_a_new_count() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        // Added by other means (the session started) before the second check.
+        p.added();
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        p.removed();
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        p.add_failed();
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+    }
+
+    #[test]
+    fn left_the_desktop_only_when_missing_twice_with_no_monitor() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.added();
+        assert!(!p.left_desktop(true, false));
+        assert!(p.left_desktop(true, false));
+    }
+
+    #[test]
+    fn found_again_or_a_monitor_back_is_no_leaving() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.added();
+        // Missing once, then back.
+        assert!(!p.left_desktop(true, false));
+        assert!(!p.left_desktop(false, false));
+        assert!(!p.left_desktop(true, false));
+        // The monitor is back and Windows took our display off: that is a
+        // removal, not someone's choice.
+        assert!(!p.left_desktop(true, true));
+        assert!(!p.left_desktop(true, true));
+        assert!(!p.left_desktop(true, false));
+        // No display of ours: nothing can leave.
+        p.removed();
+        assert!(!p.left_desktop(true, false));
+        assert!(!p.left_desktop(true, false));
+    }
+
+    #[test]
+    fn taken_off_by_windows_then_the_monitor_goes_again() {
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.added();
+        // The monitor returns; Windows takes our display off the desktop.
+        assert!(!p.left_desktop(true, true));
+        assert_eq!(p.check(true, NEXT), Action::Keep);
+        assert!(!p.left_desktop(true, true));
+        assert_eq!(p.check(true, NEXT), Action::Remove);
+        p.removed();
+        // The monitor goes again later: a virtual display is added again.
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
     }
 }

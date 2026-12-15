@@ -7,13 +7,14 @@
 //! order, written again in Rust. Nothing is installed and nothing is written
 //! to the registry: the driver has to be there already.
 //!
-//! The driver unplugs its displays once nobody pings it any more, so a
-//! virtual display lives only while a thread of this process pings it. A
-//! host that crashes or is killed leaves no display behind.
+//! The driver unplugs its displays about two seconds after the last ping it
+//! receives, so a virtual display lives only while a thread of this process
+//! pings it: a host that crashes or is killed leaves its display behind for
+//! those two seconds only (unless another program pings the same driver).
 //!
 //! When to add or remove one is decided in vdisplay_policy.rs.
 
-use super::capture::{enumerate_outputs, Capture};
+use super::capture::{enumerate_outputs, Capture, SECURE_DESKTOP};
 use super::{hr_str, wide_to_string};
 use crate::pipeline::Config;
 use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode, DEFAULT_MODE};
@@ -73,6 +74,9 @@ const MAX_INDEX: u32 = 16;
 
 /// How long a new display may take to reach the desktop.
 const ATTACH_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a virtual display removed just before may take to leave it.
+const DETACH_WAIT: Duration = Duration::from_secs(5);
 
 /// How long, once a virtual display is removed, the displays that were there
 /// before may take to come back.
@@ -252,7 +256,19 @@ impl Vdd {
     fn add(&self) -> Option<u32> {
         let index = self.ioctl(IOCTL_ADD, &[]);
         self.update();
-        index.filter(|&i| i < MAX_INDEX)
+        match index {
+            Some(i) if i < MAX_INDEX => Some(i),
+            Some(i) => {
+                // Not an index it hands out: should it name a display all the
+                // same, take it off. Only when it fits whole in the request,
+                // so as never to name another display.
+                if u16::try_from(i).is_ok() {
+                    self.remove(i);
+                }
+                None
+            }
+            None => None,
+        }
     }
 
     /// `VddRemoveDisplay`: the index goes in big-endian, as the header sends it.
@@ -336,6 +352,8 @@ fn display_config_targets() -> Option<Vec<Target>> {
     for ((low, high, id), t) in &mut targets {
         if t.available {
             if let Some((name, path)) = target_name(LUID { LowPart: *low, HighPart: *high }, *id) {
+                // An answer with both names empty tells nothing either.
+                t.named = !name.is_empty() || !path.is_empty();
                 t.friendly_name = name;
                 t.device_path = path;
             }
@@ -573,9 +591,27 @@ impl Drop for VirtualDisplay {
 /// (when a session starts, `None`: see `vdisplay_policy::start_mode`) and
 /// open it for capture.
 fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, Capture), VddError> {
-    let before = our_active_sources().unwrap_or_default();
+    // A display removed a moment ago (the session before, on a quick
+    // reconnect, or a host that was killed) can still be on the desktop. The
+    // new one may take its \\.\DISPLAYn name, and a name seen before is not
+    // taken for the new display: wait for the old one to leave first.
+    let deadline = Instant::now() + DETACH_WAIT;
+    let before = loop {
+        let names = our_active_sources().unwrap_or_default();
+        if names.is_empty() || Instant::now() >= deadline {
+            break names;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(VddError::Stopped);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let outs = enumerate_outputs().unwrap_or_default();
-    let previous: Vec<_> = outs.iter().filter_map(|o| current_mode(&o.name).map(|m| (o.name.clone(), m))).collect();
+    let previous: Vec<_> = outs
+        .iter()
+        .filter(|o| !has_name(&before, &o.name))
+        .filter_map(|o| current_mode(&o.name).map(|m| (o.name.clone(), m)))
+        .collect();
     let wanted = match size {
         Some((w, h)) if w >= 640 && h >= 480 => (w, h, DEFAULT_MODE.2),
         Some(_) => DEFAULT_MODE,
@@ -584,8 +620,20 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
         ),
     };
     drop(outs);
+    // Each driver call may wait seconds: give up between them once the
+    // session is over.
+    let stopped = || stop.load(Ordering::Relaxed);
+    if stopped() {
+        return Err(VddError::Stopped);
+    }
     let vdd = Arc::new(Vdd::open()?);
+    if stopped() {
+        return Err(VddError::Stopped);
+    }
     let minor = vdd.version().ok_or_else(|| VddError::Refused("it does not answer".into()))?;
+    if stopped() {
+        return Err(VddError::Stopped);
+    }
     let index = vdd.add().ok_or_else(|| VddError::Refused("it did not add a display".into()))?;
     let mut vd = VirtualDisplay::new(vdd, index)?;
     vd.previous = previous;
@@ -611,12 +659,24 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // The lock screen or a UAC prompt refuses the capture until it is gone:
+    // keep the display and wait for as long as it takes. Anything else gets
+    // a few seconds.
+    let mut deadline = Instant::now() + Duration::from_secs(3);
+    let mut secure = false;
     let cap = loop {
         match Capture::by_name(&vd.name) {
             Ok(c) => break c,
+            Err(_) if stopped() => return Err(VddError::Stopped),
+            Err(e) if e.ends_with(SECURE_DESKTOP) => {
+                if !secure {
+                    secure = true;
+                    log!("virtual display {}: waiting for the lock screen or a UAC prompt to close", vd.name);
+                }
+                deadline = Instant::now() + Duration::from_secs(3);
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(e) if Instant::now() >= deadline => return Err(VddError::Refused(format!("cannot capture it: {e}"))),
-            Err(_) if stop.load(Ordering::Relaxed) => return Err(VddError::Stopped),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     };
@@ -674,23 +734,30 @@ impl Displays {
     /// Called by the frame loop on every turn; cheap unless a check is due.
     /// True: the display to capture changes, call `switch`.
     pub fn poll(&mut self, since_image: Duration) -> bool {
-        if !self.policy.should_check(since_image, self.last_check.elapsed()) {
+        let since_check = self.last_check.elapsed();
+        if !self.policy.should_check(since_image, since_check) {
             return false;
         }
         self.last_check = Instant::now();
-        let left = |vd: &mut VirtualDisplay| our_active_sources().is_some_and(|names| !has_name(&names, &vd.name));
-        if let Some(mut vd) = self.vd.take_if(left) {
-            // Someone turned it off in the display settings: respect that
-            // for the rest of the session, and the modes they chose.
-            log!("virtual display {} left the desktop", vd.name);
-            vd.previous.clear();
-            drop(vd);
+        let present = monitor_present();
+        let missing = self
+            .vd
+            .as_ref()
+            .is_some_and(|vd| our_active_sources().is_some_and(|names| !has_name(&names, &vd.name)));
+        if self.policy.left_desktop(missing, present) {
+            if let Some(mut vd) = self.vd.take() {
+                // Someone turned it off in the display settings: respect that
+                // for the rest of the session, and the modes they chose.
+                log!("virtual display {} left the desktop", vd.name);
+                vd.previous.clear();
+                drop(vd);
+            }
             self.policy.removed();
             self.policy.add_failed();
             self.pending = Action::Keep;
             return true;
         }
-        self.pending = self.policy.decide(monitor_present());
+        self.pending = self.policy.check(present, since_check);
         match self.pending {
             Action::Add => log!("no monitor is connected any more: switching to a virtual display"),
             Action::Remove => log!("a monitor is connected again: removing the virtual display"),
@@ -702,13 +769,13 @@ impl Displays {
     /// Do what `poll` decided. `old` is released first: its duplication holds
     /// the output. A new virtual display gets the size of the picture so far,
     /// so the stream keeps its size. `None`: the session was stopped meanwhile.
-    pub fn switch(&mut self, cfg: &Config, stop: &AtomicBool, old: Capture) -> Result<Option<Capture>, String> {
+    pub fn switch(&mut self, cfg: &Config, stop: &AtomicBool, old: Capture) -> Option<Capture> {
         let size = (old.width, old.height);
         drop(old);
         match std::mem::replace(&mut self.pending, Action::Keep) {
             Action::Add => {
                 if let Some(cap) = self.try_add(stop, Some(size)) {
-                    return Ok(Some(cap));
+                    return Some(cap);
                 }
             }
             Action::Remove => {
@@ -719,7 +786,7 @@ impl Displays {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while attached(&name) && Instant::now() < deadline {
                         if stop.load(Ordering::Relaxed) {
-                            return Ok(None);
+                            return None;
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -727,15 +794,25 @@ impl Displays {
             }
             Action::Keep => {}
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Back on the monitor's display, or on what Windows keeps of it when
+        // no virtual display could be added: wait for it as long as it takes,
+        // as the session did before virtual displays (the monitor comes back
+        // some day, or the session is stopped).
+        let started = Instant::now();
+        let mut said = false;
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Ok(None);
+                return None;
             }
             match Capture::new(cfg.display) {
-                Ok(cap) => return Ok(Some(cap)),
-                Err(e) if Instant::now() >= deadline => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                Ok(cap) => return Some(cap),
+                Err(e) => {
+                    if !said && started.elapsed() >= Duration::from_secs(10) {
+                        said = true;
+                        log!("no display to capture yet ({e}); waiting");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
         }
     }
