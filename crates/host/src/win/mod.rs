@@ -67,8 +67,12 @@ unsafe extern "system" fn console_handler(ctrl_type: u32) -> windows::core::BOOL
         // The process dies as soon as this returns: wait until serve() has
         // sent BYE, released held keys, closed the relay link and withdrawn
         // the router's mappings.
+        // A display mode still being put back (see vdisplay) gets what is
+        // left of the same time.
         CTRL_CLOSE_EVENT => {
+            let started = Instant::now();
             crate::wait_while(&crate::SERVING, CLOSE_WAIT);
+            vdisplay::finish_restores_within(CLOSE_WAIT.saturating_sub(started.elapsed()));
         }
         // Ctrl+C and Ctrl+Break: the process lives on and serve() returns
         // by itself. Logoff and shutdown are not waited for: Windows calls
@@ -79,6 +83,12 @@ unsafe extern "system" fn console_handler(ctrl_type: u32) -> windows::core::BOOL
         _ => std::thread::sleep(Duration::from_millis(400)),
     }
     true.into()
+}
+
+/// Called before the process ends: a display mode still being put back after
+/// a virtual display was removed gets the time to finish.
+pub fn finish_restores() {
+    vdisplay::finish_restores();
 }
 
 /// COM (multithreaded apartment) + Media Foundation for the current thread.

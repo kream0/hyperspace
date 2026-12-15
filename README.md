@@ -377,7 +377,10 @@ driver answers.
   encoder works on it as on a monitor (seen on a test PC with an NVIDIA card).
   While it is there, Windows puts the whole desktop on it and `--display`
   does not apply. A session that starts at the lock screen or under a UAC
-  prompt keeps its virtual display and waits for that screen to close (from
+  prompt, which Windows lets nothing capture, ends after 3 seconds of trying
+  to capture it: the host removes its virtual display at once and logs why,
+  and the client says the host failed to start capture. If that screen comes up during a session,
+  the host keeps its virtual display and waits for the screen to close (from
   the code).
 - **With a monitor on,** nothing changes. The host only looks for the
   monitor when the picture has been still for 2 seconds, and only acts when
@@ -391,12 +394,15 @@ driver answers.
   tests; not yet tried on a PC).
 - **The virtual display is removed** when the session ends. If the host stops
   without warning, the driver removes it about 2 seconds later (seen on a
-  test PC). A session that starts right after another waits up to 5 seconds
-  for the previous virtual display to leave (from the code).
+  test PC). A session that starts right after another waits up to 13 seconds
+  for the previous virtual display to leave and for the screen it stood in
+  for to get its mode back (from the code).
 - Without the driver, or if it refuses, the host logs one line and streams as
   before: when the monitor goes off during a session, it waits for a monitor
-  for as long as the session lasts (from the code). `--virtual-display off`
-  turns all of this off.
+  for as long as the session lasts. Meanwhile, while no monitor is connected,
+  it tries a virtual display again, 5 seconds later at first, then less and
+  less often, down to once a minute, and streams whichever comes first (from
+  the code and tests). `--virtual-display off` turns all of this off.
 - When a virtual display leaves with the monitor still off, Windows brings
   back the screen it kept at a smaller size (1024x768 on a test PC). The host
   then gives that screen the mode it had before the virtual display came

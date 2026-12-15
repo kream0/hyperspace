@@ -237,6 +237,8 @@ fn main() {
         Mode::RelayId => relay_id(&extra),
         Mode::RelayCheck(url) => relay_check(&url),
     };
+    #[cfg(windows)]
+    win::finish_restores();
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);

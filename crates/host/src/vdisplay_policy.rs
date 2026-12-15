@@ -147,6 +147,20 @@ pub fn restore_plan(
 /// How often a session looks for the monitor while it matters.
 pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
+/// How long a session waits before it tries a virtual display again after
+/// an add that failed, and the most it waits after several in a row.
+pub const RETRY_FIRST: Duration = Duration::from_secs(5);
+pub const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The wait before the next try once `failures` adds in a row have failed:
+/// RETRY_FIRST, twice as long after each new failure, at most RETRY_MAX. A
+/// one-off failure is tried again within seconds; a driver that is not
+/// installed is looked for once a minute.
+pub fn retry_after(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Keep,
@@ -157,12 +171,19 @@ pub enum Action {
 }
 
 /// Per-session state: whether a virtual display stands in, and whether the
-/// driver already said no.
+/// last tries to add one failed.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     mode: VirtualDisplayMode,
     active: bool,
-    unavailable: bool,
+    /// Adds that failed in a row: the driver is missing or refused.
+    failures: u32,
+    /// Whether the wait after the last of them is still running: no add,
+    /// and no check that would lead to one, until `retry_due` says so.
+    holding: bool,
+    /// Someone turned the virtual display off in the display settings: no
+    /// other one for the rest of the session.
+    declined: bool,
     /// What the last check would have done, waiting for the next one to agree.
     last: Option<Action>,
     /// Checks in a row that did not find the virtual display on the desktop.
@@ -171,17 +192,22 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(mode: VirtualDisplayMode) -> Policy {
-        Policy { mode, active: false, unavailable: false, last: None, missing: 0 }
+        Policy { mode, active: false, failures: 0, holding: false, declined: false, last: None, missing: 0 }
     }
 
     pub fn active(&self) -> bool {
         self.active
     }
 
+    /// Whether a virtual display may be added now.
+    fn may_add(&self) -> bool {
+        self.mode == VirtualDisplayMode::Auto && !self.declined && !self.holding
+    }
+
     /// What to do now, from this answer alone (when a session starts).
     pub fn decide(&self, monitor_present: bool) -> Action {
         match (self.mode, self.active, monitor_present) {
-            (VirtualDisplayMode::Auto, false, false) if !self.unavailable => Action::Add,
+            (VirtualDisplayMode::Auto, false, false) if self.may_add() => Action::Add,
             (VirtualDisplayMode::Auto, true, true) => Action::Remove,
             _ => Action::Keep,
         }
@@ -217,15 +243,39 @@ impl Policy {
 
     pub fn added(&mut self) {
         self.active = true;
+        self.failures = 0;
+        self.holding = false;
         self.last = None;
         self.missing = 0;
     }
 
-    /// The driver is missing or refused: the session carries on as before
-    /// and does not ask again.
+    /// The driver is missing or refused: the session carries on without a
+    /// virtual display and tries again once `retry_after` has passed.
     pub fn add_failed(&mut self) {
-        self.unavailable = true;
+        self.failures = self.failures.saturating_add(1);
+        self.holding = true;
         self.last = None;
+    }
+
+    /// Someone turned the virtual display off in the display settings:
+    /// respected for the rest of the session.
+    pub fn declined(&mut self) {
+        self.declined = true;
+        self.holding = false;
+        self.last = None;
+    }
+
+    /// Whether the wait after a failed add is over, `since_failure` after
+    /// it: true once, and from then on a virtual display may be added again.
+    pub fn retry_due(&mut self, since_failure: Duration) -> bool {
+        if !self.holding || self.declined || self.mode == VirtualDisplayMode::Off {
+            return false;
+        }
+        if since_failure < retry_after(self.failures) {
+            return false;
+        }
+        self.holding = false;
+        true
     }
 
     pub fn removed(&mut self) {
@@ -237,14 +287,14 @@ impl Policy {
     /// Whether to look for the monitor now. While a virtual display stands
     /// in: every CHECK_EVERY, to give the screen back once the monitor
     /// returns. Otherwise only once the picture has been still for
-    /// CHECK_EVERY: a monitor turned off stops it, and so does a desktop
-    /// where nothing moves, which the check tells apart. A moving picture
-    /// costs nothing.
+    /// CHECK_EVERY, and while a virtual display may be added: a monitor
+    /// turned off stops it, and so does a desktop where nothing moves, which
+    /// the check tells apart. A moving picture costs nothing.
     pub fn should_check(&self, since_image: Duration, since_check: Duration) -> bool {
         if self.mode == VirtualDisplayMode::Off || since_check < CHECK_EVERY {
             return false;
         }
-        self.active || (!self.unavailable && since_image >= CHECK_EVERY)
+        self.active || (self.may_add() && since_image >= CHECK_EVERY)
     }
 }
 
@@ -447,21 +497,93 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_that_says_no_is_not_asked_again() {
+    fn a_driver_that_says_no_is_not_asked_again_before_the_wait() {
+        let s = Duration::from_secs;
         let mut p = Policy::new(VirtualDisplayMode::Auto);
         assert_eq!(p.decide(false), Action::Add);
         p.add_failed();
         assert_eq!(p.decide(false), Action::Keep);
         assert_eq!(p.decide(true), Action::Keep);
-        assert!(!p.should_check(Duration::from_secs(60), Duration::from_secs(60)));
+        assert!(!p.should_check(s(60), s(60)));
+        assert!(!p.retry_due(RETRY_FIRST - Duration::from_millis(1)));
+        assert_eq!(p.decide(false), Action::Keep);
+    }
+
+    #[test]
+    fn an_add_that_failed_once_is_tried_again_and_the_next_try_succeeds() {
+        let s = Duration::from_secs;
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        // The monitor goes off mid-session; the add fails.
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
+        p.add_failed();
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        // A few seconds later the next try is due, once.
+        assert!(p.retry_due(RETRY_FIRST));
+        assert!(!p.retry_due(RETRY_FIRST));
+        assert_eq!(p.decide(false), Action::Add);
+        // The still picture of the ghost leads to it as well.
+        assert!(p.should_check(s(60), s(60)));
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Add);
+        p.added();
+        assert!(p.active());
+        assert_eq!(p.decide(false), Action::Keep);
+        assert_eq!(p.decide(true), Action::Remove);
+        // A failure later on starts again from the first wait.
+        p.removed();
+        p.add_failed();
+        assert!(p.retry_due(RETRY_FIRST));
+    }
+
+    #[test]
+    fn each_failure_in_a_row_waits_longer_up_to_a_minute() {
+        let s = Duration::from_secs;
+        assert_eq!(retry_after(1), s(5));
+        assert_eq!(retry_after(2), s(10));
+        assert_eq!(retry_after(3), s(20));
+        assert_eq!(retry_after(4), s(40));
+        assert_eq!(retry_after(5), s(60));
+        assert_eq!(retry_after(1000), RETRY_MAX);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX);
+        // The driver is missing for good: a slow retry, never a stop.
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        for n in 1..=10 {
+            p.add_failed();
+            assert!(!p.retry_due(retry_after(n) - Duration::from_millis(1)), "failure {n}");
+            assert!(p.retry_due(retry_after(n)), "failure {n}");
+            assert_eq!(p.decide(false), Action::Add);
+        }
+    }
+
+    #[test]
+    fn a_virtual_display_turned_off_by_someone_is_not_added_again() {
+        let s = Duration::from_secs;
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.added();
+        p.removed();
+        p.declined();
+        assert_eq!(p.decide(false), Action::Keep);
+        assert!(!p.should_check(s(60), s(60)));
+        assert!(!p.retry_due(s(3600)));
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        assert_eq!(p.check(false, NEXT), Action::Keep);
+        // Even after an add that failed before.
+        let mut p = Policy::new(VirtualDisplayMode::Auto);
+        p.add_failed();
+        p.declined();
+        assert!(!p.retry_due(s(3600)));
+        assert_eq!(p.decide(false), Action::Keep);
     }
 
     #[test]
     fn off_never_adds_nor_checks() {
-        let p = Policy::new(VirtualDisplayMode::Off);
+        let mut p = Policy::new(VirtualDisplayMode::Off);
         assert_eq!(p.decide(false), Action::Keep);
         assert_eq!(p.decide(true), Action::Keep);
         assert!(!p.should_check(Duration::from_secs(60), Duration::from_secs(60)));
+        assert!(!p.retry_due(Duration::from_secs(3600)));
     }
 
     #[test]

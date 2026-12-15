@@ -21,7 +21,7 @@ use crate::vdisplay_policy::{self, Action, Policy, Target, VirtualDisplayMode, D
 use hyperspace_proto::log;
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -94,19 +94,25 @@ enum VddError {
     Refused(String),
     /// The session ended meanwhile.
     Stopped,
+    /// When a session starts: the display was added, but the lock screen or
+    /// a UAC prompt keeps it from being captured.
+    SecureDesktop(String),
 }
 
 impl VddError {
-    /// The one line a session logs when it carries on without a virtual display.
+    /// The one line a session logs about it.
     fn line(&self) -> String {
         match self {
             VddError::NotFound => format!(
-                "no monitor is connected and the {DRIVER_NAME} is not installed: streaming with the monitor off needs it; carrying on as before"
+                "no monitor is connected and the {DRIVER_NAME} is not installed: streaming with the monitor off needs it; carrying on without it and trying again now and then"
             ),
             VddError::Refused(why) => format!(
-                "no monitor is connected and the {DRIVER_NAME} gave no virtual display ({why}): streaming with the monitor off needs it; carrying on as before"
+                "no monitor is connected and the {DRIVER_NAME} gave no virtual display ({why}): streaming with the monitor off needs it; carrying on without it and trying again now and then"
             ),
             VddError::Stopped => "the session ended".into(),
+            VddError::SecureDesktop(name) => format!(
+                "the session cannot start: no monitor is connected and the PC shows the lock screen or a UAC prompt, which Windows lets nothing capture (virtual display {name}, removed again)"
+            ),
         }
     }
 }
@@ -529,43 +535,89 @@ impl VirtualDisplay {
         Ok(vd)
     }
 
-    /// Once this display is gone, give the displays that were there before
-    /// it their mode again: Windows brings a ghost back at 1024x768. For this
-    /// session only, like `set_mode`; nothing is done once a monitor is
-    /// connected again.
-    fn put_back(&self) {
-        // A monitor that came back brings its own mode: do not wait for the
-        // displays saved before, which may never come back under their name.
-        if self.previous.is_empty() || monitor_present() {
-            return;
+}
+
+/// Mode restores (`put_back`) still under way on their own thread.
+static RESTORING: AtomicUsize = AtomicUsize::new(0);
+
+/// How long an add, or the end of the process, waits for those restores:
+/// RESTORE_WAIT and the mode changes themselves.
+const RESTORES_WAIT: Duration = Duration::from_secs(8);
+
+/// Once the virtual display `name` is gone, give the displays that were
+/// there before it their mode again (`previous`): Windows brings a ghost back
+/// at 1024x768. For this session only, like `set_mode`; nothing is done once
+/// a monitor is connected again.
+fn put_back(name: &str, previous: &[(String, (u32, u32, u32))]) {
+    // A monitor that came back brings its own mode: do not wait for the
+    // displays saved before, which may never come back under their name.
+    if previous.is_empty() || monitor_present() {
+        return;
+    }
+    let deadline = Instant::now() + RESTORE_WAIT;
+    let names = loop {
+        let names = attached_names();
+        let gone = name.is_empty() || !has_name(&names, name);
+        if (gone && previous.iter().all(|(p, _)| has_name(&names, p))) || Instant::now() >= deadline {
+            break names;
         }
-        let deadline = Instant::now() + RESTORE_WAIT;
-        let names = loop {
-            let names = attached_names();
-            let gone = self.name.is_empty() || !has_name(&names, &self.name);
-            if (gone && self.previous.iter().all(|(p, _)| has_name(&names, p))) || Instant::now() >= deadline {
-                break names;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        let now: Vec<_> = self
-            .previous
-            .iter()
-            .filter(|(p, _)| has_name(&names, p))
-            .filter_map(|(p, _)| current_mode(p).map(|m| (p.clone(), m)))
-            .collect();
-        for (name, mode) in vdisplay_policy::restore_plan(&self.previous, &now, monitor_present()) {
-            let was = now.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(_, m)| *m).unwrap_or_default();
-            match set_mode(&name, mode) {
-                Ok(()) => log!(
-                    "{name} put back to {} (Windows brought it back at {})",
-                    show_mode(current_mode(&name).unwrap_or(mode)),
-                    show_mode(was)
-                ),
-                Err(e) => log!("{name} stays at {}: cannot put back {} ({e})", show_mode(was), show_mode(mode)),
-            }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let now: Vec<_> = previous
+        .iter()
+        .filter(|(p, _)| has_name(&names, p))
+        .filter_map(|(p, _)| current_mode(p).map(|m| (p.clone(), m)))
+        .collect();
+    for (name, mode) in vdisplay_policy::restore_plan(previous, &now, monitor_present()) {
+        let was = now.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(_, m)| *m).unwrap_or_default();
+        match set_mode(&name, mode) {
+            Ok(()) => log!(
+                "{name} put back to {} (Windows brought it back at {})",
+                show_mode(current_mode(&name).unwrap_or(mode)),
+                show_mode(was)
+            ),
+            Err(e) => log!("{name} stays at {}: cannot put back {} ({e})", show_mode(was), show_mode(mode)),
         }
     }
+}
+
+/// Counts one restore in RESTORING for as long as it lives, panics included.
+struct Restoring;
+
+impl Restoring {
+    fn start() -> Restoring {
+        RESTORING.fetch_add(1, Ordering::SeqCst);
+        Restoring
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        RESTORING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits, at most `limit`, until no restore is under way. True if none is.
+fn restores_done(stop: Option<&AtomicBool>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while RESTORING.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= deadline || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Called before the process ends: a mode restore still under way gets the
+/// time to finish.
+pub fn finish_restores() {
+    finish_restores_within(RESTORES_WAIT);
+}
+
+/// The same, within `limit` (closing the console leaves only seconds).
+pub fn finish_restores_within(limit: Duration) {
+    restores_done(None, limit);
 }
 
 impl Drop for VirtualDisplay {
@@ -577,13 +629,30 @@ impl Drop for VirtualDisplay {
         if let Some(t) = self.pinger.take() {
             let _ = t.join();
         }
-        let name = if self.name.is_empty() { format!("#{}", self.index) } else { self.name.clone() };
+        let shown = if self.name.is_empty() { format!("#{}", self.index) } else { self.name.clone() };
         if removed {
-            log!("virtual display removed: {name}");
+            log!("virtual display removed: {shown}");
         } else {
-            log!("virtual display removed: {name} (by stopping its keep-alive)");
+            log!("virtual display removed: {shown} (by stopping its keep-alive)");
         }
-        self.put_back();
+        if self.previous.is_empty() {
+            return;
+        }
+        // Windows takes a few seconds to bring the ghost back: the restore
+        // waits for it on its own thread, so the end of a session, or an add
+        // that failed, does not. The next add waits for it (see `add`).
+        let name = std::mem::take(&mut self.name);
+        let previous = std::mem::take(&mut self.previous);
+        let count = Restoring::start();
+        let (name2, previous2) = (name.clone(), previous.clone());
+        let spawned = std::thread::Builder::new().name("vdd-restore".into()).spawn(move || {
+            let _count = count;
+            put_back(&name2, &previous2);
+        });
+        if spawned.is_err() {
+            // The counted restore never ran; its count went with the closure.
+            put_back(&name, &previous);
+        }
     }
 }
 
@@ -594,7 +663,12 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
     // A display removed a moment ago (the session before, on a quick
     // reconnect, or a host that was killed) can still be on the desktop. The
     // new one may take its \\.\DISPLAYn name, and a name seen before is not
-    // taken for the new display: wait for the old one to leave first.
+    // taken for the new display: wait for the old one to leave first. The
+    // ghost it stood in for may still be getting its mode back: wait for
+    // that too, or its 1024x768 would be saved as the mode to put back.
+    if !restores_done(Some(stop), RESTORES_WAIT) && stop.load(Ordering::Relaxed) {
+        return Err(VddError::Stopped);
+    }
     let deadline = Instant::now() + DETACH_WAIT;
     let before = loop {
         let names = our_active_sources().unwrap_or_default();
@@ -659,15 +733,23 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
         }
     }
 
-    // The lock screen or a UAC prompt refuses the capture until it is gone:
-    // keep the display and wait for as long as it takes. Anything else gets
-    // a few seconds.
+    // The lock screen or a UAC prompt refuses the capture until it is gone.
+    // During a session: keep the display and wait for as long as it takes.
+    // When a session starts, the client is waiting for its first picture:
+    // a few seconds, as for anything else, then a clear end (the display is
+    // removed when `vd` drops).
     let mut deadline = Instant::now() + Duration::from_secs(3);
     let mut secure = false;
     let cap = loop {
         match Capture::by_name(&vd.name) {
             Ok(c) => break c,
             Err(_) if stopped() => return Err(VddError::Stopped),
+            Err(e) if e.ends_with(SECURE_DESKTOP) && size.is_none() => {
+                if Instant::now() >= deadline {
+                    return Err(VddError::SecureDesktop(vd.name.clone()));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(e) if e.ends_with(SECURE_DESKTOP) => {
                 if !secure {
                     secure = true;
@@ -692,19 +774,33 @@ pub struct Displays {
     vd: Option<VirtualDisplay>,
     last_check: Instant,
     pending: Action,
+    /// When the last add failed: the next try waits `retry_after` from then.
+    failed_at: Instant,
+    /// The last failure logged: the same one again, on a later try, is not.
+    said: String,
 }
 
 impl Displays {
     pub fn new(mode: VirtualDisplayMode) -> Displays {
-        Displays { policy: Policy::new(mode), vd: None, last_check: Instant::now(), pending: Action::Keep }
+        Displays {
+            policy: Policy::new(mode),
+            vd: None,
+            last_check: Instant::now(),
+            pending: Action::Keep,
+            failed_at: Instant::now(),
+            said: String::new(),
+        }
     }
 
     /// The display to capture when a session starts. `--display` does not
     /// apply while a virtual display stands in.
     pub fn open(&mut self, cfg: &Config, stop: &AtomicBool) -> Result<Capture, String> {
         if self.policy.decide(false) == Action::Add && !monitor_present() {
-            if let Some(cap) = self.try_add(stop, None) {
-                return Ok(cap);
+            match self.try_add(stop, None) {
+                Ok(cap) => return Ok(cap),
+                // The session ends with INIT_FAILED, this line in the log.
+                Err(e @ VddError::SecureDesktop(_)) => return Err(e.line()),
+                Err(_) => {}
             }
         }
         Capture::new(cfg.display)
@@ -715,25 +811,35 @@ impl Displays {
         self.policy.active()
     }
 
-    fn try_add(&mut self, stop: &AtomicBool, size: Option<(u32, u32)>) -> Option<Capture> {
+    fn try_add(&mut self, stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<Capture, VddError> {
         match add(stop, size) {
             Ok((vd, cap)) => {
                 self.vd = Some(vd);
                 self.policy.added();
-                Some(cap)
+                self.said.clear();
+                Ok(cap)
             }
-            Err(VddError::Stopped) => None,
-            Err(e) => {
+            Err(e @ (VddError::NotFound | VddError::Refused(_))) => {
                 self.policy.add_failed();
-                log!("{}", e.line());
-                None
+                self.failed_at = Instant::now();
+                let line = e.line();
+                if line != self.said {
+                    log!("{line}");
+                    self.said = line;
+                }
+                Err(e)
             }
+            Err(e) => Err(e),
         }
     }
 
     /// Called by the frame loop on every turn; cheap unless a check is due.
     /// True: the display to capture changes, call `switch`.
     pub fn poll(&mut self, since_image: Duration) -> bool {
+        // After an add that failed, the picture of what Windows keeps of the
+        // monitor is still: once the wait is over, the checks below lead to
+        // another try.
+        self.policy.retry_due(self.failed_at.elapsed());
         let since_check = self.last_check.elapsed();
         if !self.policy.should_check(since_image, since_check) {
             return false;
@@ -753,7 +859,7 @@ impl Displays {
                 drop(vd);
             }
             self.policy.removed();
-            self.policy.add_failed();
+            self.policy.declined();
             self.pending = Action::Keep;
             return true;
         }
@@ -774,7 +880,7 @@ impl Displays {
         drop(old);
         match std::mem::replace(&mut self.pending, Action::Keep) {
             Action::Add => {
-                if let Some(cap) = self.try_add(stop, Some(size)) {
+                if let Ok(cap) = self.try_add(stop, Some(size)) {
                     return Some(cap);
                 }
             }
@@ -797,12 +903,22 @@ impl Displays {
         // Back on the monitor's display, or on what Windows keeps of it when
         // no virtual display could be added: wait for it as long as it takes,
         // as the session did before virtual displays (the monitor comes back
-        // some day, or the session is stopped).
+        // some day, or the session is stopped). Meanwhile, while no monitor
+        // is connected, a virtual display is tried again now and then
+        // (`retry_after`): whichever comes first is captured.
         let started = Instant::now();
         let mut said = false;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
+            }
+            if self.policy.retry_due(self.failed_at.elapsed()) && !monitor_present() {
+                if let Ok(cap) = self.try_add(stop, Some(size)) {
+                    return Some(cap);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
             }
             match Capture::new(cfg.display) {
                 Ok(cap) => return Some(cap),
