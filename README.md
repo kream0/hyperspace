@@ -361,6 +361,38 @@ same port: there is nothing to set up.
 - **Through a relay,** copies are carried like the rest of the session,
   encrypted end to end; the relay needs no update.
 
+## With the monitor off
+
+With every monitor of the PC turned off or unplugged, Windows hands the host
+no new pictures and the Mac would show a black screen. The host then streams a
+virtual display instead, through the Parsec Virtual Display Driver. The driver
+is not part of hyperspace: install it separately (the host talks to it as
+described by [parsec-vdd](https://github.com/nomi-san/parsec-vdd)).
+`hyperspace-host --list` says whether a monitor is connected and whether the
+driver answers.
+
+- **A session that starts with no monitor connected** adds one virtual
+  display, 1920x1080 at 60 Hz (or the size of the screen Windows kept from
+  the last monitor, when that is larger), and streams it; the GPU's hardware
+  encoder works on it as on a monitor (seen on a test PC with an NVIDIA card).
+  While it is there, Windows puts the whole desktop on it and `--display`
+  does not apply.
+- **With a monitor on,** nothing changes. The host only looks for the
+  monitor when the picture has been still for 2 seconds.
+- **If the monitor goes off during a session,** the host switches to a
+  virtual display of the same size as the picture so far. **When a monitor is
+  connected again,** it removes the virtual display and streams the monitor
+  (from the code and tests; not yet tried on a PC).
+- **The virtual display is removed** when the session ends. If the host stops
+  without warning, the driver removes it about 2 seconds later (seen on a
+  test PC).
+- Without the driver, or if it refuses, the host logs one line and streams as
+  before. `--virtual-display off` turns all of this off.
+- After a virtual display leaves with the monitor still off, Windows may give
+  the screen it kept a smaller size (1024x768 on a test PC). The next session
+  still gets a 1920x1080 virtual display; a monitor turned on again is
+  expected to come back at its own size (not yet checked).
+
 ## Security
 
 Only a paired client can connect, and everything is encrypted.
@@ -416,6 +448,7 @@ hyperspace-client [HOST[:PORT]] [--fps N] [--bitrate MBIT] [--codec h264|hevc]
 hyperspace-host [--port N] [--bind ADDR:PORT] [--display N] [--codec h264|hevc]
                 [--encoder auto|hw|sw] [--bitrate MBIT] [--max-fps N]
                 [--view-only] [--no-clipboard] [--once]
+                [--virtual-display auto|off]
                 [--public-host NAME] [--no-upnp] [--no-dht] [--new-key]
                 [--relay URL|off] [--relay-id] [--relay-check URL]
                 [--list] [--self-test]
@@ -440,6 +473,9 @@ hyperspace-relay --allow FILE [--listen ADDR:PORT] [--max-rooms N]
 - `--no-clipboard`, on the host or the client, turns clipboard sharing off;
   `--view-only` makes the host ignore the remote mouse and keyboard and
   share no clipboard either.
+- `--virtual-display off` stops the host from adding a virtual display when
+  no monitor is connected (default `auto`, see
+  [With the monitor off](#with-the-monitor-off)).
 - `--relay URL` (`wss://...`) is remembered on both ends until `--relay off`;
   on the client it is used when the host's addresses do not answer.
   `--relay-check URL` checks that a relay can be reached, then exits.
@@ -493,6 +529,9 @@ side. The pipeline only runs while a client is connected.
 - No audio, file transfer or multi-monitor switching (`--display N` picks
   which monitor to stream). The clipboard carries text and images only (see
   [Copy and paste](#copy-and-paste)).
+- With every monitor of the PC off, the picture needs the Parsec Virtual
+  Display Driver, installed separately; without it the Mac shows a black
+  screen (see [With the monitor off](#with-the-monitor-off)).
 - On the PC, only a paste typed on the keyboard (`Ctrl+V`, `Shift+Insert` or
   `Win+V`, recognised by key position) waits for a copy still on its way from
   the Mac: a paste from a menu or a right-click does not, and neither does
@@ -553,7 +592,7 @@ side. The pipeline only runs while a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.5.0 should connect to each other, but this has not
+  versions 0.3.0 to 0.5.1 should connect to each other, but this has not
   been tried with older binaries, apart from a 0.5.0 test client with the
   published 0.4.0 host in an automated test. Updating both brings every
   fix; the notice of refused mouse and keyboard needs both at 0.3.2 or
