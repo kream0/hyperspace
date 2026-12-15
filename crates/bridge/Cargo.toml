@@ -2,6 +2,7 @@
 name = "hyperspace-bridge"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Carries a host's or a client's UDP datagrams through a hyperspace relay"
 
 [dependencies]

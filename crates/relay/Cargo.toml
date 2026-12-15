@@ -2,6 +2,7 @@
 name = "hyperspace-relay"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Relay for hyperspace hosts and clients that cannot reach each other over UDP"
 
 [lib]

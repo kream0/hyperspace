@@ -5,6 +5,8 @@ members = ["crates/proto", "crates/host", "crates/client", "crates/relay", "crat
 [workspace.package]
 version = "0.5.1"
 edition = "2021"
+# slice::as_chunks (host, PnP hardware ids).
+rust-version = "1.88"
 
 [profile.release]
 opt-level = 3

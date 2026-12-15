@@ -2,6 +2,7 @@
 name = "hyperspace-client"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "hyperspace client: displays the remote desktop and forwards input"
 
 [[bin]]

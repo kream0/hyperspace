@@ -2,6 +2,7 @@
 name = "hyperspace-host"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "hyperspace host: captures and streams the desktop, injects remote input"
 
 [[bin]]
