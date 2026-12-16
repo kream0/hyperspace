@@ -50,8 +50,12 @@ pub const CLOSE_AFTER_END: Duration = Duration::from_millis(300);
 /// however the burst ended.
 pub const RESTORE_AFTER: Duration = Duration::from_secs(3);
 /// A playback that has not started this long after it was asked is given
-/// up for its burst.
+/// up, and asked again [`REOPEN_AFTER`] later while its burst lasts.
 const OPEN_LIMIT: Duration = Duration::from_secs(2);
+/// A playback lost while its burst lasts (it could not open, or stopped by
+/// itself) opens again this long after: the client keeps one burst open as
+/// long as its switch is on.
+const REOPEN_AFTER: Duration = Duration::from_secs(1);
 /// The system not answering a switch or a put-back for this long is said,
 /// once.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
@@ -706,6 +710,10 @@ struct Burst {
     at_start: JitterCounts,
     /// Its LAST packet came.
     got_last: bool,
+    /// Its playback was lost and has not played since (why is said once).
+    lost: bool,
+    /// When a lost playback opens again.
+    reopen_at: Option<Instant>,
 }
 
 /// What the device was asked about the recording default, not answered
@@ -798,16 +806,34 @@ impl MicSession {
         self.bursts += 1;
         self.close_at = None;
         lines.push(format!("mic: burst {} started", self.bursts));
+        self.burst =
+            Some(Burst { n: self.bursts, started: now, at_start, got_last: false, lost: false, reopen_at: None });
         if self.stream.is_none() {
-            let stop = Arc::new(AtomicBool::new(false));
-            match self.device.open(self.play.clone(), stop.clone()) {
-                Ok((thread, answer)) => {
-                    self.stream = Some(Stream { stop, thread, opening: Some((answer, now)) });
-                }
-                Err(why) => lines.push(format!("mic: burst {}: cannot play it: {why}", self.bursts)),
-            }
+            self.open_playback(now, lines);
         }
-        self.burst = Some(Burst { n: self.bursts, started: now, at_start, got_last: false });
+    }
+
+    fn open_playback(&mut self, now: Instant, lines: &mut Vec<String>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        match self.device.open(self.play.clone(), stop.clone()) {
+            Ok((thread, answer)) => self.stream = Some(Stream { stop, thread, opening: Some((answer, now)) }),
+            Err(why) => self.lost(now, Some(why), lines),
+        }
+    }
+
+    /// The playback could not open, or is gone: it opens again
+    /// [`REOPEN_AFTER`] later while the burst lasts. Why is said once until
+    /// it plays again (None: the device said it).
+    fn lost(&mut self, now: Instant, why: Option<String>, lines: &mut Vec<String>) {
+        self.close();
+        let said = self.burst.as_ref().is_some_and(|b| b.lost);
+        if let (Some(why), false) = (why, said) {
+            lines.push(format!("mic: burst {}: cannot play it: {why}", self.bursts));
+        }
+        if let Some(b) = self.burst.as_mut() {
+            b.lost = true;
+            b.reopen_at = Some(now + REOPEN_AFTER);
+        }
     }
 
     /// The line that ends the open burst, if one is.
@@ -856,13 +882,21 @@ impl MicSession {
             }
         }
         // A playback that stopped by itself: its device failed (and said
-        // why). The next burst opens it again.
+        // why). It opens again below while the burst lasts.
         if self.stream.as_ref().is_some_and(|s| s.opening.is_none() && s.thread.is_finished()) {
-            self.close();
+            self.lost(now, None, &mut lines);
         }
         if self.burst.is_some() && self.last_packet.is_some_and(|t| now.duration_since(t) >= BURST_TIMEOUT) {
             self.cut(now, " cut short (no packet for 1 s)", &mut lines);
             self.close();
+        }
+        // A burst still open here had a packet within the last second, and
+        // lasts as long as the client's switch is on: a playback lost in it
+        // opens again, at most once a second.
+        let reopen = self.stream.is_none()
+            && self.burst.as_ref().is_some_and(|b| b.reopen_at.is_some_and(|t| now >= t));
+        if reopen {
+            self.open_playback(now, &mut lines);
         }
         if self.burst.is_none() && self.close_at.is_some_and(|t| now >= t) {
             self.close();
@@ -883,12 +917,19 @@ impl MicSession {
             Asked::Waiting => return,
         };
         stream.opening = None;
-        if let Err(why) = opened {
-            self.close();
-            lines.push(format!("mic: burst {}: cannot play it: {why}", self.bursts));
-            if self.burst.as_ref().is_some_and(|b| b.got_last) {
-                // Its end came already and nothing will play it.
-                self.cut(now, " unplayed", lines);
+        match opened {
+            Err(why) => {
+                self.lost(now, Some(why), lines);
+                if self.burst.as_ref().is_some_and(|b| b.got_last) {
+                    // Its end came already and nothing will play it.
+                    self.cut(now, " unplayed", lines);
+                }
+            }
+            Ok(()) => {
+                if let Some(b) = self.burst.as_mut().filter(|b| b.lost) {
+                    b.lost = false;
+                    lines.push(format!("mic: burst {}: plays again", b.n));
+                }
             }
         }
     }
@@ -1129,6 +1170,10 @@ mod tests {
         switched: bool,
         stops: Vec<Arc<AtomicBool>>,
         opening: Option<Reply<Result<(), String>>>,
+        /// Refuse this many opens first, as a device not there yet does.
+        fail_opens: u32,
+        /// The playbacks end by themselves, as when the device goes away.
+        gone: Arc<AtomicBool>,
     }
 
     type W = Arc<Mutex<World>>;
@@ -1178,12 +1223,17 @@ mod tests {
         ) -> Result<(JoinHandle<()>, Answer<Result<(), String>>), String> {
             let mut w = world(&self.w);
             w.calls.push("open");
+            if w.fail_opens > 0 {
+                w.fail_opens -= 1;
+                return Err("no such device".into());
+            }
             if self.open == Open::Fails {
                 return Err("no such device".into());
             }
             w.stops.push(stop.clone());
+            let gone = w.gone.clone();
             let thread = std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !gone.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             });
@@ -1722,6 +1772,85 @@ mod tests {
     }
 
     #[test]
+    fn a_playback_that_cannot_open_opens_again_once_a_second_while_its_burst_lasts() {
+        let (mut s, w) = session(Switch::Works, Open::Plays);
+        world(&w).fail_opens = 2;
+        let t = Instant::now();
+        assert_eq!(
+            send(&mut s, 0, 480, false, t),
+            ["mic: burst 1 started", "mic: burst 1: cannot play it: no such device"]
+        );
+        // The client keeps the burst open: packets go on.
+        for (i, ms) in [400, 800].into_iter().enumerate() {
+            assert!(send(&mut s, 480 * (i as u32 + 1), 480, false, after(t, ms)).is_empty());
+            assert!(s.tick(after(t, ms)).is_empty());
+        }
+        assert!(s.tick(after(t, 999)).is_empty());
+        assert_eq!(calls(&w), ["open"]);
+        // Tried again a second later; failing again is not said again.
+        assert!(s.tick(after(t, 1000)).is_empty());
+        assert_eq!(calls(&w), ["open", "open"]);
+        for (i, ms) in [1200, 1600].into_iter().enumerate() {
+            assert!(send(&mut s, 480 * (i as u32 + 3), 480, false, after(t, ms)).is_empty());
+            assert!(s.tick(after(t, ms)).is_empty());
+        }
+        assert!(s.tick(after(t, 1999)).is_empty());
+        assert_eq!(calls(&w), ["open", "open"]);
+        assert!(s.tick(after(t, 2000)).is_empty());
+        // It plays: said, and the default switches.
+        assert_eq!(s.tick(after(t, 2010)), ["mic: burst 1: plays again", SWITCHED]);
+        assert_eq!(calls(&w), ["open", "open", "open", "switch"]);
+        assert!(send(&mut s, 480 * 5, 480, true, after(t, 2020)).is_empty());
+        play_out(&s);
+        let lines = s.tick(after(t, 2030));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("mic: burst 1 ended after 2.0s: 6 packets, 0 late"), "{lines:?}");
+        assert!(s.tick(after(t, 2400)).is_empty());
+        assert_eq!(stops(&w), [true]);
+        assert!(s.tick(after(t, 5019)).is_empty());
+        assert_eq!(s.tick(after(t, 5020)), [PUT_BACK]);
+        assert_eq!(calls(&w), ["open", "open", "open", "switch", "restore"]);
+    }
+
+    /// Wait for the playback thread to end by itself.
+    fn wait_ended(s: &MicSession) {
+        let since = Instant::now();
+        while !s.stream.as_ref().unwrap().thread.is_finished() {
+            assert!(since.elapsed() < Duration::from_secs(5), "the playback thread did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_playback_that_stops_by_itself_opens_again_a_second_later_while_its_burst_lasts() {
+        let (mut s, w) = session(Switch::Works, Open::Plays);
+        let t = Instant::now();
+        send(&mut s, 0, 480, false, t);
+        assert_eq!(s.tick(t), [SWITCHED]);
+        // The device goes away (it says why itself).
+        let gone = world(&w).gone.clone();
+        gone.store(true, Ordering::Relaxed);
+        wait_ended(&s);
+        gone.store(false, Ordering::Relaxed);
+        assert!(send(&mut s, 480, 480, false, after(t, 100)).is_empty());
+        assert!(s.tick(after(t, 100)).is_empty());
+        assert!(s.stream.is_none());
+        assert!(send(&mut s, 960, 480, false, after(t, 600)).is_empty());
+        assert!(s.tick(after(t, 1099)).is_empty());
+        assert_eq!(calls(&w), ["open", "switch"]);
+        assert!(s.tick(after(t, 1100)).is_empty());
+        // Still switched: the default is not asked again.
+        assert_eq!(s.tick(after(t, 1110)), ["mic: burst 1: plays again"]);
+        assert_eq!(calls(&w), ["open", "switch", "open"]);
+        assert_eq!(stops(&w), [true, false]);
+        let (lines, _) = s.end(after(t, 1200));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("mic: burst 1 ended with the session after 1.2s: 3 packets"), "{lines:?}");
+        assert_eq!(lines[1], PUT_BACK);
+        assert_eq!(stops(&w), [true, true]);
+    }
+
+    #[test]
     fn packets_wait_in_the_jitter_while_the_playback_opens_and_the_switch_waits_for_it() {
         let (mut s, w) = session(Switch::Works, Open::Held);
         let t = Instant::now();
@@ -1761,6 +1890,29 @@ mod tests {
         );
         assert!(s.tick(after(t, 9000)).is_empty());
         assert_eq!(calls(&w), ["open"]);
+    }
+
+    #[test]
+    fn a_playback_given_up_is_asked_again_a_second_later_while_its_burst_lasts() {
+        let (mut s, w) = session(Switch::Works, Open::Held);
+        let t = Instant::now();
+        for i in 0..5 {
+            send(&mut s, i * 480, 480, false, after(t, 500 * u64::from(i)));
+            let lines = s.tick(after(t, 500 * u64::from(i)));
+            if i == 4 {
+                assert_eq!(lines, ["mic: burst 1: cannot play it: the playback did not open within 2 s"]);
+            } else {
+                assert!(lines.is_empty(), "{lines:?}");
+            }
+        }
+        send(&mut s, 5 * 480, 480, false, after(t, 2500));
+        assert!(s.tick(after(t, 2999)).is_empty());
+        assert_eq!(calls(&w), ["open"]);
+        assert!(s.tick(after(t, 3000)).is_empty());
+        assert_eq!(calls(&w), ["open", "open"]);
+        world(&w).opening.take().unwrap().give(Ok(())).unwrap();
+        assert_eq!(s.tick(after(t, 3010)), ["mic: burst 1: plays again", SWITCHED]);
+        assert_eq!(stops(&w), [true, false]);
     }
 
     #[test]
