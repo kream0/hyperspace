@@ -7,8 +7,12 @@
 //! over it makes it opaque, a click opens the settings. While the pointer is
 //! over the menu, the mouse and keyboard stay off the PC. A click or a key
 //! elsewhere hides it, and control goes on.
+//!
+//! The microphone row is the one setting never saved: it is off at every
+//! start, and only the app switches it on (see `crate::mic`).
 
 use crate::keymap::Mode;
+use crate::mic::LEVEL_STEPS;
 use crate::session::Stats;
 use crate::settings::{mbit_text, Key, Pinned, Prefs, Shortcut};
 use hyperspace_proto::{wire, Codec};
@@ -27,12 +31,17 @@ const PANEL_W: f64 = 320.0;
 const HEADER_H: f64 = 28.0;
 const STATS_H: f64 = 20.0;
 const ROW_H: f64 = 26.0;
-const HINT_H: f64 = 44.0;
+/// Three lines of help.
+const HINT_H: f64 = 52.0;
 const PAD: f64 = 12.0;
 const CLOSE_W: f64 = 32.0;
 /// The value column of a row, and its arrows at each end.
 const VALUE_W: f64 = 140.0;
 const ARROW_W: f64 = 26.0;
+/// The microphone's level bar, left in its value column: one segment per step.
+const LEVEL_SEG_W: f64 = 5.0;
+const LEVEL_GAP: f64 = 2.0;
+const LEVEL_H: f64 = 8.0;
 /// How opaque the menu is while the pointer is not over it.
 const PILL_ALPHA: f64 = 0.4;
 const PANEL_ALPHA: f64 = 0.9;
@@ -143,6 +152,7 @@ fn position(view: (f64, f64), size: (f64, f64), corner: (f64, f64), was: (f32, f
 /// The rows of the settings panel, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
+    Microphone,
     Bitrate,
     Fps,
     Codec,
@@ -154,7 +164,8 @@ pub enum Row {
     Disconnect,
 }
 
-pub const ROWS: [Row; 9] = [
+pub const ROWS: [Row; 10] = [
+    Row::Microphone,
     Row::Bitrate,
     Row::Fps,
     Row::Codec,
@@ -175,9 +186,11 @@ fn codecs() -> [u8; 3] {
 }
 
 impl Row {
-    /// The setting the row changes; None for Disconnect.
+    /// The saved setting the row changes; None for the microphone and
+    /// Disconnect.
     pub fn key(self) -> Option<Key> {
         Some(match self {
+            Row::Microphone => return None,
             Row::Bitrate => Key::Bitrate,
             Row::Fps => Key::Fps,
             Row::Codec => Key::Codec,
@@ -192,6 +205,7 @@ impl Row {
 
     fn label(self) -> &'static str {
         match self {
+            Row::Microphone => "Microphone",
             Row::Bitrate => "Video bitrate",
             Row::Fps => "Frame rate",
             Row::Codec => "Codec",
@@ -206,6 +220,7 @@ impl Row {
 
     fn help(self) -> &'static str {
         match self {
+            Row::Microphone => "Sends this Mac's microphone to the PC while on. Off at every start.",
             Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by a quick reconnect.",
             Row::Fps => "Display follows this screen's refresh rate. Applies by a quick reconnect.",
             Row::Codec => "Auto takes the best one the PC offers. Applies by a quick reconnect.",
@@ -264,6 +279,32 @@ pub enum Shown {
     Open,
 }
 
+/// Why the microphone is not going to the PC, shown under the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicNote {
+    /// macOS is asking whether the microphone may be used.
+    Asking,
+    /// macOS said no, now or before.
+    Refused,
+    /// The session's host did not take it.
+    NotTaken,
+    /// The Mac's microphone could not start.
+    Failed,
+}
+
+impl MicNote {
+    fn text(self) -> &'static str {
+        match self {
+            MicNote::Asking => "Answer the macOS dialog to let the microphone be used.",
+            MicNote::Refused => {
+                "macOS refused microphone access: allow your terminal in System Settings > Privacy & Security > Microphone."
+            }
+            MicNote::NotTaken => "This PC has no virtual microphone, or its host runs with --mic off.",
+            MicNote::Failed => "This Mac's microphone could not start.",
+        }
+    }
+}
+
 /// What the app does after an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -273,6 +314,8 @@ pub enum Action {
     Changed(Key),
     /// The menu was moved: save where it is.
     Moved,
+    /// The microphone was switched on or off.
+    Mic(bool),
     Disconnect,
 }
 
@@ -335,6 +378,13 @@ pub struct Menu {
     fixed_bitrate: bool,
     stats: String,
     dropped: Option<u64>,
+    /// The microphone switch: on while the microphone goes to the PC, or is
+    /// on its way there.
+    mic: bool,
+    mic_note: Option<MicNote>,
+    /// The microphone's level, in steps up to [`LEVEL_STEPS`], while it is
+    /// captured.
+    mic_level: Option<u8>,
     actions: Vec<Action>,
 }
 
@@ -356,6 +406,9 @@ impl Menu {
             fixed_bitrate: false,
             stats: String::new(),
             dropped: None,
+            mic: false,
+            mic_note: None,
+            mic_level: None,
             actions: Vec::new(),
         }
     }
@@ -375,8 +428,27 @@ impl Menu {
         self.prefs.title_stats = on;
     }
 
-    pub fn shown(&self) -> Shown {
+    #[cfg(test)]
+    fn shown(&self) -> Shown {
         self.shown
+    }
+
+    /// The microphone switch as the app sets it: off when it could not go.
+    pub fn set_mic(&mut self, on: bool) {
+        self.mic = on;
+        if !on {
+            self.mic_level = None;
+        }
+    }
+
+    /// Why the microphone is not going, or None once it goes.
+    pub fn set_mic_note(&mut self, note: Option<MicNote>) {
+        self.mic_note = note;
+    }
+
+    /// The microphone's level while it is captured, or None.
+    pub fn set_mic_level(&mut self, level: Option<u8>) {
+        self.mic_level = level.map(|l| l.min(LEVEL_STEPS));
     }
 
     /// The mouse is the menu's: nothing of it goes to the PC.
@@ -664,7 +736,16 @@ impl Menu {
             return;
         }
         let Some(key) = row.key() else {
-            self.actions.push(Action::Disconnect);
+            if row == Row::Microphone {
+                self.mic = !self.mic;
+                self.mic_note = None;
+                if !self.mic {
+                    self.mic_level = None;
+                }
+                self.actions.push(Action::Mic(self.mic));
+            } else {
+                self.actions.push(Action::Disconnect);
+            }
             return;
         };
         let p = &mut self.prefs;
@@ -677,7 +758,7 @@ impl Menu {
             Row::Fullscreen => p.fullscreen = !p.fullscreen,
             Row::TitleStats => p.title_stats = !p.title_stats,
             Row::Shortcut => p.shortcut = cycle(&[Shortcut::DoubleEscape, Shortcut::Off], p.shortcut, forward),
-            Row::Disconnect => {}
+            Row::Microphone | Row::Disconnect => {}
         }
         self.actions.push(Action::Changed(key));
     }
@@ -686,6 +767,7 @@ impl Menu {
     fn value(&self, row: Row) -> String {
         let p = &self.prefs;
         match row {
+            Row::Microphone => on_off(self.mic).into(),
             Row::Bitrate if p.bitrate_kbps == 0 => "Auto".into(),
             Row::Bitrate => format!("{} Mbit/s", mbit_text(p.bitrate_kbps)),
             Row::Fps if p.fps == 0 => "Display".into(),
@@ -715,6 +797,9 @@ impl Menu {
         };
         if let Some(why) = self.lock(row) {
             return why;
+        }
+        if let Some(note) = self.mic_note.filter(|_| row == Row::Microphone) {
+            return note.text().into();
         }
         match self.pinned.by(Key::Fullscreen) {
             Some(option) if row == Row::Fullscreen => format!("Set by {option} for this run: changes here are not saved."),
@@ -766,6 +851,9 @@ impl Menu {
                 }
                 items.push(text(value, self.value(row), 13.0, color, Align::Center));
             } else if row != Row::Disconnect {
+                if let Some(level) = self.mic_level.filter(|_| row == Row::Microphone) {
+                    items.extend(level_bar(value, level));
+                }
                 let on = self.value(row) == "On";
                 let color = if locked || !on { DIM } else { ON };
                 items.push(text(Rect { w: VALUE_W - ARROW_W, ..value }, self.value(row), 13.0, color, Align::Right));
@@ -777,6 +865,16 @@ impl Menu {
         items.push(Item::Text { rect: hint, text: self.hint(), size: 11.0, color: DIM, align: Align::Left, wrap: true });
         Scene { items, opacity: if self.holds_pointer() { 1.0 } else { PANEL_ALPHA } }
     }
+}
+
+/// The microphone's level as a row of segments at the left of a value
+/// column, lit up to `level`.
+fn level_bar(value: Rect, level: u8) -> impl Iterator<Item = Item> {
+    (0..LEVEL_STEPS).map(move |i| {
+        let x = value.x + f64::from(i) * (LEVEL_SEG_W + LEVEL_GAP);
+        let rect = Rect { x, y: value.y + (value.h - LEVEL_H) / 2.0, w: LEVEL_SEG_W, h: LEVEL_H };
+        Item::Fill { rect, color: if i < level { ON } else { LINE }, radius: 1.0 }
+    })
 }
 
 #[cfg(test)]
@@ -956,6 +1054,8 @@ mod tests {
         assert_eq!(m.take_actions(), [Action::Release]);
         assert_eq!(m.selected, Some(0));
         // Right on the bitrate: the next choice.
+        assert!(!m.key_down(MenuKey::Down, false, t));
+        assert_eq!(ROWS[m.selected.unwrap()], Row::Bitrate);
         assert!(!m.key_down(MenuKey::Right, false, t));
         assert_eq!(m.prefs().bitrate_kbps, 5_000);
         assert_eq!(m.take_actions(), [Action::Changed(Key::Bitrate)]);
@@ -964,6 +1064,7 @@ mod tests {
         assert!(!m.key_down(MenuKey::Left, false, t));
         assert_eq!(m.prefs().bitrate_kbps, 0);
         // Up from the top: Disconnect, which Left and Right leave alone.
+        assert!(!m.key_down(MenuKey::Up, false, t));
         assert!(!m.key_down(MenuKey::Up, false, t));
         assert_eq!(m.selected, Some(ROWS.len() - 1));
         m.take_actions();
@@ -1018,6 +1119,81 @@ mod tests {
         let r = m.box_rect().unwrap();
         assert_eq!(click(&mut m, (r.x + r.w - 10.0, r.y + 10.0)), (false, false));
         assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn the_microphone_switch_is_the_app_s_and_shows_why_it_is_off() {
+        let t = Instant::now();
+        let mut m = menu();
+        m.toggle();
+        assert_eq!(ROWS[0], Row::Microphone, "first, to be found at once");
+        assert_eq!(Row::Microphone.key(), None, "never saved");
+        assert_eq!(m.value(Row::Microphone), "Off");
+        click_row(&mut m, Row::Microphone, false);
+        assert_eq!(m.value(Row::Microphone), "On");
+        assert_eq!(m.hint(), Row::Microphone.help());
+        // The arrows and Enter switch it too.
+        assert!(!m.key_down(MenuKey::Left, false, t));
+        assert!(!m.key_down(MenuKey::Enter, false, t));
+        let actions: Vec<Action> = m.take_actions().into_iter().filter(|a| *a != Action::Release).collect();
+        assert_eq!(actions, [Action::Mic(true), Action::Mic(false), Action::Mic(true)]);
+        assert_eq!(*m.prefs(), Prefs::default(), "no setting changed");
+        // macOS asks, then says no: the app switches it off and says why.
+        m.set_mic_note(Some(MicNote::Asking));
+        assert!(m.hint().contains("macOS dialog"));
+        m.set_mic(false);
+        m.set_mic_note(Some(MicNote::Refused));
+        assert_eq!(m.value(Row::Microphone), "Off");
+        assert!(m.hint().contains("Privacy & Security > Microphone"));
+        // The note is the microphone row's only.
+        assert!(!m.key_down(MenuKey::Down, false, t));
+        assert_eq!(m.hint(), Row::Bitrate.help());
+        // Switched on again, the old note goes.
+        assert!(!m.key_down(MenuKey::Up, false, t));
+        assert!(!m.key_down(MenuKey::Enter, false, t));
+        assert_eq!(m.hint(), Row::Microphone.help());
+        m.set_mic_note(Some(MicNote::NotTaken));
+        assert!(m.hint().contains("no virtual microphone"));
+        m.set_mic_note(None);
+        assert_eq!(m.hint(), Row::Microphone.help());
+    }
+
+    #[test]
+    fn the_microphone_level_shows_as_a_bar_left_of_its_switch() {
+        let mut m = menu();
+        m.toggle();
+        let lit = |m: &Menu| {
+            let fills: Vec<Rgba> = m
+                .scene()
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Fill { rect, color, .. } if rect.w == LEVEL_SEG_W => Some(*color),
+                    _ => None,
+                })
+                .collect();
+            (fills.len(), fills.iter().filter(|&&c| c == ON).count())
+        };
+        assert_eq!(lit(&m), (0, 0), "no bar while nothing is captured");
+        click_row(&mut m, Row::Microphone, false);
+        m.set_mic_level(Some(0));
+        assert_eq!(lit(&m), (usize::from(LEVEL_STEPS), 0));
+        m.set_mic_level(Some(4));
+        assert_eq!(lit(&m), (usize::from(LEVEL_STEPS), 4));
+        m.set_mic_level(Some(200));
+        assert_eq!(lit(&m), (usize::from(LEVEL_STEPS), usize::from(LEVEL_STEPS)));
+        // The bar stays clear of the switch's value.
+        let r = m.box_rect().unwrap();
+        let value_x = r.x + r.w - PAD - VALUE_W;
+        let right = value_x + f64::from(LEVEL_STEPS) * (LEVEL_SEG_W + LEVEL_GAP);
+        assert!(right < value_x + VALUE_W - ARROW_W - 30.0);
+        // Off, from the menu or by the app: no bar.
+        click_row(&mut m, Row::Microphone, false);
+        assert_eq!(lit(&m), (0, 0));
+        m.set_mic(true);
+        m.set_mic_level(Some(3));
+        m.set_mic(false);
+        assert_eq!(lit(&m), (0, 0));
     }
 
     #[test]
