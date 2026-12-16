@@ -11,6 +11,7 @@ pub mod clock;
 pub mod cursor;
 pub mod frag;
 pub mod input;
+pub mod mic;
 pub mod pairing;
 pub mod rate;
 pub mod relay;
