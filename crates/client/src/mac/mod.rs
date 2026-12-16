@@ -6,6 +6,7 @@
 //! crosses a thread boundary between arriving and being shown.
 
 mod clip;
+mod overlay;
 mod render;
 mod video;
 
@@ -13,7 +14,9 @@ mod video;
 pub(crate) use clip::installed as clipboard;
 
 use crate::keymap::{mac_modifier, scancode, Held, SC_CAPS};
-use crate::session::{self, Exit, Handler, InputTx, Stats};
+use crate::menu::{Action, Menu, MenuKey};
+use crate::session::{self, Control, Exit, Handler, InputTx, Stats};
+use crate::settings::{Key as Pref, Pinned, Store};
 use crate::Args;
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::Frame;
@@ -25,7 +28,7 @@ use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
 use objc2_quartz_core::CAMetalLayer;
 use render::{letterbox, Renderer};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use video::Decoder;
@@ -33,11 +36,11 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CustomCursor, Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 extern "C" {
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
@@ -72,8 +75,9 @@ enum UserEvent {
     /// longer does.
     InputBlocked(bool),
     Stats(Stats),
-    /// A new session replaced the last (after a reconnect).
-    Session { relayed: bool },
+    /// A new session replaced the last (after a reconnect). `fixed_bitrate`:
+    /// its host takes no bitrate changes.
+    Session { relayed: bool, fixed_bitrate: bool },
     Ended { exit: Exit, decoded: u64, presented: u64 },
     /// A stop signal came (Ctrl+C, a stop signal or a hangup): stop as a
     /// closed window does. The frames asked for arriving does not send it:
@@ -121,6 +125,8 @@ struct NetHandler {
     decoded: u64,
     print_stats: bool,
     last_surface: (u32, u32),
+    /// Settings changed in the menu.
+    controls: mpsc::Receiver<Control>,
 }
 
 impl Handler for NetHandler {
@@ -172,7 +178,11 @@ impl Handler for NetHandler {
     fn new_session(&mut self, w: &Welcome, relayed: bool) {
         // The new stream starts over with its own parameter sets.
         self.decoder = Decoder::new(w.codec);
-        let _ = self.proxy.send_event(UserEvent::Session { relayed });
+        let _ = self.proxy.send_event(UserEvent::Session { relayed, fixed_bitrate: w.max_bitrate_kbps == 0 });
+    }
+
+    fn control(&mut self) -> Option<Control> {
+        self.controls.try_recv().ok()
     }
 
     fn idle(&mut self) {
@@ -181,6 +191,22 @@ impl Handler for NetHandler {
             self.last_surface = want;
             autoreleasepool(|_| self.renderer.refresh(&self.shared));
         }
+    }
+}
+
+/// A key as the menu sees it.
+fn menu_key(code: KeyCode) -> MenuKey {
+    match code {
+        KeyCode::Escape => MenuKey::Escape,
+        KeyCode::ArrowUp => MenuKey::Up,
+        KeyCode::ArrowDown => MenuKey::Down,
+        KeyCode::ArrowLeft => MenuKey::Left,
+        KeyCode::ArrowRight => MenuKey::Right,
+        KeyCode::Enter | KeyCode::NumpadEnter => MenuKey::Enter,
+        KeyCode::Space => MenuKey::Space,
+        KeyCode::CapsLock | KeyCode::Fn => MenuKey::Modifier,
+        c if mac_modifier(c).is_some() => MenuKey::Modifier,
+        _ => MenuKey::Other,
     }
 }
 
@@ -214,6 +240,24 @@ struct Running {
     /// A copy was just read from the pasteboard: the next input waits until
     /// it is on its way, so a paste that follows finds it on the PC.
     clip_wait: bool,
+    menu: Menu,
+    overlay: overlay::Overlay,
+    /// Where the menu's settings are saved.
+    store: Store,
+    /// The settings an option gave for this run: not saved.
+    pinned: Pinned,
+    /// Settings for the network thread to apply to the session.
+    controls: mpsc::Sender<Control>,
+    /// This display's refresh rate, the frame rate the "Display" setting asks.
+    display_hz: u16,
+    /// The frame rate the session asks for now.
+    fps_sent: u16,
+    /// The PC shows its cursor.
+    host_cursor_visible: bool,
+    /// The host's cursor image, when it sent one.
+    custom_cursor: Option<CustomCursor>,
+    /// The pointer is the menu's: the plain arrow shows instead of the PC's cursor.
+    menu_cursor: bool,
 }
 
 struct App {
@@ -266,14 +310,16 @@ pub fn run(args: &Args) -> i32 {
 
 impl App {
     fn start(&mut self, el: &ActiveEventLoop) -> Result<Running, String> {
+        // The menu's saved settings, except those an option gave for this run.
+        let store = Store::new(self.args.settings_path.clone());
+        let saved = store.load();
+        self.args.apply(&saved);
+        let prefs = self.args.in_use(&saved);
         let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
-        let fps = if self.args.fps != 0 {
-            self.args.fps
-        } else {
-            // Match this display: more would be wasted, less would add latency.
-            let hz = monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()).map(|m| (m + 500) / 1000).unwrap_or(60);
-            hz.clamp(30, 240) as u16
-        };
+        // Match this display: more would be wasted, less would add latency.
+        let hz = monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()).map(|m| (m + 500) / 1000).unwrap_or(60);
+        let display_hz = hz.clamp(30, 240) as u16;
+        let fps = if self.args.fps != 0 { self.args.fps } else { display_hz };
         let opts = self.args.session_options(fps);
         let mut relay = self.args.relay_link();
         let stop: &'static AtomicBool = &crate::headless::STOP;
@@ -301,10 +347,14 @@ impl App {
         }
         let window = el.create_window(attrs).map_err(|e| format!("cannot create window: {e}"))?;
 
-        let layer: Retained<CAMetalLayer> = match window.window_handle().map(|h| h.as_raw()) {
+        let (layer, overlay) = match window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::AppKit(h)) => unsafe {
                 let layer = raw_window_metal::Layer::from_ns_view(h.ns_view);
-                Retained::from_raw(layer.into_raw().as_ptr().cast()).ok_or("no Metal layer")?
+                let layer: Retained<CAMetalLayer> =
+                    Retained::from_raw(layer.into_raw().as_ptr().cast()).ok_or("no Metal layer")?;
+                // The menu's layers go on the same view, over the video.
+                let overlay = overlay::Overlay::new(h.ns_view.as_ptr().cast()).ok_or("no layer for the menu")?;
+                (layer, overlay)
             },
             _ => return Err("window has no AppKit handle".into()),
         };
@@ -314,6 +364,11 @@ impl App {
         let size = window.inner_size();
         shared.surface_w.store(size.width, Ordering::Relaxed);
         shared.surface_h.store(size.height, Ordering::Relaxed);
+        let mut menu = Menu::new(prefs, self.args.pinned.clone(), Instant::now());
+        let sf = window.scale_factor();
+        menu.resize(size.width as f64 / sf, size.height as f64 / sf);
+        menu.session(w.max_bitrate_kbps == 0);
+        let (controls, control_rx) = mpsc::channel::<Control>();
 
         let input = Arc::new(InputTx::new(conn.link.clone()));
         let net = {
@@ -336,6 +391,7 @@ impl App {
                         decoded: 0,
                         print_stats,
                         last_surface: (0, 0),
+                        controls: control_rx,
                     };
                     let mut on_connect = |c: &session::Connection| {
                         args.remember(c);
@@ -360,7 +416,7 @@ impl App {
             buttons: 0,
             wheel: (0.0, 0.0),
             title,
-            show_stats: true,
+            show_stats: prefs.title_stats,
             cursor_shape: None,
             cursor_scale: 0.0,
             stopping_since: None,
@@ -369,6 +425,16 @@ impl App {
             fallback_video: (w.width as u32, w.height as u32),
             caps: caps_lock_on(),
             clip_wait: false,
+            menu,
+            overlay,
+            store,
+            pinned: self.args.pinned.clone(),
+            controls,
+            display_hz,
+            fps_sent: fps,
+            host_cursor_visible: true,
+            custom_cursor: None,
+            menu_cursor: false,
         })
     }
 }
@@ -448,8 +514,87 @@ impl Running {
             }
         }
         if let Ok(src) = CustomCursor::from_rgba(scaled.rgba, scaled.width, scaled.height, scaled.hot_x, scaled.hot_y) {
-            self.window.set_cursor(el.create_custom_cursor(src));
+            let cursor = el.create_custom_cursor(src);
+            if !self.menu_cursor {
+                self.window.set_cursor(cursor.clone());
+            }
+            self.custom_cursor = Some(cursor);
             self.cursor_scale = scale;
+        }
+    }
+
+    /// Does what the menu asked, then shows it as it is now. After every
+    /// window event, and when the menu's time is up.
+    fn menu_update(&mut self, el: &ActiveEventLoop) {
+        for action in self.menu.take_actions() {
+            match action {
+                Action::Release => self.release_all(),
+                Action::Changed(key) => {
+                    self.save(key);
+                    self.apply_pref(key);
+                }
+                Action::Moved => self.save(Pref::MenuPosition),
+                Action::Disconnect => self.begin_stop(el),
+            }
+        }
+        // Over the menu, the plain arrow, even where the PC hides its cursor.
+        let menu_cursor = self.menu.holds_pointer();
+        if menu_cursor != self.menu_cursor {
+            self.menu_cursor = menu_cursor;
+            if menu_cursor {
+                self.window.set_cursor(CursorIcon::Default);
+                self.window.set_cursor_visible(true);
+            } else {
+                match &self.custom_cursor {
+                    Some(c) => self.window.set_cursor(c.clone()),
+                    None => self.window.set_cursor(CursorIcon::Default),
+                }
+                self.window.set_cursor_visible(self.host_cursor_visible);
+            }
+        }
+        self.overlay.draw(&self.menu.scene(), self.window.scale_factor());
+    }
+
+    /// Saves a setting the menu changed, unless an option set it for this run.
+    fn save(&self, key: Pref) {
+        if self.pinned.by(key).is_some() {
+            return;
+        }
+        if let Err(e) = self.store.save(self.menu.prefs(), &[key]) {
+            log!("{e}");
+        }
+    }
+
+    /// Puts a setting the menu changed to use.
+    fn apply_pref(&mut self, key: Pref) {
+        let p = *self.menu.prefs();
+        let send = |c| {
+            let _ = self.controls.send(c);
+        };
+        match key {
+            Pref::Bitrate => send(Control::Bitrate(p.bitrate_kbps)),
+            Pref::Fps => {
+                let fps = if p.fps == 0 { self.display_hz } else { p.fps };
+                if fps != self.fps_sent {
+                    send(Control::Fps(fps));
+                    self.fps_sent = fps;
+                }
+            }
+            Pref::Codec => send(Control::Codecs(p.codecs)),
+            Pref::Clipboard => send(Control::Clipboard(crate::clipboard::chosen(false, p.clipboard))),
+            Pref::Keys => {
+                // Nothing stays held on the PC under the old mapping.
+                self.release_all();
+                self.held = Held::new(p.key_mode);
+            }
+            Pref::Fullscreen => self.window.set_fullscreen(p.fullscreen.then_some(Fullscreen::Borderless(None))),
+            Pref::TitleStats => {
+                self.show_stats = p.title_stats;
+                if !self.show_stats {
+                    self.window.set_title(&self.title);
+                }
+            }
+            Pref::MenuShortcut | Pref::MenuPosition => {}
         }
     }
 
@@ -476,6 +621,10 @@ impl Running {
                 if self.cursor_shape.is_some() && (scale / self.cursor_scale.max(1e-6) - 1.0).abs() > 0.08 {
                     self.apply_cursor(el);
                 }
+                let sf = self.window.scale_factor();
+                self.menu.resize(size.width as f64 / sf, size.height as f64 / sf);
+                // Full screen may have changed by the window's own button.
+                self.menu.set_fullscreen(self.window.fullscreen().is_some());
             }
             WindowEvent::Occluded(o) => {
                 self.shared.occluded.store(o, Ordering::Relaxed);
@@ -486,6 +635,7 @@ impl Running {
             WindowEvent::Focused(false) => {
                 self.clip_wait = false;
                 self.release_all();
+                self.menu.focus_lost();
             }
             WindowEvent::Focused(true) => {
                 self.clip_wait = clip::focus_gained();
@@ -493,6 +643,11 @@ impl Running {
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
+                let sf = self.window.scale_factor();
+                self.menu.pointer_moved((position.x / sf, position.y / sf));
+                if self.menu.holds_pointer() {
+                    return;
+                }
                 let (x, y, w, h) = self.video_rect();
                 if w > 0.0 && h > 0.0 {
                     let nx = ((position.x - x) / w).clamp(0.0, 1.0);
@@ -500,6 +655,7 @@ impl Running {
                     self.input.send(InputEvent::MouseAbs { x: (nx * 65535.0).round() as u16, y: (ny * 65535.0).round() as u16 });
                 }
             }
+            WindowEvent::CursorLeft { .. } => self.menu.pointer_left(),
             WindowEvent::MouseInput { state, button, .. } => {
                 let b = match button {
                     MouseButton::Left => 0u8,
@@ -510,6 +666,9 @@ impl Running {
                     MouseButton::Other(_) => return,
                 };
                 let down = state == ElementState::Pressed;
+                if !self.menu.button(b, down) {
+                    return;
+                }
                 if down {
                     self.buttons |= 1 << b;
                 } else {
@@ -518,6 +677,9 @@ impl Running {
                 self.input.send(InputEvent::Button { button: b, down });
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if !self.menu.wheel() {
+                    return;
+                }
                 // Host units: 120 per wheel detent, positive = up / right.
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-(x as f64) * 120.0, y as f64 * 120.0),
@@ -548,7 +710,7 @@ impl Running {
                 if down && self.mods.control_key() && self.mods.alt_key() && self.mods.super_key() {
                     if let Key::Character(c) = event.key_without_modifiers() {
                         let c = c.to_lowercase();
-                        if matches!(c.as_str(), "f" | "s") {
+                        if matches!(c.as_str(), "f" | "s" | "m") {
                             self.held.shortcut_used();
                         }
                         match c.as_str() {
@@ -557,6 +719,7 @@ impl Running {
                                 if !event.repeat {
                                     let fs = self.window.fullscreen().is_some();
                                     self.window.set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
+                                    self.menu.set_fullscreen(!fs);
                                 }
                                 return;
                             }
@@ -566,6 +729,13 @@ impl Running {
                                     if !self.show_stats {
                                         self.window.set_title(&self.title);
                                     }
+                                    self.menu.set_title_stats(self.show_stats);
+                                }
+                                return;
+                            }
+                            "m" => {
+                                if !event.repeat {
+                                    self.menu.toggle();
                                 }
                                 return;
                             }
@@ -574,6 +744,10 @@ impl Running {
                     }
                 }
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                // The menu takes the keys while it is open; a double Escape opens it.
+                if down && !self.menu.key_down(menu_key(code), event.repeat, Instant::now()) {
+                    return;
+                }
                 let Some(sc) = scancode(code, self.held.mode()) else { return };
                 if sc == SC_CAPS {
                     return self.sync_caps();
@@ -626,6 +800,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(r) = self.running.as_mut() {
             r.on_window_event(el, event);
+            r.menu_update(el);
         }
     }
 
@@ -636,8 +811,14 @@ impl ApplicationHandler<UserEvent> for App {
                 r.cursor_shape = Some(shape);
                 r.apply_cursor(el);
             }
-            UserEvent::CursorVisible(v) => r.window.set_cursor_visible(v),
-            UserEvent::Session { relayed } => {
+            UserEvent::CursorVisible(v) => {
+                r.host_cursor_visible = v;
+                if !r.menu_cursor {
+                    r.window.set_cursor_visible(v);
+                }
+            }
+            UserEvent::Session { relayed, fixed_bitrate } => {
+                r.menu.session(fixed_bitrate);
                 r.relayed = relayed;
                 r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
                 r.window.set_title(&r.title);
@@ -648,6 +829,7 @@ impl ApplicationHandler<UserEvent> for App {
                 r.window.set_title(&r.title);
             }
             UserEvent::Stats(s) => {
+                r.menu.stats(&s);
                 if r.show_stats {
                     r.window.set_title(&format!("{} - {}", r.title, s.summary()));
                 }
@@ -681,10 +863,20 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if let Some(r) = &self.running {
-            if r.stopping_since.is_some_and(|t| t.elapsed() > r.stop_wait()) {
-                el.exit();
-            }
+        let Some(r) = self.running.as_mut() else { return };
+        if r.stopping_since.is_some_and(|t| t.elapsed() > r.stop_wait()) {
+            el.exit();
+        }
+        // A pill the pointer never reached hides by itself; stats and
+        // sessions change what the panel shows.
+        r.menu.tick(Instant::now());
+        r.menu_update(el);
+        // While stopping, begin_stop's deadline stands.
+        if r.stopping_since.is_none() {
+            el.set_control_flow(match r.menu.deadline() {
+                Some(t) => ControlFlow::WaitUntil(t),
+                None => ControlFlow::Wait,
+            });
         }
     }
 
