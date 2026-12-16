@@ -570,6 +570,13 @@ fn put_back(name: &str, previous: &[(String, (u32, u32, u32))]) {
         .collect();
     for (name, mode) in vdisplay_policy::restore_plan(previous, &now, monitor_present()) {
         let was = now.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(_, m)| *m).unwrap_or_default();
+        // An add that stopped waiting for this restore (RESTORES_WAIT) may
+        // have put a display of ours on the desktop under a name saved here:
+        // its mode is the session's, not the one to put back.
+        if has_name(&our_active_sources().unwrap_or_default(), &name) {
+            log!("{name} is a virtual display of ours now: its mode is left as it is");
+            continue;
+        }
         match set_mode(&name, mode) {
             Ok(()) => log!(
                 "{name} put back to {} (Windows brought it back at {})",
@@ -581,7 +588,10 @@ fn put_back(name: &str, previous: &[(String, (u32, u32, u32))]) {
     }
 }
 
-/// Counts one restore in RESTORING for as long as it lives, panics included.
+/// Counts one restore in RESTORING for as long as it lives. A restore that
+/// panics ends the whole process in the release build (`panic = "abort"`:
+/// nothing unwinds, nothing is dropped); only a build that unwinds takes its
+/// count back on the way out.
 struct Restoring;
 
 impl Restoring {
@@ -612,7 +622,12 @@ fn restores_done(stop: Option<&AtomicBool>, limit: Duration) -> bool {
 /// Called before the process ends: a mode restore still under way gets the
 /// time to finish.
 pub fn finish_restores() {
-    finish_restores_within(RESTORES_WAIT);
+    if !restores_done(None, RESTORES_WAIT) {
+        log!(
+            "virtual display: a display mode is still being put back after {} s; leaving anyway",
+            RESTORES_WAIT.as_secs()
+        );
+    }
 }
 
 /// The same, within `limit` (closing the console leaves only seconds).
@@ -666,8 +681,16 @@ fn add(stop: &AtomicBool, size: Option<(u32, u32)>) -> Result<(VirtualDisplay, C
     // taken for the new display: wait for the old one to leave first. The
     // ghost it stood in for may still be getting its mode back: wait for
     // that too, or its 1024x768 would be saved as the mode to put back.
-    if !restores_done(Some(stop), RESTORES_WAIT) && stop.load(Ordering::Relaxed) {
-        return Err(VddError::Stopped);
+    if !restores_done(Some(stop), RESTORES_WAIT) {
+        if stop.load(Ordering::Relaxed) {
+            return Err(VddError::Stopped);
+        }
+        // From here the two may overlap: `put_back` leaves every display of
+        // ours alone, the one added here included.
+        log!(
+            "virtual display: a display mode is still being put back after {} s; adding the new display anyway",
+            RESTORES_WAIT.as_secs()
+        );
     }
     let deadline = Instant::now() + DETACH_WAIT;
     let before = loop {
