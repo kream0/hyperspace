@@ -563,7 +563,8 @@ the host's answer says whether it takes one.
   2 seconds are mixed, so one microphone on a many-input interface is not
   made quieter. If that input goes away (a headset unplugged) or another
   becomes the default, the client starts again on the new default input,
-  and the PC keeps its default meanwhile. After 3 such restarts in 30
+  and silence goes to the PC meanwhile, so its recording default stays
+  switched. After 3 such restarts in 30
   seconds, or when one fails, the switch goes off and the line says the
   microphone could not start (from the code; not yet tried on a Mac).
 

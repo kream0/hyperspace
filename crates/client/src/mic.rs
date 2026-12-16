@@ -226,12 +226,18 @@ impl Pacer {
         self.queue.drain(..over);
     }
 
-    /// Moves to `out` the samples due by `now`, in whole packets.
-    fn due(&mut self, now: Instant, per_packet: usize, out: &mut Vec<i16>) {
+    /// Moves to `out` the samples due by `now`, in whole packets. With
+    /// `fill`, silence makes up what the queue lacks: the stream goes on at
+    /// its pace with nothing captured.
+    fn due(&mut self, now: Instant, per_packet: usize, fill: bool, out: &mut Vec<i16>) {
         self.part += now.saturating_duration_since(self.last).as_nanos() * u128::from(SAMPLE_RATE);
         self.last = self.last.max(now);
         self.credit += (self.part / NANOS) as usize;
         self.part %= NANOS;
+        if fill {
+            let room = self.credit - self.credit % per_packet;
+            self.queue.resize(self.queue.len().max(room), 0);
+        }
         let mut take = 0;
         while self.credit >= per_packet && self.queue.len() - take >= per_packet {
             self.credit -= per_packet;
@@ -335,6 +341,11 @@ pub struct Sender {
     /// Samples of this burst went into the session's stream: its end is
     /// owed a LAST packet. A burst that sent nothing ends with nothing.
     sent: bool,
+    /// No capture gives samples: the last one ended (the Mac's input
+    /// changed), or the next one has given none yet. Once the burst sent,
+    /// silence goes meanwhile, so the PC keeps its recording default and the
+    /// stream its pace.
+    waiting: bool,
     resampler: Resampler,
     pacer: Pacer,
     meter: Meter,
@@ -351,6 +362,7 @@ impl Sender {
             burst: false,
             ending: false,
             sent: false,
+            waiting: false,
             resampler: Resampler::default(),
             pacer: Pacer::new(now),
             meter: Meter::default(),
@@ -376,12 +388,14 @@ impl Sender {
                 self.open = Some(id);
                 self.burst = true;
                 self.ending = false;
+                self.waiting = true;
                 self.resampler.reset();
             }
             Msg::Chunk { capture, rate, samples } => {
                 let Some(rate) = rate_of(rate).filter(|_| self.open == Some(capture)) else {
                     return;
                 };
+                self.waiting = false;
                 self.mono.clear();
                 self.resampler.push(rate, &samples, &mut self.mono);
                 self.out.clear();
@@ -392,6 +406,7 @@ impl Sender {
             Msg::End(id) => {
                 if self.open == Some(id) {
                     self.open = None;
+                    self.waiting = true;
                     self.meter.close();
                 }
             }
@@ -421,7 +436,8 @@ impl Sender {
         };
         let per_packet = cutter.samples_per_packet();
         self.out.clear();
-        self.pacer.due(now, per_packet, &mut self.out);
+        let fill = self.burst && self.waiting && self.sent;
+        self.pacer.due(now, per_packet, fill, &mut self.out);
         let end = self.ending && self.pacer.queued() < per_packet;
         if end {
             self.pacer.take_all(&mut self.out);
@@ -560,16 +576,39 @@ mod tests {
         start: u32,
         len: usize,
         last: bool,
+        pcm: Vec<i16>,
     }
 
     fn sent(packets: &[Vec<u8>]) -> Vec<Sent> {
         packets
             .iter()
             .map(|p| match parse(p) {
-                Some(Packet::Mic(m)) => Sent { start: m.start, len: m.pcm16_len(), last: m.last },
+                Some(Packet::Mic(m)) => Sent {
+                    start: m.start,
+                    len: m.pcm16_len(),
+                    last: m.last,
+                    pcm: m.pcm16().map(Iterator::collect).unwrap_or_default(),
+                },
                 _ => panic!("not a MIC packet"),
             })
             .collect()
+    }
+
+    /// The samples sent, in runs of one value: (value, how many).
+    fn runs(p: &[Sent]) -> Vec<(i16, usize)> {
+        let mut runs: Vec<(i16, usize)> = Vec::new();
+        for &x in p.iter().flat_map(|p| &p.pcm) {
+            match runs.last_mut() {
+                Some((v, n)) if *v == x => *n += 1,
+                _ => runs.push((x, 1)),
+            }
+        }
+        runs
+    }
+
+    /// Each packet starts where the one before it ended.
+    fn continuous(p: &[Sent]) -> bool {
+        p.windows(2).all(|w| w[1].start == w[0].start + w[0].len as u32)
     }
 
     fn sine(hz: f64, rate: u32, from: usize, n: usize) -> Vec<f32> {
@@ -858,6 +897,7 @@ mod tests {
         let mut s = Sender::new(t);
         let mut out = Vec::new();
         let session = Some((7, DATAGRAM));
+        let x = sample_from_f32(0.1);
         s.message(Msg::Begin(1), t);
         s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 1_000] }, t);
         s.message(Msg::End(1), t);
@@ -873,14 +913,65 @@ mod tests {
         run_for(&mut s, &mut t, 100, session, &mut out);
         assert!(!s.busy());
         let p = sent(&out);
-        let got: Vec<_> = p.iter().map(|p| (p.start, p.len, p.last)).collect();
-        // The 40 samples left over go with the next capture's; the end
-        // only at the switch.
-        assert_eq!(got, [(0, 480, false), (480, 480, false), (960, 480, false), (1440, 60, true)]);
+        // The pause went as silence, at the pace (500 ms, and the first 40
+        // ms of credit): the next capture's samples follow it; the end only
+        // at the switch.
+        assert!(continuous(&p));
+        assert_eq!(runs(&p), [(x, 1_000), (0, 24_920), (x, 500)]);
+        assert_eq!(p.iter().map(|p| p.last).collect::<Vec<_>>(), [vec![false; 55], vec![true]].concat());
     }
 
     #[test]
-    fn a_device_restart_sends_no_last() {
+    fn a_restart_gap_of_four_seconds_goes_out_as_silence() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        let session = Some((7, DATAGRAM));
+        let x = sample_from_f32(0.1);
+        // Before the burst's first samples, nothing: the PC has not
+        // switched its default yet.
+        s.message(Msg::Begin(1), t);
+        run_for(&mut s, &mut t, 50, session, &mut out);
+        assert!(out.is_empty());
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        assert_eq!(out.len(), 2);
+        // The Mac's input changes: the next capture gives its first buffer
+        // 4 s later.
+        s.message(Msg::End(1), t);
+        let mut per_tick = Vec::new();
+        for tick in 0..400 {
+            if tick == 100 {
+                s.message(Msg::Begin(2), t);
+            }
+            let before = out.len();
+            run_for(&mut s, &mut t, 10, session, &mut out);
+            per_tick.push(out.len() - before);
+        }
+        // A packet each 10 ms, after the first tick spent the credit (40 ms).
+        assert_eq!(per_tick[0], 5);
+        assert!(per_tick[1..].iter().all(|&n| n == 1));
+        assert!(s.busy());
+        s.message(Msg::Chunk { capture: 2, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+        // The new capture's samples go at once, and no silence after them.
+        run_for(&mut s, &mut t, 100, session, &mut out);
+        let at = out.len();
+        run_for(&mut s, &mut t, 50, session, &mut out);
+        assert_eq!(out.len(), at);
+        s.message(Msg::End(2), t);
+        s.message(Msg::Off, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        assert!(!s.busy());
+        let p = sent(&out);
+        assert!(continuous(&p));
+        assert_eq!(runs(&p), [(x, 960), (0, 4_000 * 48 + 1_920), (x, 4_800)]);
+        // The one LAST is the switch's.
+        assert_eq!(p.iter().filter(|p| p.last).count(), 1);
+        assert!(p.last().is_some_and(|p| p.last && p.len == 0));
+    }
+
+    #[test]
+    fn a_restart_that_fails_after_its_silence_ends_the_burst() {
         let mut t = Instant::now();
         let mut s = Sender::new(t);
         let mut out = Vec::new();
@@ -889,12 +980,19 @@ mod tests {
         s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
         run_for(&mut s, &mut t, 30, session, &mut out);
         s.message(Msg::End(1), t);
-        run_for(&mut s, &mut t, 10, session, &mut out);
         s.message(Msg::Begin(2), t);
-        run_for(&mut s, &mut t, 10, session, &mut out);
-        assert!(s.busy());
-        assert_eq!(out.len(), 2);
-        assert!(sent(&out).iter().all(|p| !p.last));
+        run_for(&mut s, &mut t, 1_000, session, &mut out);
+        // The next capture fails after a second of trying: the switch goes
+        // off.
+        s.message(Msg::End(2), t);
+        s.message(Msg::Off, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        assert!(!s.busy());
+        let p = sent(&out);
+        assert!(continuous(&p));
+        let last: Vec<_> = p.iter().filter(|p| p.last).map(|p| (p.start, p.len)).collect();
+        assert_eq!(last, [(960 + 48_000 + 1_920, 0)]);
+        assert!(p.last().is_some_and(|p| p.last));
     }
 
     #[test]
