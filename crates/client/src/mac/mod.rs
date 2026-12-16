@@ -55,9 +55,6 @@ const STOP_WAIT: Duration = Duration::from_millis(600);
 /// (`hyperspace_bridge::GOODBYE_PAUSE`), then the link's close, which waits
 /// a second at most for the relay's answer.
 const STOP_WAIT_RELAYED: Duration = Duration::from_millis(1500);
-/// A capture that stops by itself after this long starts again: the Mac's
-/// input changed. One that stops sooner could not keep going.
-const MIC_RESTART_AFTER: Duration = Duration::from_secs(5);
 
 /// State shared between the UI thread and the render thread.
 #[derive(Default)]
@@ -104,6 +101,8 @@ enum UserEvent {
     /// The PC refused this many of them, the oldest first: the session went
     /// back to the settings it had before them.
     Refused(usize),
+    /// The Mac's input changed: AVAudioEngine stopped this capture.
+    MicChanged(u64),
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
@@ -301,6 +300,8 @@ struct Running {
     mic_capture: Option<mic::Capture>,
     /// The last capture's number.
     mic_next_id: u64,
+    /// The capture's restarts after input changes, since the switch went on.
+    mic_restarts: crate::mic::Restarts,
     /// The session's host takes the microphone: its welcome says so.
     mic_granted: bool,
     /// macOS's microphone dialog is open.
@@ -493,6 +494,7 @@ impl App {
             mic_tx: None,
             mic_capture: None,
             mic_next_id: 0,
+            mic_restarts: Default::default(),
             mic_granted,
             mic_asking: false,
             proxy: self.proxy.clone(),
@@ -626,6 +628,7 @@ impl Running {
         if !on {
             return self.mic_stop();
         }
+        self.mic_restarts.clear();
         if !self.mic_granted {
             return self.mic_not_taken();
         }
@@ -728,7 +731,7 @@ impl Running {
         let started = match self.mic_sender() {
             Some(tx) => {
                 self.mic_next_id += 1;
-                mic::Capture::start(tx, self.mic_next_id)
+                mic::Capture::start(tx, self.mic_next_id, self.proxy.clone())
             }
             None => Err("no sender".into()),
         };
@@ -763,22 +766,29 @@ impl Running {
         }
     }
 
-    /// AVAudioEngine stops by itself when the Mac's input changes: start
-    /// again on the new one, unless it stopped soon after starting.
-    fn mic_check(&mut self) {
-        if self.mic_capture.as_ref().is_none_or(|c| c.running()) {
+    /// AVAudioEngine stopped the capture (the Mac's input changed): start
+    /// again on the new default input. The burst goes on through the new
+    /// capture, so the PC keeps its default; an input that keeps going away
+    /// switches the microphone off.
+    fn mic_restart(&mut self, why: &str) {
+        if self.mic_capture.take().is_none() {
             return;
         }
-        // The burst goes on through a new capture: the PC keeps its default.
-        let lasted = self.mic_capture.take().map_or(Duration::ZERO, |c| c.started.elapsed());
-        if lasted >= MIC_RESTART_AFTER {
-            log!("the microphone stopped (its input changed?): starting it again");
+        if self.mic_restarts.allow(Instant::now()) {
+            log!("{why}: starting the microphone again");
             self.mic_start();
         } else {
-            log!("the microphone stopped by itself");
+            log!("{why}, too often: switching the microphone off");
             self.mic_off();
             self.menu.set_mic(false);
             self.menu.set_mic_note(Some(MicNote::Failed));
+        }
+    }
+
+    /// About once a second, in case AVAudioEngine stopped without a word.
+    fn mic_check(&mut self) {
+        if self.mic_capture.as_ref().is_some_and(|c| !c.running()) {
+            self.mic_restart("the microphone stopped by itself");
         }
     }
 
@@ -1134,6 +1144,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::MicAccess(granted) => r.mic_access(granted),
+            UserEvent::MicChanged(id) => {
+                // An older capture's word comes late: only the running one's.
+                if r.mic_capture.as_ref().is_some_and(|c| c.id() == id) {
+                    r.mic_restart("the Mac's input changed");
+                }
+            }
         }
     }
 

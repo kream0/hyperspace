@@ -497,6 +497,35 @@ pub fn run(rx: Receiver<Msg>, sessions: &Sessions, show: &mut dyn FnMut(Option<u
     }
 }
 
+/// The capture's restarts allowed in 30 s; the next one switches the
+/// microphone off.
+const RESTARTS: usize = 3;
+const RESTARTS_WITHIN: Duration = Duration::from_secs(30);
+
+/// When the capture started again, to stop an input that keeps going away
+/// from restarting it for ever.
+#[derive(Default)]
+pub struct Restarts(VecDeque<Instant>);
+
+impl Restarts {
+    /// Whether one more restart at `now` is allowed; counts it when so.
+    pub fn allow(&mut self, now: Instant) -> bool {
+        while self.0.front().is_some_and(|&at| now.saturating_duration_since(at) >= RESTARTS_WITHIN) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= RESTARTS {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+
+    /// The switch turned on: none counted.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,6 +1020,23 @@ mod tests {
         run_for(&mut s, &mut t, 50, None, &mut out);
         assert!(out.is_empty());
         assert!(!s.busy());
+    }
+
+    #[test]
+    fn three_restarts_in_thirty_seconds_then_none() {
+        let mut t = Instant::now();
+        let mut r = Restarts::default();
+        assert!(r.allow(t));
+        t += Duration::from_secs(10);
+        assert!(r.allow(t));
+        assert!(r.allow(t));
+        assert!(!r.allow(t));
+        // The first is 30 s old: one more.
+        t += Duration::from_secs(20);
+        assert!(r.allow(t));
+        assert!(!r.allow(t + Duration::from_secs(9)));
+        r.clear();
+        assert!(r.allow(t));
     }
 
     #[test]

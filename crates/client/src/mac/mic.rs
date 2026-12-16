@@ -10,16 +10,17 @@
 use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
-use std::time::Instant;
 
 use super::UserEvent;
 use crate::mic::{rate_of, Downmix, Msg};
 use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2_avf_audio::{AVAudioCommonFormat, AVAudioEngine, AVAudioPCMBuffer, AVAudioTime};
-use objc2_foundation::NSString;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
+use objc2_avf_audio::{
+    AVAudioCommonFormat, AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioPCMBuffer, AVAudioTime,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 use winit::event_loop::EventLoopProxy;
 
 #[link(name = "AVFoundation", kind = "framework")]
@@ -121,20 +122,23 @@ pub struct Capture {
     engine: Retained<AVAudioEngine>,
     /// Ours until the tap is removed.
     _tap: TapBlock,
+    /// Told of the engine's input changes until removed.
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     tx: Sender<Msg>,
     id: u64,
-    pub started: Instant,
 }
 
 impl Capture {
-    pub fn start(tx: Sender<Msg>, id: u64) -> Result<Capture, String> {
+    /// Starts capture `id`. When the Mac's input changes, AVAudioEngine stops
+    /// it and `UserEvent::MicChanged(id)` comes through `proxy`.
+    pub fn start(tx: Sender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
         if !has_input() {
             return Err("this Mac has no microphone".into());
         }
-        autoreleasepool(|_| unsafe { Capture::open(tx, id) })
+        autoreleasepool(|_| unsafe { Capture::open(tx, id, proxy) })
     }
 
-    unsafe fn open(tx: Sender<Msg>, id: u64) -> Result<Capture, String> {
+    unsafe fn open(tx: Sender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
         let engine = AVAudioEngine::new();
         let input = engine.inputNode();
         let format = input.outputFormatForBus(0);
@@ -157,7 +161,24 @@ impl Capture {
             let _ = tx.send(Msg::End(id));
             return Err(e.localizedDescription().to_string());
         }
-        Ok(Capture { engine, _tap: tap, tx, id, started: Instant::now() })
+        // Posted on a queue of AVAudioEngine's, which must not drop the
+        // engine: only a word to the event loop from there. Its block is
+        // copied by the notification center.
+        let changed = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let _ = proxy.send_event(UserEvent::MicChanged(id));
+        });
+        let ours: &AnyObject = &engine;
+        let observer = NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(AVAudioEngineConfigurationChangeNotification),
+            Some(ours),
+            None,
+            &changed,
+        );
+        Ok(Capture { engine, _tap: tap, observer, tx, id })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Still capturing: AVAudioEngine stops by itself when the input
@@ -170,6 +191,8 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         autoreleasepool(|_| unsafe {
+            let observer: &AnyObject = (*self.observer).as_ref();
+            NSNotificationCenter::defaultCenter().removeObserver(observer);
             self.engine.inputNode().removeTapOnBus(0);
             self.engine.stop();
         });
