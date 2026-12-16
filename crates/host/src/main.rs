@@ -68,8 +68,8 @@ OPTIONS:
     --file <FILE>         Stream an Annex B .h264/.h265 file instead of the desktop
     --file-size <WxH>     Picture size announced for --file [default: 1280x720]
     --list                List displays and encoders, then exit
-    --mic-setup           Show the virtual microphone (--mic-device) and enable its recording side
-                          if it is disabled, then exit (Windows)
+    --mic-setup           Show the virtual microphone (--mic-device), enable its recording side
+                          if it is disabled and set its two volumes to 0 dB, then exit (Windows)
     --self-test [N]       Capture+encode N frames locally (no network), then exit
     -h, --help            Show this help
     -V, --version         Show version

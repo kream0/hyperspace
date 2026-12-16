@@ -27,6 +27,7 @@ use hyperspace_proto::mic::SAMPLE_RATE;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_DeviceInterface_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioClient, IAudioRenderClient,
     IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
@@ -236,6 +237,45 @@ fn side(en: &IMMDeviceEnumerator, flow: EDataFlow, name: &str) -> Result<Option<
     Ok(found)
 }
 
+/// The volume control of the device `id`.
+fn endpoint_volume(en: &IMMDeviceEnumerator, id: &str) -> Result<IAudioEndpointVolume, String> {
+    let wid = wide(id);
+    unsafe { en.GetDevice(PCWSTR(wid.as_ptr())).and_then(|d| d.Activate(CLSCTX_ALL, None)) }
+        .map_err(|e| format!("its volume cannot be reached ({})", hr_str(&e)))
+}
+
+fn read_volume(v: &IAudioEndpointVolume) -> Result<mic::Volume, String> {
+    let scalar = unsafe { v.GetMasterVolumeLevelScalar() }.map_err(|e| hr_str(&e))?;
+    let db = unsafe { v.GetMasterVolumeLevel() }.map_err(|e| hr_str(&e))?;
+    Ok(mic::Volume { scalar, db })
+}
+
+/// Sets `v` to 0 dB, if 0 dB is within its range.
+fn zero_volume(v: &IAudioEndpointVolume) -> Result<(), String> {
+    let (mut min, mut max, mut step) = (0f32, 0f32, 0f32);
+    unsafe { v.GetVolumeRange(&mut min, &mut max, &mut step) }
+        .map_err(|e| format!("its range cannot be read ({})", hr_str(&e)))?;
+    if !(min..=max).contains(&0.0) {
+        return Err(format!("0 dB is outside its range, {min:+.1} to {max:+.1} dB"));
+    }
+    unsafe { v.SetMasterVolumeLevel(0.0, std::ptr::null()) }.map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            "Windows refused (it may take an administrator)".to_string()
+        } else {
+            hr_str(&e)
+        }
+    })
+}
+
+/// The line about the virtual microphone's volumes ([`mic::gain_line`]),
+/// read only: None when together they leave the sound about as it is sent,
+/// or cannot be read.
+fn volume_line(render: &str, capture: &str) -> Option<String> {
+    let en = enumerator().ok()?;
+    let read = |id: &str| endpoint_volume(&en, id).and_then(|v| read_volume(&v)).ok();
+    mic::gain_line(read(render)?, read(capture)?)
+}
+
 /// A switch whose defaults are not back yet.
 struct Pending {
     file: PathBuf,
@@ -294,9 +334,16 @@ fn put_back_on_panic() {
     });
 }
 
-/// What the last look at the sound devices found: the ids of the playback
-/// side and the recording side, or why they cannot be used.
-type Looked = Result<(String, String), String>;
+/// What the last look at the sound devices found.
+#[derive(Clone)]
+struct Looked {
+    /// The ids of the playback side and the recording side, or why they
+    /// cannot be used.
+    ids: Result<(String, String), String>,
+    /// What their volumes do to the sound, when it is worth a line (read
+    /// only: the host never changes a volume).
+    volumes: Option<String>,
+}
 
 /// The sound devices as last looked at, for the grant to read at once.
 struct Devices {
@@ -320,8 +367,9 @@ fn look(devices: &Arc<Devices>, name: &str) -> Option<Answer<()>> {
     let (d, name) = (devices.clone(), name.to_string());
     let asked = com().query(
         move || {
-            let looked = find(&name).and_then(|f| usable(&name, f));
-            *d.looked() = Some(looked);
+            let ids = find(&name).and_then(|f| usable(&name, f));
+            let volumes = ids.as_ref().ok().and_then(|(render, ours)| volume_line(render, ours));
+            *d.looked() = Some(Looked { ids, volumes });
             d.looking.store(false, Ordering::SeqCst);
         },
         |()| {},
@@ -337,6 +385,8 @@ fn look(devices: &Arc<Devices>, name: &str) -> Option<Answer<()>> {
 /// server loop) each time a client is granted the microphone, for the next
 /// one: the grant itself reads what was found, at once. A device gone since
 /// the last look means a burst that cannot play, and one line that says so.
+/// Volumes that make the sound louder or quieter than it is sent are said
+/// once per start, at a grant.
 pub fn setting(opts: &Options, config_dir: &Path) -> Setting {
     put_back_on_panic();
     let name = opts.device.clone();
@@ -350,11 +400,17 @@ pub fn setting(opts: &Options, config_dir: &Path) -> Setting {
             LIMIT.as_secs()
         );
     }
+    let volumes_said = AtomicBool::new(false);
     Setting::On(Box::new(move || {
         let looked = devices.looked().clone();
         drop(look(&devices, &name));
-        let (render, ours) =
-            looked.unwrap_or_else(|| Err("Windows has not said yet what sound devices this PC has".into()))?;
+        let looked = looked.ok_or_else(|| "Windows has not said yet what sound devices this PC has".to_string())?;
+        let (render, ours) = looked.ids?;
+        if let Some(line) = looked.volumes {
+            if !volumes_said.swap(true, Ordering::SeqCst) {
+                log!("{line}");
+            }
+        }
         Ok(Box::new(WinMic { name: name.clone(), render, ours, switch, file: file.clone() }) as Box<dyn Device>)
     }))
 }
@@ -769,15 +825,13 @@ pub fn put_back_leftover(config_dir: &Path) {
     }
 }
 
-/// `--mic-setup`: shows both sides of the virtual microphone and, if its
-/// recording side is disabled, enables it. The recording defaults are
-/// shown before and after, and put back if enabling moved one. Starts no
-/// session, opens no socket, reads no key.
+/// `--mic-setup`: shows both sides of the virtual microphone, enables its
+/// recording side if it is disabled, and sets its two volumes to 0 dB so
+/// apps hear the client's microphone as it is sent. The volumes found and
+/// set are shown, with how to put them back; no other device is touched.
+/// Starts no session, opens no socket, reads no key.
 pub fn setup(name: &str) -> Result<(), String> {
     let _com = Com::new();
-    let by_hand = |why: String| {
-        format!("{why}; enable it by hand: Sound settings > Recording > show disabled devices > right-click '{name}' > Enable")
-    };
     let found = find(name)?;
     if found.render.is_none() && found.capture.is_none() {
         return Err(format!("no sound device named '{name}' on this PC"));
@@ -788,9 +842,37 @@ pub fn setup(name: &str) -> Result<(), String> {
     println!("  recording side: {}", said(&found.capture));
     let capture = found.capture.ok_or_else(|| format!("'{name}' has no recording side"))?;
     if capture.state == DEVICE_STATE_ACTIVE {
-        println!("The recording side is enabled: nothing to do.");
-        return Ok(());
+        println!("The recording side is enabled.");
+    } else {
+        enable(name, &capture)?;
     }
+    let render = match found.render {
+        Some(render) if render.state == DEVICE_STATE_ACTIVE => render,
+        render => {
+            println!("The volumes are left alone: the playback side is {}.", said(&render));
+            return Ok(());
+        }
+    };
+    let en = enumerator()?;
+    let volumes = [&render.id, &capture.id].map(|id| endpoint_volume(&en, id));
+    let (lines, done) = mic::volumes_to_zero(
+        name,
+        |i| volumes[i].as_ref().map_err(String::clone).and_then(read_volume),
+        |i| volumes[i].as_ref().map_err(String::clone).and_then(zero_volume),
+    );
+    for line in lines {
+        println!("{line}");
+    }
+    done
+}
+
+/// Enables the recording side `capture` of `name`, which is not enabled.
+/// The recording defaults are shown before and after, and put back if
+/// enabling moved one.
+fn enable(name: &str, capture: &Side) -> Result<(), String> {
+    let by_hand = |why: String| {
+        format!("{why}; enable it by hand: Sound settings > Recording > show disabled devices > right-click '{name}' > Enable")
+    };
     if capture.state != DEVICE_STATE_DISABLED {
         return Err(format!("the recording side of '{name}' is {}: enabling it cannot help", state_name(capture.state)));
     }

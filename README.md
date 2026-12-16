@@ -371,13 +371,23 @@ travels inside the same encrypted session, directly or through a relay.
 
 - **Set it up once:** Steam installs that microphone with its recording side
   disabled. Either run `hyperspace-host --mic-setup` once: it shows both
-  sides of the device, enables the recording side if it is disabled, and
-  exits (it starts no session). Or do it by hand: Sound settings >
-  Recording > show disabled devices > right-click Steam Streaming Microphone
-  > Enable. Until then the host's log says `mic: not available: the
-  recording side of 'Steam Streaming Microphone' is disabled: run
-  --mic-setup or enable it in Sound settings`, and the session goes on
-  without the microphone.
+  sides of the device, enables the recording side if it is disabled, sets
+  the device's two volumes to 0 dB, and exits (it starts no session). Or do
+  it by hand: Sound settings > Recording > show disabled devices >
+  right-click Steam Streaming Microphone > Enable. Until then the host's log
+  says `mic: not available: the recording side of 'Steam Streaming
+  Microphone' is disabled: run --mic-setup or enable it in Sound settings`,
+  and the session goes on without the microphone.
+- **Why the volumes:** Windows applies the virtual microphone's two volumes
+  (its playback side, which the host plays into, and its recording side,
+  which apps record from) to the sound itself. On the PC it was tried on
+  they added up to about +6 dB: apps heard the Mac louder than it sent, and
+  loud sounds came out clipped. At 0 dB on both sides they hear it as it is
+  sent. `--mic-setup` prints the volumes it found and the ones it set, and
+  how to put the old ones back by hand; it changes nothing when both are at
+  0 dB already, and touches no other device. The host itself never changes
+  a volume: when the two together are more than 1 dB away from 0 dB, its
+  log says so once per start, and to run `--mic-setup`.
 - **While it is on,** the virtual microphone is the PC's recording default,
   so apps that record from the default hear it with nothing to change. The
   earlier defaults come back 3 s after the last sound the Mac sent, whether
