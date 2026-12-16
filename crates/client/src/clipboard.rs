@@ -17,6 +17,16 @@ pub fn setting(no_clipboard: bool) -> Setting {
     }
 }
 
+/// The same with the menu's setting, `on` unless turned off there:
+/// `--no-clipboard` wins over it.
+pub fn chosen(no_clipboard: bool, on: bool) -> Setting {
+    if no_clipboard || on {
+        setting(no_clipboard)
+    } else {
+        Setting::Off("set in the menu")
+    }
+}
+
 /// The system clipboard: the Mac's pasteboard when the window client set it
 /// up. Without it (the headless client, or another system) every session
 /// says "clipboard: not available" and its HELLO leaves the clipboard bit

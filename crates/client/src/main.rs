@@ -60,6 +60,11 @@ SHORTCUTS (macOS window):
     Ctrl+Option+Cmd+Q     Disconnect and quit
     Ctrl+Option+Cmd+F     Toggle fullscreen
     Ctrl+Option+Cmd+S     Toggle the statistics overlay in the title bar
+    Ctrl+Option+Cmd+M     Open or close the settings menu
+    Escape twice          Show the menu button (both presses still reach the PC)
+
+The macOS window's menu keeps its settings in settings.txt in the config
+directory. An option above wins over the saved setting for that run only.
 ";
 
 #[derive(Clone, Debug)]
@@ -302,12 +307,7 @@ impl Args {
             // must never drop its session for a test.
             cut_first_session: (self.headless && self.test_reconnect)
                 .then_some(std::time::Duration::from_secs(2)),
-            // --no-clipboard wins over the menu's setting.
-            clipboard: if self.no_clipboard || self.clipboard {
-                clipboard::setting(self.no_clipboard)
-            } else {
-                hyperspace_proto::clip::Setting::Off("set in the menu")
-            },
+            clipboard: clipboard::chosen(self.no_clipboard, self.clipboard),
             // Headless only too: the Mac app must never press keys on the
             // PC for a test.
             test_paste: self.headless && self.test_paste,
@@ -339,6 +339,21 @@ impl Args {
         }
         if full {
             self.fullscreen = p.fullscreen;
+        }
+    }
+
+    /// The settings this run uses, as the menu shows them: those `apply`
+    /// set or an option gave, and the saved ones for the rest.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn in_use(&self, saved: &settings::Prefs) -> settings::Prefs {
+        settings::Prefs {
+            bitrate_kbps: self.bitrate_kbps,
+            fps: self.fps,
+            codecs: self.codecs,
+            key_mode: self.key_mode,
+            clipboard: self.clipboard && !self.no_clipboard,
+            fullscreen: self.fullscreen,
+            ..*saved
         }
     }
 
@@ -578,6 +593,12 @@ mod tests {
         assert_eq!(format!("{:?}", a.session_options(120).clipboard), "Off(--no-clipboard)");
         assert_eq!(a.pinned.by(settings::Key::Keys), Some("--cmd-as-ctrl"));
         assert_eq!(a.pinned.by(settings::Key::TitleStats), None);
+        // The menu shows what the run uses: the options, and the saved rest.
+        let saved = settings::parse("title_stats = off\nmenu_position = 0.25 1\n").0;
+        let shown = a.in_use(&saved);
+        assert_eq!((shown.bitrate_kbps, shown.fps, shown.codecs), (5_000, 120, Codec::Hevc.mask()));
+        assert_eq!((shown.key_mode, shown.clipboard, shown.fullscreen), (keymap::Mode::CmdAsCtrl, false, true));
+        assert_eq!((shown.title_stats, shown.position), (false, (0.25, 1.0)));
 
         // Reading the options never writes the settings file.
         let names: Vec<String> =
