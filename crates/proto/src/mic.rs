@@ -12,7 +12,9 @@
 //! whatever its size, and measures a loss in samples. A burst (the
 //! microphone switched on, then off) ends with a packet flagged
 //! [`LAST`]; the next burst goes on from the position the last
-//! one reached.
+//! one reached. LAST is sent only when the user switches the microphone
+//! off, or as the session ends: never at a pause in speech, which is sent
+//! as the silence it is.
 //!
 //! [`feature::MIC`]: crate::wire::feature::MIC
 //! [`LAST`]: crate::wire::mic_flag::LAST
@@ -707,6 +709,74 @@ mod tests {
         assert_eq!(j.counts().dropped, 1440 + 4320);
         assert_eq!(take(&mut j, 480).0, samples(100_000, 480));
         assert_eq!(j.counts().gaps, 0);
+    }
+
+    #[test]
+    fn a_packet_longer_than_the_cap_keeps_its_newest_samples() {
+        // Alone: its first 1200 go, the rest is held.
+        let mut j = Jitter::new();
+        put(&mut j, 0, 6000, false);
+        assert_eq!(j.held(), JITTER_CAP);
+        assert_eq!(j.counts().dropped, 1200);
+        assert_eq!(take(&mut j, JITTER_CAP).0, samples(1200, JITTER_CAP));
+        // After a packet waiting to play: that one goes too.
+        let mut j = Jitter::new();
+        put(&mut j, 0, 480, false);
+        put(&mut j, 480, 10_000, false);
+        assert_eq!(j.held(), JITTER_CAP);
+        assert_eq!(j.counts().dropped, 480 + 5200);
+        assert_eq!(take(&mut j, JITTER_CAP).0, samples(5680, JITTER_CAP));
+        assert_eq!((j.counts().gaps, j.counts().late), (0, 0));
+    }
+
+    /// A sender whose clock makes `tenths / 10` samples per 10 ms of the
+    /// receiver's (4800: the same clock), in full packets of 480, for
+    /// `steps` of 10 ms, the receiver taking 480 at each. Returns the
+    /// counts, the samples sent, the most ever held, the samples held at
+    /// the end, and how many samples played out of order.
+    fn drift(tenths: u64, steps: u64) -> (JitterCounts, u64, usize, usize, u64) {
+        let mut j = Jitter::new();
+        let (mut sent, mut most, mut next, mut out_of_order) = (0u64, 0, 0u32, 0);
+        let mut out = [0i16; 480];
+        for step in 0..steps {
+            while sent + 480 <= step * tenths / 10 {
+                put(&mut j, sent as u32, 480, false);
+                sent += 480;
+                most = most.max(j.held());
+            }
+            j.pull(&mut out);
+            for &s in out.iter().filter(|&&s| s != 0) {
+                if s != at(next) {
+                    out_of_order += 1;
+                }
+                next = next.wrapping_add(1);
+            }
+        }
+        (j.counts(), sent, most, j.held(), out_of_order)
+    }
+
+    #[test]
+    fn a_sender_clock_half_a_percent_fast_drops_the_excess_and_holds_at_most_the_cap() {
+        // Two minutes: 28 800 samples more than the receiver takes.
+        let (c, sent, most, held, _) = drift(4824, 12_000);
+        assert!(most <= JITTER_CAP, "{most}");
+        assert_eq!(c.played + c.dropped + held as u64, sent);
+        assert!(c.dropped > 0, "the cap was reached");
+        assert!(c.dropped <= sent / 200, "only about the excess is dropped: {c:?}");
+        assert_eq!((c.underruns, c.gaps, c.late), (0, 0, 0), "{c:?}");
+    }
+
+    #[test]
+    fn a_sender_clock_half_a_percent_slow_runs_dry_now_and_then_and_loses_nothing() {
+        // Two minutes: 28 800 samples fewer than the receiver takes.
+        let (c, sent, most, held, out_of_order) = drift(4776, 12_000);
+        assert!(most <= JITTER_TARGET + 480, "{most}");
+        assert_eq!(c.played + held as u64, sent);
+        assert_eq!(out_of_order, 0);
+        assert_eq!((c.dropped, c.gaps, c.late), (0, 0, 0), "{c:?}");
+        // Each time it runs dry it waits for 40 ms again: not more than
+        // once every 4 s.
+        assert!(c.underruns >= 1 && c.underruns <= 12_000 / 400, "{c:?}");
     }
 
     #[test]

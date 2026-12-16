@@ -68,6 +68,8 @@ OPTIONS:
     --file <FILE>         Stream an Annex B .h264/.h265 file instead of the desktop
     --file-size <WxH>     Picture size announced for --file [default: 1280x720]
     --list                List displays and encoders, then exit
+    --mic-setup           Show the virtual microphone (--mic-device) and enable its recording side
+                          if it is disabled, then exit (Windows)
     --self-test [N]       Capture+encode N frames locally (no network), then exit
     -h, --help            Show this help
     -V, --version         Show version
@@ -79,6 +81,7 @@ enum Mode {
     SelfTest(u32),
     RelayId,
     RelayCheck(String),
+    MicSetup,
 }
 
 /// What `--relay` asked for.
@@ -235,6 +238,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<(Config, Mode, 
                 cfg.file_size = (w.parse().map_err(|_| "invalid width")?, h.parse().map_err(|_| "invalid height")?);
             }
             "--list" => mode = Mode::List,
+            "--mic-setup" => mode = Mode::MicSetup,
             "--self-test" => {
                 let n = match args.peek().and_then(|s| s.parse::<u32>().ok()) {
                     Some(n) => {
@@ -265,6 +269,7 @@ fn main() {
         Mode::SelfTest(n) => self_test(cfg, n),
         Mode::RelayId => relay_id(&extra),
         Mode::RelayCheck(url) => relay_check(&url),
+        Mode::MicSetup => mic_setup(&extra),
     };
     #[cfg(windows)]
     win::finish_restores();
@@ -476,9 +481,12 @@ fn serve(mut cfg: Config, extra: Extra) -> Result<(), String> {
             win::input::report_elevation();
         }
     }
+    // Recording defaults an earlier run switched and could not put back.
+    #[cfg(windows)]
+    win::mic::put_back_leftover(&extra.config_dir);
     cfg.key = load_key(&extra)?;
     let clipboard = clipboard::setting(extra.no_clipboard, cfg.view_only);
-    let mic = mic::setting(&extra.mic, cfg.view_only);
+    let mic = mic::setting(&extra.mic, cfg.view_only, &extra.config_dir);
     let (mut server, relay) = start_server(&cfg, &extra, clipboard, mic)?;
     let local = server.local_addr();
     // Kept until the server stops: dropping it closes the relay link.
@@ -511,6 +519,19 @@ fn serve(mut cfg: Config, extra: Extra) -> Result<(), String> {
     // mappings to be withdrawn before a closing console may end the process.
     wind_down(bridge, reach, serving);
     result
+}
+
+/// `--mic-setup`: starts no session, opens no socket, reads no key.
+fn mic_setup(extra: &Extra) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::mic::setup(&extra.mic.device)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extra;
+        Err("--mic-setup is for Windows: this host has no virtual microphone".into())
+    }
 }
 
 fn list() -> Result<(), String> {
@@ -766,9 +787,30 @@ mod tests {
         assert_eq!(parse_mic(&["--mic-default", "set"]).unwrap_err(), "--mic-default is switch or keep, not 'set'");
         assert_eq!(parse_mic(&["--mic-device", " "]).unwrap_err(), "--mic-device needs a device name");
         assert_eq!(parse_mic(&["--mic"]).unwrap_err(), "--mic needs a value");
-        for flag in ["--mic <auto|off>", "--mic-device <NAME>", "--mic-default <switch|keep>"] {
+        for flag in ["--mic <auto|off>", "--mic-device <NAME>", "--mic-default <switch|keep>", "--mic-setup"] {
             assert!(HELP.contains(flag), "{flag}");
         }
+    }
+
+    #[test]
+    fn mic_setup_without_the_device_changes_nothing_and_writes_nothing() {
+        let dir = temp_dir("mic-setup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = ["--mic-setup", "--mic-device", "no such device (test)", "--config-dir"];
+        let args = args.iter().map(|s| s.to_string()).chain(Some(dir.display().to_string()));
+        let (_, mode, extra) = parse_args_from(args).unwrap();
+        assert!(matches!(mode, Mode::MicSetup));
+        let e = mic_setup(&extra).unwrap_err();
+        // A PC with no sound service at all (a CI machine) cannot list them.
+        #[cfg(windows)]
+        assert!(
+            e == "no sound device named 'no such device (test)' on this PC" || e.starts_with("the sound devices cannot be"),
+            "{e}"
+        );
+        #[cfg(not(windows))]
+        assert!(e.contains("for Windows"), "{e}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "--mic-setup wrote into the config folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
