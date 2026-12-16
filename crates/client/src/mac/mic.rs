@@ -7,7 +7,7 @@
 //! Security > Microphone). The samples go straight to the sender thread
 //! (see `crate::mic`), never to a file or the log.
 
-use std::ptr::NonNull;
+use std::ptr::{null_mut, NonNull};
 use std::sync::mpsc::SyncSender;
 use std::sync::Mutex;
 
@@ -18,7 +18,8 @@ use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2_avf_audio::{
-    AVAudioCommonFormat, AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioPCMBuffer, AVAudioTime,
+    AVAudioCommonFormat, AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioFormat,
+    AVAudioNodeTapBlock, AVAudioPCMBuffer, AVAudioTime,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 use winit::event_loop::EventLoopProxy;
@@ -27,6 +28,23 @@ use winit::event_loop::EventLoopProxy;
 extern "C" {
     /// The media type of sound, for AVCaptureDevice.
     static AVMediaTypeAudio: &'static NSString;
+}
+
+// In tap.m (built by build.rs): the calls into AVAudioEngine that can raise
+// an Objective-C exception. It is caught there; here it would end the client,
+// whose release build aborts on any unwinding. Every object they hand back is
+// the caller's to release.
+extern "C" {
+    /// The format of the engine's input; null with `why` set.
+    fn hs_mic_input_format(engine: &AVAudioEngine, why: *mut *mut NSString) -> *mut AVAudioFormat;
+    /// Installs `tap` on the input's bus 0 in `format` and starts the engine:
+    /// null once it runs, else why not (the tap removed).
+    fn hs_mic_tap_start(
+        engine: &AVAudioEngine,
+        format: &AVAudioFormat,
+        frames: u32,
+        tap: AVAudioNodeTapBlock,
+    ) -> *mut NSString;
 }
 
 /// AVAuthorizationStatus: the person has not answered yet.
@@ -147,11 +165,13 @@ impl Capture {
 
     unsafe fn open(tx: SyncSender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
         let engine = AVAudioEngine::new();
-        let input = engine.inputNode();
-        let format = input.outputFormatForBus(0);
+        let mut why = null_mut();
+        let Some(format) = Retained::from_raw(hs_mic_input_format(&engine, &mut why)) else {
+            return Err(Retained::from_raw(why).map_or("the microphone has no format".into(), |why| why.to_string()));
+        };
         let (channels, rate) = (format.channelCount(), format.sampleRate());
-        // A tap in a format the input cannot give raises an exception, which
-        // would end the client: only the input's own format, checked first.
+        // The tap is put in the input's own format, which the sender must
+        // take: float samples at a rate it knows.
         if channels == 0 || rate_of(rate).is_none() || format.commonFormat() != AVAudioCommonFormat::PCMFormatFloat32 {
             return Err(format!("the microphone gives a format it cannot use ({channels} channels at {rate:.0} Hz)"));
         }
@@ -161,12 +181,9 @@ impl Capture {
         let tap: TapBlock = RcBlock::new(move |buf: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| unsafe {
             take(buf.as_ref(), id, &mix, &to);
         });
-        input.installTapOnBus_bufferSize_format_block(0, TAP_FRAMES, Some(&*format), RcBlock::as_ptr(&tap));
-        engine.prepare();
-        if let Err(e) = engine.startAndReturnError() {
-            input.removeTapOnBus(0);
+        if let Some(why) = Retained::from_raw(hs_mic_tap_start(&engine, &format, TAP_FRAMES, RcBlock::as_ptr(&tap))) {
             let _ = tx.send(Msg::End(id));
-            return Err(e.localizedDescription().to_string());
+            return Err(why.to_string());
         }
         // Posted on a queue of AVAudioEngine's, which must not drop the
         // engine: only a word to the event loop from there. Its block is

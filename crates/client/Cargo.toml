@@ -40,3 +40,8 @@ objc2-avf-audio = { version = "0.3", default-features = false, features = [
     "AVAudioTime",
     "AVAudioTypes",
 ] }
+
+# build.rs compiles src/mac/tap.m when a Mac builds. (For a build dependency
+# cargo matches the system that builds, not the target.)
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

@@ -837,6 +837,7 @@ name = "hyperspace-client"
 version = "0.5.1"
 dependencies = [
  "block2 0.6.2",
+ "cc",
  "hyperspace-bridge",
  "hyperspace-proto",
  "if-addrs",
