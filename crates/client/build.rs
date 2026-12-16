@@ -19,17 +19,16 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Xlinker");
         println!("cargo:rustc-link-arg-bins={arg}");
     }
-    objc();
+    // Compiling tap.m takes Apple's SDK, which only a Mac has. From another
+    // system the Mac client is only checked (`cargo check`), which links
+    // nothing; a build would stop at the link, short of tap.m's calls.
+    if env::var("HOST").is_ok_and(|host| host.contains("apple-darwin")) {
+        objc();
+    }
 }
 
 /// Compiles src/mac/tap.m, without ARC: it says itself who owns what.
-#[cfg(target_os = "macos")]
 fn objc() {
     cc::Build::new().file("src/mac/tap.m").flag("-fobjc-exceptions").flag("-fno-objc-arc").compile("hyperspace_tap");
     println!("cargo:rustc-link-lib=framework=Foundation");
 }
-
-/// From another system the Mac client is only checked (`cargo check`), which
-/// links nothing; compiling tap.m takes Apple's SDK.
-#[cfg(not(target_os = "macos"))]
-fn objc() {}
