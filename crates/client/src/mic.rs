@@ -46,18 +46,58 @@ pub fn granted(welcome: &Welcome) -> bool {
     welcome.features.is_some_and(|f| f & feature::MIC != 0)
 }
 
-/// Mono from `channels`, each holding `frames` samples `stride` apart (an
-/// interleaved buffer gives every channel the same memory, one sample
-/// further). The channels are averaged.
-pub fn downmix(channels: &[&[f32]], stride: usize, frames: usize, out: &mut Vec<f32>) {
-    out.clear();
-    if channels.is_empty() || stride == 0 {
-        return;
-    }
-    let scale = 1.0 / channels.len() as f32;
-    for at in (0..frames).map(|i| i * stride) {
-        let sum: f32 = channels.iter().map(|c| c.get(at).copied().unwrap_or(0.0)).sum();
-        out.push(sum * scale);
+/// A channel counts in the mix once a sample of it went above this: -60
+/// dBFS.
+const HEARD_PEAK: f32 = 0.001;
+/// How long a channel counts after it was last heard, in seconds.
+const HEARD_FOR: f64 = 2.0;
+
+/// Mono from the input's channels: the average of those heard in the last
+/// 2 s. An interface with eight inputs and one microphone gives that
+/// microphone at its own level, not 18 dB lower. One channel always counts:
+/// the last one heard, or the first.
+#[derive(Default)]
+pub struct Downmix {
+    /// For each channel, the frames since one of its samples went above
+    /// -60 dBFS.
+    quiet: Vec<u64>,
+    /// The channels in the mix of the buffer at hand.
+    counted: Vec<usize>,
+}
+
+impl Downmix {
+    /// Mono in `out` from `channels`, each holding `frames` samples `stride`
+    /// apart (an interleaved buffer gives every channel the same memory, one
+    /// sample further), at `rate` Hz. A channel heard in this buffer counts
+    /// in its mix at once.
+    pub fn mix(&mut self, channels: &[&[f32]], stride: usize, frames: usize, rate: f64, out: &mut Vec<f32>) {
+        out.clear();
+        if channels.is_empty() || stride == 0 {
+            return;
+        }
+        if self.quiet.len() != channels.len() {
+            self.quiet = vec![u64::MAX; channels.len()];
+        }
+        for (c, quiet) in channels.iter().zip(&mut self.quiet) {
+            let heard = (0..frames).rev().find(|&i| c.get(i * stride).is_some_and(|x| x.abs() > HEARD_PEAK));
+            *quiet = match heard {
+                Some(i) => (frames - 1 - i) as u64,
+                None => quiet.saturating_add(frames as u64),
+            };
+        }
+        let window = (rate * HEARD_FOR) as u64;
+        self.counted.clear();
+        self.counted.extend((0..channels.len()).filter(|&c| self.quiet[c] < window));
+        if self.counted.is_empty() {
+            // The first of those heard last.
+            let last = (0..channels.len()).min_by_key(|&c| self.quiet[c]).unwrap_or(0);
+            self.counted.push(last);
+        }
+        let scale = 1.0 / self.counted.len() as f32;
+        for at in (0..frames).map(|i| i * stride) {
+            let sum: f32 = self.counted.iter().map(|&c| channels[c].get(at).copied().unwrap_or(0.0)).sum();
+            out.push(sum * scale);
+        }
     }
 }
 
@@ -492,18 +532,98 @@ mod tests {
         let left = [1.0, 0.5, 0.0];
         let right = [0.0, 0.5, 1.0];
         let mut out = Vec::new();
-        downmix(&[&left, &right], 1, 3, &mut out);
+        Downmix::default().mix(&[&left, &right], 1, 3, 48_000.0, &mut out);
         assert_eq!(out, [0.5, 0.5, 0.5]);
 
         // Interleaved: both channels in one buffer, a sample apart.
         let both = [1.0, 0.0, 0.5, 0.5, 0.0, 1.0];
-        downmix(&[&both[..5], &both[1..]], 2, 3, &mut out);
+        Downmix::default().mix(&[&both[..5], &both[1..]], 2, 3, 48_000.0, &mut out);
         assert_eq!(out, [0.5, 0.5, 0.5]);
 
-        downmix(&[&left], 1, 3, &mut out);
+        Downmix::default().mix(&[&left], 1, 3, 48_000.0, &mut out);
         assert_eq!(out, left);
-        downmix(&[], 1, 3, &mut out);
+        Downmix::default().mix(&[], 1, 3, 48_000.0, &mut out);
         assert!(out.is_empty());
+    }
+
+    /// The loudest sample of `x`.
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn one_microphone_on_a_many_input_interface_keeps_its_level() {
+        let voice = sine(440.0, 48_000, 0, 4_800);
+        let silent = vec![0.0; 4_800];
+        let mut out = Vec::new();
+        for inputs in [2, 8] {
+            // The microphone on the second input, the others silent.
+            let channels: Vec<&[f32]> = (0..inputs).map(|c| if c == 1 { &voice[..] } else { &silent[..] }).collect();
+            let mut d = Downmix::default();
+            d.mix(&channels, 1, 4_800, 48_000.0, &mut out);
+            assert_eq!(out, voice, "{inputs} inputs");
+        }
+        // Input noise under -60 dBFS does not count either.
+        let hiss = vec![0.000_5; 4_800];
+        Downmix::default().mix(&[&hiss, &voice], 1, 4_800, 48_000.0, &mut out);
+        assert_eq!(out, voice);
+    }
+
+    #[test]
+    fn a_channel_counts_for_two_seconds_after_it_was_last_heard() {
+        let voice = sine(440.0, 48_000, 0, 4_800);
+        let silent = vec![0.0; 4_800];
+        let mut d = Downmix::default();
+        let mut out = Vec::new();
+        // Two microphones heard: their average.
+        d.mix(&[&voice, &voice], 1, 4_800, 48_000.0, &mut out);
+        assert_eq!(out, voice);
+        // The second goes quiet: it still counts for 2 s (20 buffers of
+        // 100 ms), so the first is at half its level meanwhile.
+        for n in 1..=19 {
+            d.mix(&[&voice, &silent], 1, 4_800, 48_000.0, &mut out);
+            assert!((peak(&out) - peak(&voice) / 2.0).abs() < 1e-6, "buffer {n}");
+        }
+        d.mix(&[&voice, &silent], 1, 4_800, 48_000.0, &mut out);
+        assert_eq!(out, voice);
+        // Heard again: it counts from its first buffer.
+        d.mix(&[&voice, &voice], 1, 4_800, 48_000.0, &mut out);
+        assert_eq!(out, voice);
+        // A 2 s window at any rate.
+        let slow = sine(440.0, 16_000, 0, 1_600);
+        let quiet = vec![0.0; 1_600];
+        let mut d = Downmix::default();
+        d.mix(&[&slow, &slow], 1, 1_600, 16_000.0, &mut out);
+        for _ in 1..=19 {
+            d.mix(&[&slow, &quiet], 1, 1_600, 16_000.0, &mut out);
+        }
+        assert!((peak(&out) - peak(&slow) / 2.0).abs() < 1e-6);
+        d.mix(&[&slow, &quiet], 1, 1_600, 16_000.0, &mut out);
+        assert_eq!(out, slow);
+    }
+
+    #[test]
+    fn with_every_channel_silent_one_still_counts() {
+        let a = vec![0.000_2; 480];
+        let b = vec![0.000_4; 480];
+        let mut out = Vec::new();
+        // Never heard: the first channel, not an average that hides it.
+        let mut d = Downmix::default();
+        d.mix(&[&a, &b], 1, 480, 48_000.0, &mut out);
+        assert_eq!(out, a);
+        // Gone quiet: the one heard last.
+        let voice = sine(440.0, 48_000, 0, 480);
+        let mut d = Downmix::default();
+        d.mix(&[&a, &voice], 1, 480, 48_000.0, &mut out);
+        for _ in 0..250 {
+            d.mix(&[&a, &b], 1, 480, 48_000.0, &mut out);
+        }
+        assert_eq!(out, b);
+        // Another number of channels (another input) starts over.
+        d.mix(&[&b], 1, 480, 48_000.0, &mut out);
+        assert_eq!(out, b);
+        d.mix(&[&a, &b, &b], 1, 480, 48_000.0, &mut out);
+        assert_eq!(out, a);
     }
 
     #[test]

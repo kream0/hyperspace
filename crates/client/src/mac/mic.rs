@@ -9,10 +9,11 @@
 
 use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use super::UserEvent;
-use crate::mic::{downmix, rate_of, Msg};
+use crate::mic::{rate_of, Downmix, Msg};
 use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
@@ -87,13 +88,14 @@ const TAP_FRAMES: u32 = 4_800;
 
 type TapBlock = RcBlock<dyn Fn(NonNull<AVAudioPCMBuffer>, NonNull<AVAudioTime>)>;
 
-/// One buffer from the tap, made mono and sent as capture `id`. Called on a
-/// thread of AVAudioEngine's: it must not panic (nothing would catch it).
+/// One buffer from the tap, made mono by `mix` and sent as capture `id`.
+/// Called on a thread of AVAudioEngine's: it must not panic (nothing would
+/// catch it).
 ///
 /// # Safety
 ///
 /// `buf` is the buffer the tap was handed, valid for the call.
-unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, to: &Sender<Msg>) {
+unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, mix: &Mutex<Downmix>, to: &Sender<Msg>) {
     let (frames, stride, data) = (buf.frameLength() as usize, buf.stride(), buf.floatChannelData());
     if frames == 0 || stride == 0 || data.is_null() {
         return;
@@ -108,7 +110,8 @@ unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, to: &Sender<Msg>) {
     let slices: Vec<&[f32]> =
         (0..channels).map(|c| std::slice::from_raw_parts((*data.add(c)).as_ptr().cast_const(), span)).collect();
     let mut mono = Vec::with_capacity(frames);
-    downmix(&slices, stride, frames, &mut mono);
+    let Ok(mut mix) = mix.lock() else { return };
+    mix.mix(&slices, stride, frames, rate, &mut mono);
     let _ = to.send(Msg::Chunk { capture: id, rate, samples: mono });
 }
 
@@ -143,8 +146,9 @@ impl Capture {
         }
         let _ = tx.send(Msg::Begin(id));
         let to = tx.clone();
+        let mix = Mutex::new(Downmix::default());
         let tap: TapBlock = RcBlock::new(move |buf: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| unsafe {
-            take(buf.as_ref(), id, &to);
+            take(buf.as_ref(), id, &mix, &to);
         });
         input.installTapOnBus_bufferSize_format_block(0, TAP_FRAMES, Some(&*format), RcBlock::as_ptr(&tap));
         engine.prepare();
