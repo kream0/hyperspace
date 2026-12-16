@@ -161,6 +161,14 @@ impl Prefs {
         }
     }
 
+    /// These settings with those the hello carries taken from `from`.
+    pub fn with_session_of(mut self, from: &Prefs) -> Prefs {
+        for key in Key::ALL.into_iter().filter(|k| k.in_session()) {
+            self.set_from(from, key);
+        }
+        self
+    }
+
     /// A setting as the file writes it.
     pub fn value(&self, key: Key) -> String {
         match key {
@@ -445,6 +453,25 @@ mod tests {
         assert_eq!((p.bitrate_kbps, p.fps, p.codecs, p.key_mode), (0, 0, wire::CODEC_MASK_ALL, Mode::CmdAsWin));
         assert!(p.clipboard && !p.fullscreen && p.title_stats);
         assert_eq!(p.shortcut, Shortcut::DoubleEscape);
+    }
+
+    #[test]
+    fn a_launch_without_the_saved_settings_keeps_those_the_hello_does_not_carry() {
+        let saved = Prefs {
+            bitrate_kbps: 12_500,
+            fps: 120,
+            codecs: Codec::Hevc.mask(),
+            key_mode: Mode::CmdAsAlt,
+            clipboard: false,
+            fullscreen: true,
+            title_stats: false,
+            shortcut: Shortcut::Off,
+            position: (0.25, 1.0),
+        };
+        let d = Prefs::default();
+        let p = saved.with_session_of(&d);
+        assert_eq!((p.bitrate_kbps, p.fps, p.codecs, p.clipboard), (d.bitrate_kbps, d.fps, d.codecs, d.clipboard));
+        assert_eq!(Prefs { bitrate_kbps: 12_500, fps: 120, codecs: Codec::Hevc.mask(), clipboard: false, ..p }, saved);
     }
 
     #[test]

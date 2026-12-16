@@ -557,6 +557,14 @@ impl Menu {
         }
     }
 
+    /// The PC refused the saved settings at launch, and the session runs
+    /// without them: the settings open on the red line. The first key or
+    /// click away from them closes them, as always.
+    pub fn refused_at_launch(&mut self) {
+        self.notice = Some(Notice::Refused);
+        self.open();
+    }
+
     /// The last second's statistics, for the panel's top line.
     pub fn stats(&mut self, s: &Stats) {
         let dropped = self.dropped.map_or(0, |d| s.frames_dropped.saturating_sub(d)) as f64;
@@ -1790,6 +1798,23 @@ mod tests {
         m.toggle(KEY_M);
         m.toggle(KEY_M);
         m.refused(&[], &before);
+        assert_eq!(top_line(&m).1, DIM);
+    }
+
+    #[test]
+    fn saved_settings_refused_at_launch_open_the_panel_on_the_red_line() {
+        let mut m = menu();
+        m.session(false);
+        m.refused_at_launch();
+        assert_eq!(m.shown(), Shown::Open);
+        assert_eq!(top_line(&m), ("The PC refused the change: settings put back.".to_string(), DANGER));
+        // The first key, the pointer away from the panel, is the PC's and
+        // closes it; the line goes with it.
+        let a = code(MenuKey::Other);
+        assert!(m.key_down(a, MenuKey::Other, false, Instant::now()));
+        assert!(m.key_up(a));
+        assert_eq!(m.shown(), Shown::Hidden);
+        m.toggle(KEY_M);
         assert_eq!(top_line(&m).1, DIM);
     }
 }
