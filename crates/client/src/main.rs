@@ -11,6 +11,10 @@ mod mac;
 // The window's menu, apart from AppKit, so its tests run everywhere.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
+// The microphone's way to the host, apart from the macOS capture, so its
+// tests run everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mic;
 mod relay;
 mod session;
 // The window client reads and writes it; the tests check it everywhere.

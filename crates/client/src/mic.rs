@@ -1,0 +1,709 @@
+//! The microphone's samples on their way to the host, apart from the macOS
+//! capture so the tests run everywhere.
+//!
+//! The capture hands over buffers as macOS delivers them: at the input's own
+//! rate, with any number of channels, 100 ms or more at a time. Here they
+//! become mono 48 kHz samples, go out one packet at a time at the pace they
+//! were spoken (the host holds only 100 ms), and give the level shown in the
+//! menu. Nothing here keeps, writes or logs the sound itself.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hyperspace_proto::mic::{sample_from_f32, Cutter, Level, JITTER_TARGET, SAMPLE_RATE};
+use hyperspace_proto::secure::DATA_OVERHEAD;
+use hyperspace_proto::wire::{feature, Welcome, FRAG_HEADER_LEN};
+
+use crate::session::{Connection, Link};
+
+/// From the capture to the sender. Each capture has its own id: a buffer
+/// that arrives after its capture ended (the tap can still be running while
+/// it is removed) is dropped, not taken for a new burst.
+pub enum Msg {
+    Begin(u64),
+    Chunk { capture: u64, rate: f64, samples: Vec<f32> },
+    End(u64),
+}
+
+/// Whether the host took the microphone in this session.
+pub fn granted(welcome: &Welcome) -> bool {
+    welcome.features.is_some_and(|f| f & feature::MIC != 0)
+}
+
+/// Mono from `channels`, each holding `frames` samples `stride` apart (an
+/// interleaved buffer gives every channel the same memory, one sample
+/// further). The channels are averaged.
+pub fn downmix(channels: &[&[f32]], stride: usize, frames: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if channels.is_empty() || stride == 0 {
+        return;
+    }
+    let scale = 1.0 / channels.len() as f32;
+    for at in (0..frames).map(|i| i * stride) {
+        let sum: f32 = channels.iter().map(|c| c.get(at).copied().unwrap_or(0.0)).sum();
+        out.push(sum * scale);
+    }
+}
+
+/// The input's rate in whole Hz, or None for a rate no microphone has.
+pub fn rate_of(hz: f64) -> Option<u32> {
+    (hz.is_finite() && (8_000.0..=384_000.0).contains(&hz)).then(|| hz.round() as u32)
+}
+
+/// Linear resampling to 48 kHz, its phase exact from one buffer to the
+/// next. A change of rate starts over.
+#[derive(Default)]
+pub struct Resampler {
+    rate: u32,
+    /// The input sample before the next buffer's first.
+    prev: Option<f32>,
+    /// Where the next output sample falls after `prev`, in 1/48000ths of an
+    /// input sample.
+    at: u64,
+}
+
+impl Resampler {
+    pub fn reset(&mut self) {
+        *self = Resampler::default();
+    }
+
+    /// Appends to `out` the 48 kHz samples that `input`, at `rate`, makes.
+    pub fn push(&mut self, rate: u32, input: &[f32], out: &mut Vec<f32>) {
+        if rate != self.rate {
+            self.reset();
+            self.rate = rate;
+        }
+        if rate == SAMPLE_RATE {
+            out.extend_from_slice(input);
+            return;
+        }
+        let mut input = input;
+        let prev = match self.prev {
+            Some(p) => p,
+            None => match input.split_first() {
+                Some((&first, rest)) => {
+                    input = rest;
+                    first
+                }
+                None => return,
+            },
+        };
+        let one = u64::from(SAMPLE_RATE);
+        let n = input.len() as u64;
+        // Sample j after `prev`: `prev` itself for 0, then the input's.
+        let s = |j: u64| if j == 0 { prev } else { input[j as usize - 1] };
+        while self.at < n * one {
+            let j = self.at / one;
+            let frac = (self.at % one) as f32 / one as f32;
+            let (a, b) = (s(j), s(j + 1));
+            out.push(a + (b - a) * frac);
+            self.at += u64::from(rate);
+        }
+        self.at -= n * one;
+        self.prev = Some(input.last().copied().unwrap_or(prev));
+    }
+}
+
+/// The credit kept while nothing waits to be sent (40 ms): a buffer that
+/// comes late goes out at once, but a long gap does not become a burst.
+const CREDIT_CAP: usize = JITTER_TARGET;
+/// Samples queued beyond the largest buffer (50 ms) that show the capture
+/// runs a little faster than this clock: one more packet goes each time.
+const SLACK: usize = 2_400;
+/// The most samples queued: 1 s. Older ones are dropped.
+const QUEUE_CAP: usize = SAMPLE_RATE as usize;
+const NANOS: u128 = 1_000_000_000;
+
+/// Sends the samples at the pace they were captured: whole packets as time
+/// allows, whatever the size of the buffers they came in.
+struct Pacer {
+    queue: VecDeque<i16>,
+    /// Samples that may go now.
+    credit: usize,
+    /// Time not yet in `credit`, in nanoseconds times 48000: under a sample.
+    part: u128,
+    last: Instant,
+    /// The largest buffer pushed: between two, the queue holds up to that.
+    biggest: usize,
+}
+
+impl Pacer {
+    fn new(now: Instant) -> Pacer {
+        Pacer { queue: VecDeque::new(), credit: CREDIT_CAP, part: 0, last: now, biggest: 0 }
+    }
+
+    /// A new burst from `now`: the first samples may go at once.
+    fn restart(&mut self, now: Instant) {
+        self.credit = CREDIT_CAP;
+        self.part = 0;
+        self.last = now;
+        self.biggest = 0;
+    }
+
+    fn push(&mut self, samples: &[i16]) {
+        self.biggest = self.biggest.max(samples.len());
+        self.queue.extend(samples);
+        let over = self.queue.len().saturating_sub(QUEUE_CAP);
+        self.queue.drain(..over);
+    }
+
+    /// Moves to `out` the samples due by `now`, in whole packets.
+    fn due(&mut self, now: Instant, per_packet: usize, out: &mut Vec<i16>) {
+        self.part += now.saturating_duration_since(self.last).as_nanos() * u128::from(SAMPLE_RATE);
+        self.last = self.last.max(now);
+        self.credit += (self.part / NANOS) as usize;
+        self.part %= NANOS;
+        let mut take = 0;
+        while self.credit >= per_packet && self.queue.len() - take >= per_packet {
+            self.credit -= per_packet;
+            take += per_packet;
+        }
+        if self.queue.len() - take > self.biggest + SLACK {
+            take += per_packet;
+        }
+        self.credit = self.credit.min(CREDIT_CAP);
+        out.extend(self.queue.drain(..take));
+    }
+
+    fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn take_all(&mut self, out: &mut Vec<i16>) {
+        out.extend(self.queue.drain(..));
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+}
+
+/// Steps of the level shown in the menu: 0 is silence (or below -60 dBFS),
+/// the last is full scale.
+pub const LEVEL_STEPS: u8 = 10;
+/// Samples measured for each level shown: 100 ms.
+const LEVEL_WINDOW: u64 = 4_800;
+/// The quietest level shown above 0, in dB below full scale.
+const LEVEL_FLOOR: f64 = -60.0;
+
+/// The step shown for a mean loudness of `dbfs`.
+pub fn level_step(dbfs: f64) -> u8 {
+    let step = (dbfs - LEVEL_FLOOR) / -LEVEL_FLOOR * f64::from(LEVEL_STEPS);
+    step.round().clamp(0.0, f64::from(LEVEL_STEPS)) as u8
+}
+
+/// The level of what is captured, as steps for the menu: only the
+/// loudness, never the sound.
+#[derive(Default)]
+struct Meter {
+    level: Level,
+    shown: Option<u8>,
+    changed: bool,
+}
+
+impl Meter {
+    fn add(&mut self, samples: &[i16]) {
+        for &s in samples {
+            self.level.add(s);
+            if self.level.samples() >= LEVEL_WINDOW {
+                let step = self.level.rms_dbfs().map(level_step);
+                self.level = Level::default();
+                self.show(step);
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.level = Level::default();
+        self.show(None);
+    }
+
+    fn show(&mut self, step: Option<u8>) {
+        if self.shown != step {
+            self.shown = step;
+            self.changed = true;
+        }
+    }
+
+    /// The level to show, when it changed since last asked.
+    fn take(&mut self) -> Option<Option<u8>> {
+        std::mem::take(&mut self.changed).then_some(self.shown)
+    }
+}
+
+/// The captured samples, made into a 48 kHz stream sent at its pace to the
+/// session of the moment. One stream per session: its positions go on from
+/// burst to burst, and start over with the next session.
+pub struct Sender {
+    /// The capture whose buffers are taken.
+    open: Option<u64>,
+    /// The capture ended: what is queued goes, then the burst's LAST packet.
+    ending: bool,
+    resampler: Resampler,
+    pacer: Pacer,
+    meter: Meter,
+    /// The session's id and its stream.
+    stream: Option<(u64, Cutter)>,
+    mono: Vec<f32>,
+    out: Vec<i16>,
+}
+
+impl Sender {
+    pub fn new(now: Instant) -> Sender {
+        Sender {
+            open: None,
+            ending: false,
+            resampler: Resampler::default(),
+            pacer: Pacer::new(now),
+            meter: Meter::default(),
+            stream: None,
+            mono: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// Whether it needs the clock: a burst is on or ending.
+    pub fn busy(&self) -> bool {
+        self.open.is_some() || self.ending
+    }
+
+    pub fn message(&mut self, msg: Msg, now: Instant) {
+        match msg {
+            Msg::Begin(id) => {
+                if !self.busy() {
+                    self.pacer.restart(now);
+                }
+                self.open = Some(id);
+                self.ending = false;
+                self.resampler.reset();
+            }
+            Msg::Chunk { capture, rate, samples } => {
+                let Some(rate) = rate_of(rate).filter(|_| self.open == Some(capture)) else {
+                    return;
+                };
+                self.mono.clear();
+                self.resampler.push(rate, &samples, &mut self.mono);
+                self.out.clear();
+                self.out.extend(self.mono.iter().map(|&x| sample_from_f32(x)));
+                self.meter.add(&self.out);
+                self.pacer.push(&self.out);
+            }
+            Msg::End(id) => {
+                if self.open == Some(id) {
+                    self.open = None;
+                    self.ending = true;
+                    self.meter.close();
+                }
+            }
+        }
+    }
+
+    /// Sends what is due by `now` to `session` (its id and datagram size),
+    /// or drops it when there is no session that takes the microphone.
+    pub fn tick(&mut self, now: Instant, session: Option<(u64, usize)>, send: &mut dyn FnMut(&[u8])) {
+        let Some((id, datagram)) = session else {
+            self.pacer.clear();
+            self.ending = false;
+            return;
+        };
+        if self.stream.as_ref().is_none_or(|(s, _)| *s != id) {
+            self.stream = Some((id, Cutter::new(datagram)));
+        }
+        let Some((_, cutter)) = self.stream.as_mut() else {
+            return;
+        };
+        let per_packet = cutter.samples_per_packet();
+        self.out.clear();
+        self.pacer.due(now, per_packet, &mut self.out);
+        if self.ending && self.pacer.queued() < per_packet {
+            self.pacer.take_all(&mut self.out);
+            cutter.push(&self.out, send);
+            cutter.end(send);
+            self.ending = false;
+        } else {
+            cutter.push(&self.out, send);
+        }
+    }
+
+    /// The level to show in the menu, when it changed: None once the
+    /// microphone is off.
+    pub fn take_level(&mut self) -> Option<Option<u8>> {
+        self.meter.take()
+    }
+}
+
+/// The sender's pace while a burst is on: a packet is 10 ms.
+const TICK: Duration = Duration::from_millis(10);
+
+/// One session's way to the host.
+struct Target {
+    id: u64,
+    link: Arc<Link>,
+    datagram: usize,
+}
+
+/// Where the sender finds the session: set on each connect, read on each
+/// send.
+#[derive(Default)]
+pub struct Sessions {
+    inner: Mutex<(u64, Option<Target>)>,
+}
+
+impl Sessions {
+    /// A new session, whose stream starts over. Returns whether its host
+    /// took the microphone; when not, nothing is sent in it.
+    pub fn connected(&self, conn: &Connection) -> bool {
+        let take = granted(&conn.welcome);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.0 += 1;
+        let datagram = usize::from(conn.welcome.chunk) + DATA_OVERHEAD + FRAG_HEADER_LEN;
+        inner.1 = take.then(|| Target { id: inner.0, link: conn.link.clone(), datagram });
+        take
+    }
+
+    fn current(&self) -> Option<(u64, Arc<Link>, usize)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.1.as_ref().map(|t| (t.id, t.link.clone(), t.datagram))
+    }
+}
+
+/// The sender thread: takes the capture's messages, sends the packets at
+/// their pace to the session in `sessions`, and passes each change of level
+/// to `show`, until `show` returns false (the window is gone) or every
+/// sender of `rx` is dropped. Idle, it waits without waking.
+pub fn run(rx: Receiver<Msg>, sessions: &Sessions, show: &mut dyn FnMut(Option<u8>) -> bool) {
+    let mut sender = Sender::new(Instant::now());
+    loop {
+        let first = if sender.busy() {
+            match rx.recv_timeout(TICK) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return,
+            }
+        };
+        for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            sender.message(m, Instant::now());
+        }
+        let target = sessions.current();
+        let session = target.as_ref().map(|(id, _, datagram)| (*id, *datagram));
+        sender.tick(Instant::now(), session, &mut |p| {
+            if let Some((_, link, _)) = &target {
+                link.send(p);
+            }
+        });
+        if let Some(level) = sender.take_level() {
+            if !show(level) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperspace_proto::mic::samples_for;
+    use hyperspace_proto::wire::{parse, Packet};
+
+    /// A datagram whose packets hold 480 samples (10 ms).
+    const DATAGRAM: usize = 1_200;
+    const MS: Duration = Duration::from_millis(1);
+
+    struct Sent {
+        start: u32,
+        len: usize,
+        last: bool,
+    }
+
+    fn sent(packets: &[Vec<u8>]) -> Vec<Sent> {
+        packets
+            .iter()
+            .map(|p| match parse(p) {
+                Some(Packet::Mic(m)) => Sent { start: m.start, len: m.pcm16_len(), last: m.last },
+                _ => panic!("not a MIC packet"),
+            })
+            .collect()
+    }
+
+    fn sine(hz: f64, rate: u32, from: usize, n: usize) -> Vec<f32> {
+        (from..from + n)
+            .map(|i| (0.5 * (std::f64::consts::TAU * hz * i as f64 / f64::from(rate)).sin()) as f32)
+            .collect()
+    }
+
+    /// Ticks every 10 ms for `ms`, from `*t`, collecting the packets.
+    fn run_for(s: &mut Sender, t: &mut Instant, ms: u64, session: Option<(u64, usize)>, out: &mut Vec<Vec<u8>>) {
+        for _ in 0..ms / 10 {
+            *t += 10 * MS;
+            s.tick(*t, session, &mut |p| out.push(p.to_vec()));
+        }
+    }
+
+    #[test]
+    fn the_test_datagram_holds_ten_ms() {
+        assert_eq!(samples_for(DATAGRAM), 480);
+    }
+
+    #[test]
+    fn downmix_averages_deinterleaved_and_interleaved_channels() {
+        let left = [1.0, 0.5, 0.0];
+        let right = [0.0, 0.5, 1.0];
+        let mut out = Vec::new();
+        downmix(&[&left, &right], 1, 3, &mut out);
+        assert_eq!(out, [0.5, 0.5, 0.5]);
+
+        // Interleaved: both channels in one buffer, a sample apart.
+        let both = [1.0, 0.0, 0.5, 0.5, 0.0, 1.0];
+        downmix(&[&both[..5], &both[1..]], 2, 3, &mut out);
+        assert_eq!(out, [0.5, 0.5, 0.5]);
+
+        downmix(&[&left], 1, 3, &mut out);
+        assert_eq!(out, left);
+        downmix(&[], 1, 3, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rates_that_no_microphone_has_are_refused() {
+        assert_eq!(rate_of(44_100.0), Some(44_100));
+        assert_eq!(rate_of(47_999.6), Some(48_000));
+        assert_eq!(rate_of(0.0), None);
+        assert_eq!(rate_of(f64::NAN), None);
+        assert_eq!(rate_of(1e9), None);
+    }
+
+    #[test]
+    fn at_48_khz_the_samples_pass_unchanged() {
+        let mut r = Resampler::default();
+        let input = sine(440.0, 48_000, 0, 1001);
+        let mut out = Vec::new();
+        r.push(48_000, &input, &mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resampling_does_not_depend_on_how_the_buffers_are_cut() {
+        for rate in [44_100, 16_000, 96_000, 22_050] {
+            let input = sine(1000.0, rate, 0, 20_000);
+            let mut whole = Vec::new();
+            Resampler::default().push(rate, &input, &mut whole);
+
+            let mut cut = Vec::new();
+            let mut r = Resampler::default();
+            let mut rest = &input[..];
+            for size in [1, 7, 1023, 4410, 333, 1].into_iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (a, b) = rest.split_at(size.min(rest.len()));
+                r.push(rate, a, &mut cut);
+                rest = b;
+            }
+            assert_eq!(cut, whole, "rate {rate}");
+
+            // As many samples as the time they cover, at 48 kHz.
+            let expected = (input.len() - 1) as f64 * 48_000.0 / f64::from(rate);
+            assert!((whole.len() as f64 - expected).abs() <= 1.0, "rate {rate}: {} for {expected}", whole.len());
+        }
+    }
+
+    #[test]
+    fn a_resampled_tone_keeps_its_pitch() {
+        let input = sine(1000.0, 44_100, 0, 44_100);
+        let mut out = Vec::new();
+        Resampler::default().push(44_100, &input, &mut out);
+        let ideal = sine(1000.0, 48_000, 0, out.len());
+        let worst = out.iter().zip(&ideal).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.005, "off by {worst}");
+    }
+
+    #[test]
+    fn a_change_of_rate_starts_over() {
+        let mut r = Resampler::default();
+        let mut out = Vec::new();
+        r.push(44_100, &sine(1000.0, 44_100, 0, 4410), &mut out);
+        out.clear();
+        r.push(48_000, &[0.25; 10], &mut out);
+        assert_eq!(out, [0.25; 10]);
+        out.clear();
+        r.push(16_000, &[0.5; 4], &mut out);
+        // The first sample of a new rate waits for the next to interpolate.
+        assert_eq!(out.len(), 9);
+        assert!(out.iter().all(|&x| x == 0.5));
+    }
+
+    #[test]
+    fn a_large_buffer_goes_out_at_the_pace_it_was_spoken() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        s.message(Msg::Begin(1), t);
+        // 400 ms at once, as a tap may hand over.
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 19_200] }, t);
+        let mut out = Vec::new();
+        s.tick(t, Some((1, DATAGRAM)), &mut |p| out.push(p.to_vec()));
+        // At once only what the host would hold before playing: 40 ms.
+        assert_eq!(out.len(), JITTER_TARGET / 480);
+        run_for(&mut s, &mut t, 100, Some((1, DATAGRAM)), &mut out);
+        // Then one packet each 10 ms.
+        assert_eq!(out.len(), JITTER_TARGET / 480 + 10);
+        run_for(&mut s, &mut t, 1_000, Some((1, DATAGRAM)), &mut out);
+        let packets = sent(&out);
+        assert_eq!(packets.len(), 40);
+        for (n, p) in packets.iter().enumerate() {
+            assert_eq!((p.start, p.len, p.last), (n as u32 * 480, 480, false));
+        }
+    }
+
+    #[test]
+    fn a_capture_slightly_faster_than_the_clock_does_not_fall_behind() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        s.message(Msg::Begin(1), t);
+        let mut out = Vec::new();
+        let mut worst = 0;
+        // 100 ms buffers every 99 ms, for 60 s: 600 ms more than the clock.
+        for _ in 0..600 {
+            s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+            for _ in 0..99 {
+                t += MS;
+                s.tick(t, Some((1, DATAGRAM)), &mut |p| out.push(p.to_vec()));
+            }
+            worst = worst.max(s.pacer.queued());
+        }
+        assert!(worst <= 4_800 + SLACK + 480, "queued {worst}");
+        assert_eq!(sent(&out).iter().map(|p| p.len).sum::<usize>() + s.pacer.queued(), 600 * 4_800);
+    }
+
+    #[test]
+    fn the_queue_holds_one_second_at_most() {
+        let t = Instant::now();
+        let mut s = Sender::new(t);
+        s.message(Msg::Begin(1), t);
+        for _ in 0..30 {
+            s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+        }
+        assert_eq!(s.pacer.queued(), 48_000);
+    }
+
+    #[test]
+    fn bursts_go_on_from_where_the_last_one_ended_and_end_with_last() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        let session = Some((7, DATAGRAM));
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 1_000] }, t);
+        s.message(Msg::End(1), t);
+        run_for(&mut s, &mut t, 100, session, &mut out);
+        assert!(!s.busy());
+        s.message(Msg::Begin(2), t);
+        s.message(Msg::Chunk { capture: 2, rate: 48_000.0, samples: vec![0.1; 500] }, t);
+        s.message(Msg::End(2), t);
+        run_for(&mut s, &mut t, 100, session, &mut out);
+        let p = sent(&out);
+        let got: Vec<_> = p.iter().map(|p| (p.start, p.len, p.last)).collect();
+        assert_eq!(got, [(0, 480, false), (480, 480, false), (960, 40, true), (1000, 480, false), (1480, 20, true)]);
+    }
+
+    #[test]
+    fn the_queued_tail_still_goes_at_its_pace_after_the_switch_is_off() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 9_600] }, t);
+        s.message(Msg::End(1), t);
+        s.tick(t, Some((1, DATAGRAM)), &mut |p| out.push(p.to_vec()));
+        assert_eq!(out.len(), 4);
+        assert!(s.busy());
+        run_for(&mut s, &mut t, 160, Some((1, DATAGRAM)), &mut out);
+        let p = sent(&out);
+        // 20 packets, then the LAST one, empty: nothing was left over.
+        assert_eq!(p.len(), 21);
+        assert!(p[..20].iter().all(|p| p.len == 480 && !p.last));
+        assert!(p[20].last && p[20].start == 9_600 && p[20].len == 0);
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn a_buffer_from_an_ended_capture_is_dropped() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::End(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+        run_for(&mut s, &mut t, 200, Some((1, DATAGRAM)), &mut out);
+        let p = sent(&out);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].last && p[0].len == 0);
+        // Nor does it start a burst once the next capture is on.
+        s.message(Msg::Begin(2), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+        assert_eq!(s.pacer.queued(), 0);
+    }
+
+    #[test]
+    fn a_new_session_starts_its_stream_over() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
+        run_for(&mut s, &mut t, 30, Some((1, DATAGRAM)), &mut out);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
+        run_for(&mut s, &mut t, 30, Some((2, DATAGRAM)), &mut out);
+        let starts: Vec<_> = sent(&out).iter().map(|p| p.start).collect();
+        assert_eq!(starts, [0, 480, 0, 480]);
+    }
+
+    #[test]
+    fn without_a_session_that_takes_it_nothing_is_kept_or_sent() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_800] }, t);
+        run_for(&mut s, &mut t, 50, None, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(s.pacer.queued(), 0);
+        s.message(Msg::End(1), t);
+        run_for(&mut s, &mut t, 50, None, &mut out);
+        assert!(out.is_empty());
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn the_level_steps_from_silence_to_full_scale() {
+        assert_eq!(level_step(-120.0), 0);
+        assert_eq!(level_step(-60.0), 0);
+        assert_eq!(level_step(-30.0), LEVEL_STEPS / 2);
+        assert_eq!(level_step(0.0), LEVEL_STEPS);
+        assert_eq!(level_step(3.0), LEVEL_STEPS);
+    }
+
+    #[test]
+    fn the_level_is_shown_when_it_changes_and_cleared_when_off() {
+        let t = Instant::now();
+        let mut s = Sender::new(t);
+        s.message(Msg::Begin(1), t);
+        assert_eq!(s.take_level(), None);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] }, t);
+        assert_eq!(s.take_level(), Some(Some(0)));
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] }, t);
+        assert_eq!(s.take_level(), None);
+        // A full-scale square wave.
+        let square: Vec<f32> = (0..4_800).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: square }, t);
+        assert_eq!(s.take_level(), Some(Some(LEVEL_STEPS)));
+        s.message(Msg::End(1), t);
+        assert_eq!(s.take_level(), Some(None));
+    }
+}
