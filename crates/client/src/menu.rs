@@ -412,9 +412,14 @@ impl Menu {
         }
     }
 
+    /// When `tick` has something to do next, if it ever has.
+    pub fn deadline(&self) -> Option<Instant> {
+        (self.shown == Shown::Pill && !self.touched && !self.hover).then(|| self.shown_at + PILL_TIMEOUT)
+    }
+
     /// Hides a pill the pointer never reached once its time is up.
     pub fn tick(&mut self, now: Instant) {
-        if self.shown == Shown::Pill && !self.touched && !self.hover && now.saturating_duration_since(self.shown_at) >= PILL_TIMEOUT {
+        if self.deadline().is_some_and(|d| now >= d) {
             self.hide();
         }
     }
@@ -869,15 +874,19 @@ mod tests {
     fn a_pill_the_pointer_never_reaches_hides_after_a_while() {
         let t = Instant::now();
         let mut m = menu();
+        assert_eq!(m.deadline(), None);
         show_pill(&mut m, t);
+        assert_eq!(m.deadline(), Some(t + ms(200) + PILL_TIMEOUT));
         m.tick(t + ms(4000));
         assert_eq!(m.shown(), Shown::Pill);
         m.tick(t + ms(5300));
         assert_eq!(m.shown(), Shown::Hidden);
+        assert_eq!(m.deadline(), None);
         // Once reached, it stays.
         show_pill(&mut m, t + ms(6000));
         m.pointer_moved(centre(m.box_rect().unwrap()));
         m.pointer_moved((10.0, 700.0));
+        assert_eq!(m.deadline(), None);
         m.tick(t + ms(20_000));
         assert_eq!(m.shown(), Shown::Pill);
     }
