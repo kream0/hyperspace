@@ -250,15 +250,21 @@ fn read_volume(v: &IAudioEndpointVolume) -> Result<mic::Volume, String> {
     Ok(mic::Volume { scalar, db })
 }
 
-/// Sets `v` to 0 dB, if 0 dB is within its range.
-fn zero_volume(v: &IAudioEndpointVolume) -> Result<(), String> {
+/// `v`'s range in dB: lowest, highest.
+fn volume_range(v: &IAudioEndpointVolume) -> Result<(f32, f32), String> {
     let (mut min, mut max, mut step) = (0f32, 0f32, 0f32);
-    unsafe { v.GetVolumeRange(&mut min, &mut max, &mut step) }
-        .map_err(|e| format!("its range cannot be read ({})", hr_str(&e)))?;
-    if !(min..=max).contains(&0.0) {
-        return Err(format!("0 dB is outside its range, {min:+.1} to {max:+.1} dB"));
+    unsafe { v.GetVolumeRange(&mut min, &mut max, &mut step) }.map_err(|e| hr_str(&e))?;
+    Ok((min, max))
+}
+
+/// Sets `v` to 0 dB ([`volume_range`] says whether it can), or back to a
+/// slider's place.
+fn set_volume(v: &IAudioEndpointVolume, level: mic::VolumeTo) -> Result<(), String> {
+    match level {
+        mic::VolumeTo::ZeroDb => unsafe { v.SetMasterVolumeLevel(0.0, std::ptr::null()) },
+        mic::VolumeTo::Scalar(s) => unsafe { v.SetMasterVolumeLevelScalar(s, std::ptr::null()) },
     }
-    unsafe { v.SetMasterVolumeLevel(0.0, std::ptr::null()) }.map_err(|e| {
+    .map_err(|e| {
         if e.code() == E_ACCESSDENIED {
             "Windows refused (it may take an administrator)".to_string()
         } else {
@@ -858,7 +864,8 @@ pub fn setup(name: &str) -> Result<(), String> {
     let (lines, done) = mic::volumes_to_zero(
         name,
         |i| volumes[i].as_ref().map_err(String::clone).and_then(read_volume),
-        |i| volumes[i].as_ref().map_err(String::clone).and_then(zero_volume),
+        |i| volumes[i].as_ref().map_err(String::clone).and_then(volume_range),
+        |i, level| volumes[i].as_ref().map_err(String::clone).and_then(|v| set_volume(v, level)),
     );
     for line in lines {
         println!("{line}");

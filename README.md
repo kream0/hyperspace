@@ -385,7 +385,10 @@ travels inside the same encrypted session, directly or through a relay.
   loud sounds came out clipped. At 0 dB on both sides they hear it as it is
   sent. `--mic-setup` prints the volumes it found and the ones it set, and
   how to put the old ones back by hand; it changes nothing when both are at
-  0 dB already, and touches no other device. The host itself never changes
+  0 dB already, and touches no other device. It enables the recording side
+  and sets both volumes of the device named by `--mic-device`, so naming a
+  real headset would put its speaker at 100 %: only name a virtual
+  microphone. The host itself never changes
   a volume: when the two together are more than 1 dB away from 0 dB, its
   log says so once per start, and to run `--mic-setup`.
 - **While it is on,** the virtual microphone is the PC's recording default,
