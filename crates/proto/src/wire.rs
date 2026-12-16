@@ -65,7 +65,11 @@ pub mod mic_format {
 /// Bits of the flags byte of a MIC packet; bits not listed here are
 /// ignored, kept for later.
 pub mod mic_flag {
-    /// The last packet of a burst: the microphone was switched off.
+    /// The last packet of a burst: the user switched the microphone off,
+    /// or the session is ending. Never sent at a pause in speech: the
+    /// client sends silence then. The host closes its playback 300 ms
+    /// after it; the recording default goes back 3 s after the last MIC
+    /// packet, with or without this flag.
     pub const LAST: u8 = 1;
 }
 
@@ -227,8 +231,11 @@ pub struct MicChunk<'a> {
     pub format: u8,
     /// [`mic_flag::LAST`]: the burst ends after this packet.
     pub last: bool,
-    /// The samples; for [`mic_format::PCM16`] a whole number of them (the
-    /// parser refuses an odd length). May be empty on a LAST packet.
+    /// The samples; for [`mic_format::PCM16`] a whole number of them, at
+    /// most [`MAX_PACKET_SAMPLES`] (the parser refuses an odd length and a
+    /// longer packet). May be empty on a LAST packet.
+    ///
+    /// [`MAX_PACKET_SAMPLES`]: crate::mic::MAX_PACKET_SAMPLES
     pub data: &'a [u8],
 }
 
@@ -450,7 +457,11 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
             let format = r.u8()?;
             // Bits other than LAST are ignored, kept for later.
             let last = r.u8()? & mic_flag::LAST != 0;
-            if format == mic_format::PCM16 && r.0.len() % 2 != 0 {
+            // A whole number of samples, no more than a sender ever puts
+            // in one packet.
+            if format == mic_format::PCM16
+                && (r.0.len() % 2 != 0 || r.0.len() > crate::mic::MAX_PACKET_SAMPLES * 2)
+            {
                 return None;
             }
             Packet::Mic(MicChunk { start, format, last, data: r.0 })
@@ -922,6 +933,16 @@ mod tests {
         // PCM16 carries a whole number of samples.
         mic(&mut v, &MicChunk { data: &data[..5], ..m });
         assert_eq!(parse(&v), None);
+        // And no more than 480 of them: 960 bytes parse, 962 do not.
+        let long: Vec<u8> = (0..962u32).map(|i| i as u8).collect();
+        mic(&mut v, &MicChunk { data: &long[..960], ..m });
+        assert!(matches!(parse(&v), Some(Packet::Mic(p)) if p.pcm16_len() == crate::mic::MAX_PACKET_SAMPLES));
+        mic(&mut v, &MicChunk { data: &long, ..m });
+        assert_eq!(v.len(), MIC_HEADER_LEN + 962);
+        assert_eq!(parse(&v), None);
+        // A format this side does not know is not held to it.
+        mic(&mut v, &MicChunk { format: 1, data: &long, ..m });
+        assert!(matches!(parse(&v), Some(Packet::Mic(p)) if p.data.len() == 962));
         // A format this side does not know parses, with its bytes as they
         // are, and has no PCM16 samples.
         let later = MicChunk { format: 1, data: &data[..5], ..m };

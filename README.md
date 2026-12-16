@@ -380,17 +380,23 @@ travels inside the same encrypted session, directly or through a relay.
   without the microphone.
 - **While it is on,** the virtual microphone is the PC's recording default,
   so apps that record from the default hear it with nothing to change. The
-  earlier defaults come back once the microphone has been quiet for 5 s, at
-  the end of the session, or when the host exits; a default changed in the
-  meantime is left as it was set. If the host could not put them back (it
-  was killed, the PC lost power), it does so the next time it starts.
+  earlier defaults come back 3 s after the last sound the Mac sent, whether
+  its microphone was switched off or the sound stopped coming; switched on
+  again within those 3 s, it keeps them switched, with no second change.
+  They come back at once at the end of the session, when the host exits,
+  when its window is closed and when it stops on an internal error. A
+  default changed in the meantime is left as it was set. If the host could
+  not put them back (it was killed, the PC lost power), it tries again the
+  next time it starts, and after 3 starts it says to set them by hand.
   `--mic-default keep` leaves the defaults alone: choose Steam Streaming
   Microphone in the app instead.
 - **Turn the Mac microphone on before you press record:** an app that is
   already recording when the default changes may keep the earlier
   microphone.
 - **Nothing of the sound is kept:** the host's log gives counts and a level
-  at the start and the end of each stretch of speech, never the sound.
+  each time the Mac microphone is switched on and off, never the sound. The
+  client stops sending only when the microphone is switched off or the
+  session ends, never at a pause in speech: a pause is sent as silence.
 - **Options:** `--mic off` turns it off; `--mic-device <NAME>` plays into
   another virtual microphone (the name shown under it in Sound settings);
   `--view-only` turns it off too.
