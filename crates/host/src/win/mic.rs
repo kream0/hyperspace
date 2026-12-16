@@ -10,11 +10,15 @@
 //! host that did not end cleanly puts them back at its next start. Putting
 //! back only touches a role that is still the virtual microphone: a device
 //! chosen since is left alone.
+//!
+//! The server loop never waits for Windows. Every question about the sound
+//! devices and the recording defaults goes to one thread ([`com`]), which
+//! answers them in the order they were asked: a put-back never overtakes
+//! the switch it undoes. The playback opens on a thread of its own.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, Once, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,8 +31,8 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioClient, IAudioRenderClient,
     IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATEMASK_ALL, DEVICE_STATE_ACTIVE,
-    DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVE_FORMAT_PCM,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
+    DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -40,15 +44,19 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_LPWSTR;
 
 use super::hr_str;
-use crate::mic::{self, put_back_text, Device, Options, Outcome, Play, Setting, Switched, DEFAULTS_FILE, ROLES};
+use crate::mic::{
+    self, put_back_text, Answer, Asked, Device, Options, Outcome, Play, Setting, Switched, Worker, DEFAULTS_FILE, ROLES,
+};
 
-/// How long a question to Windows about its sound devices may take before
-/// the host goes on without the answer.
+/// How long the host's start waits for Windows (a leftover put back, the
+/// first look at the sound devices) before it goes on without the answer;
+/// and how long its end waits for the last put-back.
 const LIMIT: Duration = Duration::from_secs(5);
 /// The same when the host is ending on a panic: it must end soon.
 const PANIC_LIMIT: Duration = Duration::from_millis(900);
-/// How long the playback may take to open.
-const OPEN_WAIT: Duration = Duration::from_secs(2);
+/// Playback threads alive at once at most: one playing, and one that was
+/// told to stop and has not yet (a sound service that hangs holds them).
+const PLAYBACKS: usize = 2;
 /// The playback buffer asked of Windows, in 100 ns units (30 ms).
 const BUFFER_HNS: i64 = 300_000;
 /// Samples handed over at a time: 10 ms.
@@ -99,19 +107,14 @@ impl Drop for Com {
     }
 }
 
-/// Runs `f` on a thread of its own with COM, and waits for it at most
-/// `limit`: a sound service that does not answer never holds the session.
-/// None if it did not finish in time (it finishes on its own).
-fn run_com<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("mic-default".into())
-        .spawn(move || {
-            let _com = Com::new();
-            let _ = tx.send(f());
-        })
-        .ok()?;
-    rx.recv_timeout(limit).ok()
+static COM: OnceLock<Worker> = OnceLock::new();
+
+/// The thread that asks Windows about the sound devices and the recording
+/// defaults, one question at a time, in the order asked. A sound service
+/// that hangs holds this one thread, never the session, and starts no
+/// other.
+fn com() -> &'static Worker {
+    COM.get_or_init(|| Worker::start("mic-com", Com::new))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -181,7 +184,6 @@ fn state_name(state: DEVICE_STATE) -> &'static str {
     match state {
         DEVICE_STATE_ACTIVE => "enabled",
         DEVICE_STATE_DISABLED => "disabled",
-        DEVICE_STATE_NOTPRESENT => "not present",
         DEVICE_STATE_UNPLUGGED => "unplugged",
         _ => "in an unknown state",
     }
@@ -204,31 +206,34 @@ fn find(name: &str) -> Result<Found, String> {
     Ok(Found { render: side(&en, eRender, name)?, capture: side(&en, eCapture, name)? })
 }
 
-/// The side of the device named `name` (any case) that flows `flow`; the
-/// most usable one if there are several.
+/// The side of the device named `name` (any case) that flows `flow`.
+/// Devices Windows only remembers (no longer present) are not looked at.
+/// Several of that name is an error: playing into, or enabling, the wrong
+/// one is worse than no microphone.
 fn side(en: &IMMDeviceEnumerator, flow: EDataFlow, name: &str) -> Result<Option<Side>, String> {
-    let rank = |s: DEVICE_STATE| match s {
-        DEVICE_STATE_ACTIVE => 0,
-        DEVICE_STATE_DISABLED => 1,
-        DEVICE_STATE_UNPLUGGED => 2,
-        _ => 3,
-    };
     let want = name.to_lowercase();
-    let all = unsafe { en.EnumAudioEndpoints(flow, DEVICE_STATE(DEVICE_STATEMASK_ALL)) }
+    let present = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0);
+    let all = unsafe { en.EnumAudioEndpoints(flow, present) }
         .map_err(|e| format!("the sound devices cannot be listed ({})", hr_str(&e)))?;
     let count = unsafe { all.GetCount() }.map_err(|e| format!("the sound devices cannot be listed ({})", hr_str(&e)))?;
-    let mut best: Option<Side> = None;
+    let mut found = None;
+    let mut matches = 0;
     for i in 0..count {
         let Ok(dev) = (unsafe { all.Item(i) }) else { continue };
         if adapter_name(&dev).is_none_or(|n| n.to_lowercase() != want) {
             continue;
         }
         let (Ok(state), Ok(id)) = (unsafe { dev.GetState() }, device_id(&dev)) else { continue };
-        if best.as_ref().is_none_or(|b| rank(state) < rank(b.state)) {
-            best = Some(Side { id, state });
-        }
+        matches += 1;
+        found = Some(Side { id, state });
     }
-    Ok(best)
+    if matches > 1 {
+        let which = if flow == eRender { "playback" } else { "recording" };
+        return Err(format!(
+            "{matches} {which} sides are named '{name}': which one is meant cannot be told, so none is used"
+        ));
+    }
+    Ok(found)
 }
 
 /// A switch whose defaults are not back yet.
@@ -238,7 +243,7 @@ struct Pending {
 }
 
 /// The switch in force, if any: one at a time, as there is one session at
-/// a time.
+/// a time. Only the [`com`] thread changes it (and a panic, on its way out).
 static SWITCHED: Mutex<Option<Pending>> = Mutex::new(None);
 
 fn switched() -> MutexGuard<'static, Option<Pending>> {
@@ -258,7 +263,9 @@ static PANIC_HOOK: Once = Once::new();
 
 /// A panic ends the whole process in the release build (`panic =
 /// "abort"`: nothing unwinds, nothing is dropped). The defaults are put
-/// back on the way out all the same, after what the panic has to say.
+/// back on the way out all the same, after what the panic has to say: on a
+/// thread of its own (the [`com`] thread may be the one that panicked, or
+/// busy), waited for at most [`PANIC_LIMIT`].
 fn put_back_on_panic() {
     PANIC_HOOK.call_once(|| {
         let earlier = std::panic::take_hook();
@@ -271,28 +278,84 @@ fn put_back_on_panic() {
                 Err(TryLockError::Poisoned(e)) => e.into_inner().take(),
                 Err(TryLockError::WouldBlock) => None,
             };
-            if let Some(p) = p {
-                log!("{}", restore_within(p, PANIC_LIMIT));
-            }
+            let Some(p) = p else { return };
+            let (reply, mut answer) = Answer::pending();
+            let spawned = std::thread::Builder::new().name("mic-restore".into()).spawn(move || {
+                let _com = Com::new();
+                let _ = reply.give(restore_now(p));
+            });
+            let said = match spawned.map(|_| answer.wait(PANIC_LIMIT)) {
+                Ok(Asked::Answered(said)) => said,
+                _ => "recording default not put back: no answer from Windows in time (the next start puts it back)"
+                    .into(),
+            };
+            log!("mic: {said}");
         }));
     });
 }
 
-/// The microphone for `--mic auto` on Windows: granted to a client that
-/// offers it if the virtual microphone is there and usable, which is
-/// looked at once, when the client asks.
+/// What the last look at the sound devices found: the ids of the playback
+/// side and the recording side, or why they cannot be used.
+type Looked = Result<(String, String), String>;
+
+/// The sound devices as last looked at, for the grant to read at once.
+struct Devices {
+    looked: Mutex<Option<Looked>>,
+    /// A look is asked and not done: no other is asked meanwhile.
+    looking: AtomicBool,
+}
+
+impl Devices {
+    fn looked(&self) -> MutexGuard<'_, Option<Looked>> {
+        self.looked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Asks the [`com`] thread to look at the sound devices again, unless a
+/// look is on its way already. The answer says when it is done.
+fn look(devices: &Arc<Devices>, name: &str) -> Option<Answer<()>> {
+    if devices.looking.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let (d, name) = (devices.clone(), name.to_string());
+    let asked = com().query(
+        move || {
+            let looked = find(&name).and_then(|f| usable(&name, f));
+            *d.looked() = Some(looked);
+            d.looking.store(false, Ordering::SeqCst);
+        },
+        |()| {},
+    );
+    if asked.is_none() {
+        devices.looking.store(false, Ordering::SeqCst);
+    }
+    asked
+}
+
+/// The microphone for `--mic auto` on Windows. The sound devices are
+/// looked at once here, at the host's start, and looked at again (off the
+/// server loop) each time a client is granted the microphone, for the next
+/// one: the grant itself reads what was found, at once. A device gone since
+/// the last look means a burst that cannot play, and one line that says so.
 pub fn setting(opts: &Options, config_dir: &Path) -> Setting {
     put_back_on_panic();
     let name = opts.device.clone();
     let switch = opts.switch_default;
     let file = config_dir.join(DEFAULTS_FILE);
+    let devices = Arc::new(Devices { looked: Mutex::new(None), looking: AtomicBool::new(false) });
+    let first = look(&devices, &name).map(|mut a| a.wait(LIMIT));
+    if !matches!(first, Some(Asked::Answered(()))) {
+        log!(
+            "mic: no answer from Windows about its sound devices within {} s; asked again at each session",
+            LIMIT.as_secs()
+        );
+    }
     Setting::On(Box::new(move || {
-        let looked = name.clone();
-        let found = run_com(LIMIT, move || find(&looked))
-            .ok_or_else(|| format!("no answer from Windows about its sound devices within {} s", LIMIT.as_secs()))??;
-        let mic = usable(&name, found)?;
-        Ok(Box::new(WinMic { name: name.clone(), render: mic.0, ours: mic.1, switch, file: file.clone() })
-            as Box<dyn Device>)
+        let looked = devices.looked().clone();
+        drop(look(&devices, &name));
+        let (render, ours) =
+            looked.unwrap_or_else(|| Err("Windows has not said yet what sound devices this PC has".into()))?;
+        Ok(Box::new(WinMic { name: name.clone(), render, ours, switch, file: file.clone() }) as Box<dyn Device>)
     }))
 }
 
@@ -327,6 +390,29 @@ struct WinMic {
     file: PathBuf,
 }
 
+/// A playback asked to open has not answered yet: no other is started.
+static OPENING: AtomicBool = AtomicBool::new(false);
+/// Playback threads alive (see [`PLAYBACKS`]).
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// Clears its flag when dropped.
+struct Clears(&'static AtomicBool);
+
+impl Drop for Clears {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Counts one less when dropped.
+struct CountsDown(&'static AtomicUsize);
+
+impl Drop for CountsDown {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Device for WinMic {
     fn describe(&self) -> String {
         if self.switch {
@@ -342,68 +428,95 @@ impl Device for WinMic {
         }
     }
 
-    fn open(&mut self, play: Arc<Mutex<Play>>, stop: Arc<AtomicBool>) -> Result<JoinHandle<()>, String> {
+    fn open(
+        &mut self,
+        play: Arc<Mutex<Play>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(JoinHandle<()>, Answer<Result<(), String>>), String> {
+        if OPENING.swap(true, Ordering::SeqCst) {
+            return Err("the previous playback has not opened yet (Windows is slow to answer)".into());
+        }
+        let opening = Clears(&OPENING);
+        if PLAYING.fetch_add(1, Ordering::SeqCst) >= PLAYBACKS {
+            PLAYING.fetch_sub(1, Ordering::SeqCst);
+            return Err(format!("{PLAYBACKS} earlier playbacks have not stopped yet (Windows is slow to answer)"));
+        }
+        let alive = CountsDown(&PLAYING);
         let id = self.render.clone();
-        let (tx, rx) = mpsc::channel();
-        let stopped = stop.clone();
+        let (reply, answer) = Answer::pending();
+        // Not started: the closure, with both marks, is dropped, and they
+        // are cleared.
         let thread = std::thread::Builder::new()
             .name("mic-play".into())
             .spawn(move || {
+                let _alive = alive;
                 let _com = Com::new();
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
-                let render = match Render::open(&id) {
+                let opened = Render::open(&id);
+                drop(opening);
+                let render = match opened {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = tx.send(Err(open_error(&e)));
+                        let _ = reply.give(Err(open_error(&e)));
                         return;
                     }
                 };
-                let _ = tx.send(Ok(()));
-                match render.run(&play, &stopped) {
+                if reply.give(Ok(())).is_err() {
+                    // The session gave up on it meanwhile, and said so.
+                    return;
+                }
+                match render.run(&play, &stop) {
                     Ok(()) => {}
                     Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => log!("mic: the virtual microphone went away"),
                     Err(e) => log!("mic: playback stopped: {}", hr_str(&e)),
                 }
             })
             .map_err(|e| format!("the playback cannot start ({e})"))?;
-        match rx.recv_timeout(OPEN_WAIT) {
-            Ok(Ok(())) => Ok(thread),
-            Ok(Err(why)) => {
-                let _ = thread.join();
-                Err(why)
-            }
-            Err(_) => {
-                // It stops by itself as soon as it opens.
-                stop.store(true, Ordering::Relaxed);
-                Err(format!("the playback did not open within {} s", OPEN_WAIT.as_secs()))
-            }
-        }
+        Ok((thread, answer))
     }
 
-    fn switch_default(&mut self) -> Result<Option<String>, String> {
+    fn switch_default(&mut self) -> Answer<Result<Option<String>, String>> {
         if !self.switch {
-            return Ok(None);
+            return Answer::ready(Ok(None));
         }
         let (ours, file) = (self.ours.clone(), self.file.clone());
         let asked = Instant::now();
-        match run_com(LIMIT, move || switch_now(ours, file)) {
-            // How long it held up the burst's start.
-            Some(done) => done.map(|said| Some(format!("{said} in {} ms", asked.elapsed().as_millis()))),
-            // It may still happen: what it switches is written down first,
-            // and put back like any other.
-            None => Ok(Some(format!(
-                "recording default: no answer from Windows within {} s; whatever it switches is put back all the same",
-                LIMIT.as_secs()
-            ))),
-        }
+        com()
+            .query(
+                move || switch_now(&ours, &file, asked).map(Some),
+                |late: Result<Option<String>, String>| match late {
+                    Ok(Some(said)) | Err(said) => log!("mic: {said}"),
+                    Ok(None) => {}
+                },
+            )
+            .unwrap_or_else(|| {
+                Answer::ready(Err(
+                    "the recording default was not switched: Windows is still busy with earlier requests".into()
+                ))
+            })
     }
 
-    fn restore_default(&mut self) -> Option<String> {
-        let p = switched().take()?;
-        Some(restore_within(p, LIMIT))
+    fn restore_default(&mut self) -> Option<Answer<Option<String>>> {
+        ask_restore()
     }
+}
+
+/// Asks the [`com`] thread to put back the switch in force, after whatever
+/// was asked before. None: it is busy with earlier requests.
+fn ask_restore() -> Option<Answer<Option<String>>> {
+    com().query(
+        || {
+            let p = switched().take();
+            p.map(restore_now)
+        },
+        |late: Option<String>| {
+            if let Some(said) = late {
+                log!("mic: {said}");
+            }
+        },
+    )
 }
 
 fn open_error(e: &windows::core::Error) -> String {
@@ -479,7 +592,7 @@ impl Render {
             unsafe { WaitForSingleObject(self.event.0, 20) };
             let queued = unsafe { self.client.GetCurrentPadding()? };
             let mut free = self.ahead.saturating_sub(queued);
-            while free > 0 {
+            while free > 0 && !stop.load(Ordering::Relaxed) {
                 let n = free.min(CHUNK as u32);
                 mic::lock(play).pull(&mut buf[..n as usize]);
                 unsafe {
@@ -501,62 +614,68 @@ impl Drop for Render {
 }
 
 /// Makes the recording side `ours` each role's recording default, after
-/// writing down what each was (in `file`, and in [`SWITCHED`]).
-fn switch_now(ours: String, file: PathBuf) -> Result<String, String> {
+/// writing down what each was (in `file`, and in [`SWITCHED`]). On the
+/// [`com`] thread; `asked` is when the session asked it.
+fn switch_now(ours: &str, file: &Path, asked: Instant) -> Result<String, String> {
     let en = enumerator()?;
     let policy = policy_config()
         .map_err(|e| format!("the recording default cannot be switched on this Windows ({})", hr_str(&e)))?;
     let now = all_read(&read_defaults(&en)).map_err(|e| format!("the recording default could not be read ({e})"))?;
-    let is_ours = |id: &Option<String>| id.as_deref() == Some(ours.as_str());
-    // A switch that could not be put back earlier knows what came before
-    // the virtual microphone: never write the virtual microphone down as
-    // what to go back to.
-    let earlier = switched().take().filter(|p| p.rec.ours == ours);
+    let is_ours = |id: &Option<String>| id.as_deref() == Some(ours);
+    // A switch kept from earlier (a put-back that failed, a leftover of an
+    // earlier run) knows what came before the virtual microphone: never
+    // write the virtual microphone down as what to go back to. One kept for
+    // another device (another --mic-device) is put back first: there is
+    // one file for both.
+    let kept = switched().take();
+    let earlier = match kept {
+        Some(other) if other.rec.ours != ours => {
+            let out = put_back_now(&other.rec);
+            if out.contains(&Outcome::Failed) {
+                keep(other);
+                return Err(format!(
+                    "the recording default was not switched: an earlier switch to another device is not back yet ({})",
+                    put_back_text(&out)
+                ));
+            }
+            let _ = std::fs::remove_file(&other.file);
+            None
+        }
+        same => same,
+    };
     let was = std::array::from_fn(|i| match &earlier {
         Some(p) if is_ours(&now[i]) => p.rec.was[i].clone(),
         _ => now[i].clone(),
     });
-    let rec = Switched { ours: ours.clone(), was };
+    let tries = earlier.as_ref().map_or(0, |p| p.rec.tries);
+    let rec = Switched { ours: ours.to_string(), was, tries };
     if rec.was.iter().all(is_ours) {
-        if earlier.is_some() {
-            let _ = std::fs::remove_file(&file);
+        if let Some(p) = earlier {
+            let _ = std::fs::remove_file(&p.file);
         }
         return Ok("the virtual microphone already is the recording default".into());
     }
-    if let Err(e) = write_down(&file, &rec) {
+    if let Err(e) = mic::write_down(file, &rec) {
         if let Some(p) = earlier {
             keep(p);
         }
         return Err(format!("the recording default was not switched: {DEFAULTS_FILE} cannot be written ({e})"));
     }
-    *switched() = Some(Pending { file: file.clone(), rec: rec.clone() });
-    for i in 0..3 {
-        if is_ours(&now[i]) {
+    *switched() = Some(Pending { file: file.to_path_buf(), rec: rec.clone() });
+    for (i, cur) in now.iter().enumerate() {
+        if is_ours(cur) {
             continue;
         }
-        if let Err(e) = set_default(&policy, &ours, ROLE[i]) {
+        if let Err(e) = set_default(&policy, ours, ROLE[i]) {
             let mut why = format!("the recording default could not be switched ({}: {})", ROLES[i], hr_str(&e));
             let p = switched().take();
-            let out = put_back_now(&rec);
-            if out.contains(&Outcome::Failed) {
-                if let Some(p) = p {
-                    keep(p);
-                }
-                why.push_str(&format!("; {} (the next start tries again)", put_back_text(&out)));
-            } else {
-                let _ = std::fs::remove_file(&file);
+            if let Some(p) = p {
+                why.push_str(&format!("; {}", restore_now(p)));
             }
             return Err(why);
         }
     }
-    Ok("recording default switched to the virtual microphone".into())
-}
-
-/// Writes `rec` to `file` whole or not at all.
-fn write_down(file: &Path, rec: &Switched) -> std::io::Result<()> {
-    let tmp = file.with_file_name(format!("{DEFAULTS_FILE}.tmp"));
-    std::fs::write(&tmp, rec.to_text())?;
-    std::fs::rename(&tmp, file)
+    Ok(mic::switched_text(&rec, asked.elapsed().as_millis()))
 }
 
 /// Puts back what `rec` switched, where it is still the virtual microphone.
@@ -568,26 +687,18 @@ fn put_back_now(rec: &Switched) -> [Outcome; 3] {
     mic::put_back(rec, &now, |i, id| set_default(&policy, id, ROLE[i]).is_ok())
 }
 
-/// Puts back `p` within `limit`; the line that says how it went. What could
-/// not be put back is kept (and its file left) for the next try.
-fn restore_within(p: Pending, limit: Duration) -> String {
-    let rec = p.rec.clone();
-    match run_com(limit, move || put_back_now(&rec)) {
-        Some(out) => {
-            let mut line = format!("mic: {}", put_back_text(&out));
-            if out.contains(&Outcome::Failed) {
-                keep(p);
-                line.push_str(" (the next start tries again)");
-            } else {
-                let _ = std::fs::remove_file(&p.file);
-            }
-            line
-        }
-        None => {
-            keep(p);
-            "mic: recording default not put back: no answer from Windows in time (the next start puts it back)".into()
-        }
+/// Puts back `p`; the text that says how it went. What could not be put
+/// back is kept, and its file left, for the next try.
+fn restore_now(p: Pending) -> String {
+    let out = put_back_now(&p.rec);
+    let mut said = put_back_text(&out);
+    if out.contains(&Outcome::Failed) {
+        keep(p);
+        said.push_str(" (tried again when the host exits, and at its next start)");
+    } else {
+        let _ = std::fs::remove_file(&p.file);
     }
+    said
 }
 
 /// Called before the process ends: a recording default still switched (a
@@ -596,35 +707,66 @@ pub fn finish_restores() {
     finish_restores_within(LIMIT);
 }
 
-/// The same, within `limit` (closing the console leaves only seconds).
+/// The same, within `limit` (closing the console leaves only seconds). It
+/// is asked of the [`com`] thread after everything asked before it, so its
+/// answer also says that a put-back the session's end asked is done.
 pub fn finish_restores_within(limit: Duration) {
-    let p = switched().take();
-    if let Some(p) = p {
-        log!("{}", restore_within(p, limit));
+    // Never started: nothing was ever switched.
+    let Some(worker) = COM.get() else { return };
+    let asked = worker.query(
+        || {
+            let p = switched().take();
+            p.map(restore_now)
+        },
+        |late: Option<String>| {
+            if let Some(said) = late {
+                log!("mic: {said}");
+            }
+        },
+    );
+    match asked.map(|mut a| a.wait(limit)) {
+        Some(Asked::Answered(Some(said))) => log!("mic: {said}"),
+        Some(Asked::Answered(None)) => {}
+        _ => log!(
+            "mic: no answer from Windows before the end; a recording default still switched, if any, \
+             is put back at the next start"
+        ),
     }
 }
 
 /// At the host's start: the defaults written down by an earlier run that
 /// did not end cleanly are put back where they are still the virtual
-/// microphone, and the file is removed. One line says it; nothing at all
-/// when there is no such file.
+/// microphone (see [`mic::put_back_leftover_in`]); what could not be is
+/// kept, in its file and for this run's next put-back. One line says it;
+/// nothing at all when there is no such file.
 pub fn put_back_leftover(config_dir: &Path) {
-    let file = config_dir.join(DEFAULTS_FILE);
-    let text = match std::fs::read_to_string(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        read => read.ok(),
-    };
-    let Some(rec) = text.as_deref().and_then(Switched::parse) else {
-        let _ = std::fs::remove_file(&file);
-        log!("mic: {DEFAULTS_FILE} left by an earlier run is unreadable; removed, nothing put back");
-        return;
-    };
-    let said = match run_com(LIMIT, move || put_back_now(&rec)) {
-        Some(out) => put_back_text(&out),
-        None => format!("no answer from Windows within {} s, nothing put back", LIMIT.as_secs()),
-    };
-    let _ = std::fs::remove_file(&file);
-    log!("mic: {DEFAULTS_FILE} left by an earlier run: {said}; the file is removed");
+    put_back_on_panic();
+    let there = config_dir.join(DEFAULTS_FILE).exists();
+    let dir = config_dir.to_path_buf();
+    let asked = com().query(
+        move || {
+            let (line, rec) = mic::put_back_leftover_in(&dir, put_back_now)?;
+            if let Some(rec) = rec {
+                keep(Pending { file: dir.join(DEFAULTS_FILE), rec });
+            }
+            Some(line)
+        },
+        |late: Option<String>| {
+            if let Some(line) = late {
+                log!("{line}");
+            }
+        },
+    );
+    match asked.map(|mut a| a.wait(LIMIT)) {
+        Some(Asked::Answered(Some(line))) => log!("{line}"),
+        Some(Asked::Answered(None)) => {}
+        _ if there => log!(
+            "mic: {DEFAULTS_FILE} left by an earlier run: no answer from Windows within {} s; \
+             put back when Windows answers",
+            LIMIT.as_secs()
+        ),
+        _ => {}
+    }
 }
 
 /// `--mic-setup`: shows both sides of the virtual microphone and, if its
@@ -671,7 +813,7 @@ pub fn setup(name: &str) -> Result<(), String> {
     if after.iter().zip(&before).all(|(a, b)| a.as_ref() == Ok(b)) {
         println!("The recording defaults are unchanged.");
     } else {
-        let rec = Switched { ours: capture.id.clone(), was: before };
+        let rec = Switched { ours: capture.id.clone(), was: before, tries: 0 };
         let out = mic::put_back(&rec, &after, |i, id| set_default(&policy, id, ROLE[i]).is_ok());
         println!("Enabling it moved the recording defaults: {}.", put_back_text(&out));
         print_defaults("Recording defaults now", &read_defaults(&en));
