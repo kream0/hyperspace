@@ -169,6 +169,8 @@ const SLACK: usize = 2_400;
 /// The most samples queued: 1 s. Older ones are dropped.
 const QUEUE_CAP: usize = SAMPLE_RATE as usize;
 const NANOS: u128 = 1_000_000_000;
+/// How long a large buffer counts in the slack: 5 s.
+const BIGGEST_FOR: Duration = Duration::from_secs(5);
 
 /// Sends the samples at the pace they were captured: whole packets as time
 /// allows, whatever the size of the buffers they came in.
@@ -179,13 +181,15 @@ struct Pacer {
     /// Time not yet in `credit`, in nanoseconds times 48000: under a sample.
     part: u128,
     last: Instant,
-    /// The largest buffer pushed: between two, the queue holds up to that.
-    biggest: usize,
+    /// The buffers pushed in the last 5 s that no later one is as large as,
+    /// with when: the first is the largest. Between two buffers, the queue
+    /// holds up to that.
+    sizes: VecDeque<(Instant, usize)>,
 }
 
 impl Pacer {
     fn new(now: Instant) -> Pacer {
-        Pacer { queue: VecDeque::new(), credit: CREDIT_CAP, part: 0, last: now, biggest: 0 }
+        Pacer { queue: VecDeque::new(), credit: CREDIT_CAP, part: 0, last: now, sizes: VecDeque::new() }
     }
 
     /// A new burst from `now`: the first samples may go at once.
@@ -193,11 +197,17 @@ impl Pacer {
         self.credit = CREDIT_CAP;
         self.part = 0;
         self.last = now;
-        self.biggest = 0;
+        self.sizes.clear();
     }
 
-    fn push(&mut self, samples: &[i16]) {
-        self.biggest = self.biggest.max(samples.len());
+    fn push(&mut self, samples: &[i16], now: Instant) {
+        while self.sizes.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) >= BIGGEST_FOR) {
+            self.sizes.pop_front();
+        }
+        while self.sizes.back().is_some_and(|&(_, len)| len <= samples.len()) {
+            self.sizes.pop_back();
+        }
+        self.sizes.push_back((now, samples.len()));
         self.queue.extend(samples);
         let over = self.queue.len().saturating_sub(QUEUE_CAP);
         self.queue.drain(..over);
@@ -214,11 +224,16 @@ impl Pacer {
             self.credit -= per_packet;
             take += per_packet;
         }
-        if self.queue.len() - take > self.biggest + SLACK {
+        if self.queue.len() - take > self.biggest() + SLACK {
             take += per_packet;
         }
         self.credit = self.credit.min(CREDIT_CAP);
         out.extend(self.queue.drain(..take));
+    }
+
+    /// The largest buffer pushed in the last 5 s.
+    fn biggest(&self) -> usize {
+        self.sizes.front().map_or(0, |&(_, len)| len)
     }
 
     fn queued(&self) -> usize {
@@ -353,7 +368,7 @@ impl Sender {
                 self.out.clear();
                 self.out.extend(self.mono.iter().map(|&x| sample_from_f32(x)));
                 self.meter.add(&self.out);
-                self.pacer.push(&self.out);
+                self.pacer.push(&self.out, now);
             }
             Msg::End(id) => {
                 if self.open == Some(id) {
@@ -735,6 +750,24 @@ mod tests {
         }
         assert!(worst <= 4_800 + SLACK + 480, "queued {worst}");
         assert_eq!(sent(&out).iter().map(|p| p.len).sum::<usize>() + s.pacer.queued(), 600 * 4_800);
+    }
+
+    #[test]
+    fn a_large_buffer_counts_in_the_slack_for_five_seconds() {
+        let mut t = Instant::now();
+        let mut p = Pacer::new(t);
+        p.push(&[0; 19_200], t);
+        for n in 1..=60 {
+            t += 100 * MS;
+            p.push(&[0; 4_800], t);
+            let want = if n < 50 { 19_200 } else { 4_800 };
+            assert_eq!(p.biggest(), want, "after {n} buffers");
+        }
+        // Larger again: at once.
+        p.push(&[0; 9_600], t);
+        assert_eq!(p.biggest(), 9_600);
+        p.restart(t);
+        assert_eq!(p.biggest(), 0);
     }
 
     #[test]
