@@ -831,6 +831,44 @@ mod tests {
     }
 
     #[test]
+    fn a_device_restart_sends_no_last() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        let session = Some((7, DATAGRAM));
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        s.message(Msg::End(1), t);
+        run_for(&mut s, &mut t, 10, session, &mut out);
+        s.message(Msg::Begin(2), t);
+        run_for(&mut s, &mut t, 10, session, &mut out);
+        assert!(s.busy());
+        assert_eq!(out.len(), 2);
+        assert!(sent(&out).iter().all(|p| !p.last));
+    }
+
+    #[test]
+    fn a_restart_that_fails_ends_the_burst_that_sent() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        let session = Some((7, DATAGRAM));
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 960] }, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        s.message(Msg::End(1), t);
+        // The next capture fails to start, and the switch goes off.
+        s.message(Msg::Begin(2), t);
+        s.message(Msg::End(2), t);
+        s.message(Msg::Off, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        let got: Vec<_> = sent(&out).iter().map(|p| (p.start, p.len, p.last)).collect();
+        assert_eq!(got, [(0, 480, false), (480, 480, false), (960, 0, true)]);
+        assert!(!s.busy());
+    }
+
+    #[test]
     fn switched_back_on_before_its_tail_went_the_burst_goes_on() {
         let mut t = Instant::now();
         let mut s = Sender::new(t);
