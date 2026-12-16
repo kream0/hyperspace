@@ -14,6 +14,7 @@
 //! Only counts and levels are logged, at the start and end of a burst:
 //! never the sound, never a line per packet.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -71,7 +72,9 @@ pub enum Setting {
     On(Grant),
     /// Turned off, with the option that did it.
     Off(&'static str),
-    /// No way to play it on this host, and why.
+    /// No way to play it on this host, and why. (Windows looks at its
+    /// device when a client asks, through the grant.)
+    #[cfg_attr(windows, allow(dead_code))]
     Unavailable(String),
 }
 
@@ -88,7 +91,9 @@ impl std::fmt::Debug for Setting {
 /// The microphone setting. `--mic off` turns it off, and so does
 /// `--view-only`: a client that only watches puts nothing on the PC. The
 /// test seam ([`TEST_ENV`]) stands in for the PC's sound on any system.
-pub fn setting(opts: &Options, view_only: bool) -> Setting {
+/// `config_dir` is where the recording defaults are written down while
+/// they are switched (see [`DEFAULTS_FILE`]).
+pub fn setting(opts: &Options, view_only: bool, config_dir: &Path) -> Setting {
     if !opts.on {
         return Setting::Off("--mic off");
     }
@@ -98,13 +103,149 @@ pub fn setting(opts: &Options, view_only: bool) -> Setting {
     if std::env::var_os(TEST_ENV).is_some_and(|v| !v.is_empty()) {
         return Setting::On(Box::new(|| Ok(Box::new(TestSink) as Box<dyn Device>)));
     }
-    system(opts)
+    system(opts, config_dir)
+}
+
+#[cfg(windows)]
+fn system(opts: &Options, config_dir: &Path) -> Setting {
+    crate::win::mic::setting(opts, config_dir)
 }
 
 /// No playback backend on this system: a client that offers its
 /// microphone is told no in the WELCOME, and the session goes on.
-fn system(_opts: &Options) -> Setting {
+#[cfg(not(windows))]
+fn system(_opts: &Options, _config_dir: &Path) -> Setting {
     Setting::Unavailable("this host has no virtual microphone to play it into".into())
+}
+
+// What follows is used by the Windows side (win/mic.rs) and tested on
+// every system; other systems switch no default.
+
+/// The file, in the config folder, that holds the recording defaults while
+/// the virtual microphone stands in for them: device ids only. A host that
+/// did not end cleanly finds it at its next start and puts back what is
+/// still the virtual microphone's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const DEFAULTS_FILE: &str = "mic-defaults";
+
+/// The three recording defaults Windows keeps, one per role, in that order.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const ROLES: [&str; 3] = ["console", "multimedia", "communications"];
+
+/// What a switch of the recording defaults changed: the virtual
+/// microphone's id, and each role's default before it (None: there was
+/// none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Switched {
+    pub ours: String,
+    pub was: [Option<String>; 3],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Switched {
+    /// The file's text: one `<key> <id>` line each, `none` for no default.
+    pub fn to_text(&self) -> String {
+        let mut text = format!("ours {}\n", self.ours);
+        for (role, was) in ROLES.iter().zip(&self.was) {
+            text.push_str(&format!("{role} {}\n", was.as_deref().unwrap_or("none")));
+        }
+        text
+    }
+
+    /// Reads [`Switched::to_text`] back; anything else (a key twice or
+    /// missing, an empty id, spaces or control characters in one) is None.
+    pub fn parse(text: &str) -> Option<Switched> {
+        let mut ours = None;
+        let mut was: [Option<Option<String>>; 3] = [None, None, None];
+        for line in text.lines() {
+            let (key, value) = line.split_once(' ')?;
+            if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            if key == "ours" {
+                if ours.is_some() || value == "none" {
+                    return None;
+                }
+                ours = Some(value.to_string());
+            } else {
+                let i = ROLES.iter().position(|r| *r == key)?;
+                if was[i].is_some() {
+                    return None;
+                }
+                was[i] = Some((value != "none").then(|| value.to_string()));
+            }
+        }
+        let [a, b, c] = was;
+        Some(Switched { ours: ours?, was: [a?, b?, c?] })
+    }
+}
+
+/// What putting a role's recording default back did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Outcome {
+    /// It was the virtual microphone; it is what it was before again.
+    Put,
+    /// It already was what it was before.
+    AlreadyBack,
+    /// Someone chose another device since: left alone.
+    Moved,
+    /// There was no default before: left on the virtual microphone.
+    NoneBefore,
+    /// It could not be read or set.
+    Failed,
+}
+
+/// Puts back each role's default, but only where it is still the virtual
+/// microphone: a device chosen since is left alone. `now` is each role's
+/// default as it is (Err: it could not be read); `set(i, id)` makes `id`
+/// role `i`'s default and says whether it worked.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn put_back(
+    rec: &Switched,
+    now: &[Result<Option<String>, String>; 3],
+    mut set: impl FnMut(usize, &str) -> bool,
+) -> [Outcome; 3] {
+    std::array::from_fn(|i| match &now[i] {
+        Err(_) => Outcome::Failed,
+        Ok(cur) if *cur == rec.was[i] => Outcome::AlreadyBack,
+        Ok(cur) if cur.as_deref() != Some(rec.ours.as_str()) => Outcome::Moved,
+        Ok(_) => match &rec.was[i] {
+            None => Outcome::NoneBefore,
+            Some(was) if set(i, was) => Outcome::Put,
+            Some(_) => Outcome::Failed,
+        },
+    })
+}
+
+/// What [`put_back`] did, in a few words: roles and outcomes, never a
+/// device.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn put_back_text(out: &[Outcome; 3]) -> String {
+    if out.iter().all(|o| *o == Outcome::AlreadyBack) {
+        return "recording default already back".into();
+    }
+    if out.iter().all(|o| matches!(o, Outcome::Put | Outcome::AlreadyBack)) {
+        return "recording default put back".into();
+    }
+    let mut parts = Vec::new();
+    for (what, said) in [
+        (Outcome::Put, "put back"),
+        (Outcome::AlreadyBack, "already back"),
+        (Outcome::Moved, "changed since, left alone"),
+        (Outcome::NoneBefore, "had none before, left on the virtual microphone"),
+        (Outcome::Failed, "could not be put back"),
+    ] {
+        let roles: Vec<&str> = (0..3).filter(|&i| out[i] == what).map(|i| ROLES[i]).collect();
+        let roles = match roles.split_last() {
+            None => continue,
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        };
+        parts.push(format!("{roles} {said}"));
+    }
+    format!("recording default: {}", parts.join("; "))
 }
 
 impl Setting {
@@ -580,9 +721,109 @@ mod tests {
     #[test]
     fn mic_off_and_view_only_turn_it_off_and_say_which() {
         let off = Options { on: false, ..Options::default() };
-        assert_eq!(format!("{:?}", setting(&off, false)), "Off(--mic off)");
-        assert_eq!(format!("{:?}", setting(&off, true)), "Off(--mic off)");
-        assert_eq!(format!("{:?}", setting(&Options::default(), true)), "Off(--view-only)");
+        let dir = Path::new("no-such-config-dir");
+        assert_eq!(format!("{:?}", setting(&off, false, dir)), "Off(--mic off)");
+        assert_eq!(format!("{:?}", setting(&off, true, dir)), "Off(--mic off)");
+        assert_eq!(format!("{:?}", setting(&Options::default(), true, dir)), "Off(--view-only)");
+    }
+
+    // Invented ids, in the shape Windows gives them.
+    const OURS: &str = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}";
+    const HEADSET: &str = "{0.0.1.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    const WEBCAM: &str = "{0.0.1.00000000}.{99999999-8888-7777-6666-555555555555}";
+
+    fn rec(was: [Option<&str>; 3]) -> Switched {
+        Switched { ours: OURS.into(), was: was.map(|w| w.map(String::from)) }
+    }
+
+    fn now(ids: [Option<&str>; 3]) -> [Result<Option<String>, String>; 3] {
+        ids.map(|id| Ok(id.map(String::from)))
+    }
+
+    #[test]
+    fn the_defaults_file_holds_ids_only_and_reads_back() {
+        let r = rec([Some(HEADSET), None, Some(WEBCAM)]);
+        let text = r.to_text();
+        assert_eq!(
+            text,
+            format!("ours {OURS}\nconsole {HEADSET}\nmultimedia none\ncommunications {WEBCAM}\n")
+        );
+        assert_eq!(Switched::parse(&text), Some(r.clone()));
+        assert_eq!(Switched::parse(&text.replace('\n', "\r\n")), Some(r));
+    }
+
+    #[test]
+    fn a_defaults_file_that_is_not_ours_is_refused() {
+        let good = rec([Some(HEADSET), Some(HEADSET), Some(HEADSET)]).to_text();
+        let bad = [
+            String::new(),
+            "garbage".into(),
+            good.replace(&format!("ours {OURS}\n"), ""),
+            good.replace("communications", "speakers"),
+            good.replace(&format!("communications {HEADSET}\n"), ""),
+            format!("{good}console {HEADSET}\n"),
+            format!("{good}ours {OURS}\n"),
+            good.replace(&format!("ours {OURS}"), "ours none"),
+            good.replace(&format!("console {HEADSET}"), "console "),
+            good.replace(&format!("console {HEADSET}"), "console two words"),
+            good.replace(&format!("console {HEADSET}"), "console a\u{0}b"),
+            format!("{good}\n"),
+        ];
+        for text in bad {
+            assert_eq!(Switched::parse(&text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn put_back_only_touches_what_is_still_the_virtual_microphone() {
+        let r = rec([Some(HEADSET), Some(HEADSET), None]);
+        let mut set = Vec::new();
+        let out = put_back(&r, &now([Some(OURS), Some(WEBCAM), Some(OURS)]), |i, id| {
+            set.push((i, id.to_string()));
+            true
+        });
+        assert_eq!(out, [Outcome::Put, Outcome::Moved, Outcome::NoneBefore]);
+        assert_eq!(set, [(0, HEADSET.to_string())]);
+        assert_eq!(
+            put_back_text(&out),
+            "recording default: console put back; multimedia changed since, left alone; \
+             communications had none before, left on the virtual microphone"
+        );
+    }
+
+    #[test]
+    fn put_back_says_already_back_and_what_failed() {
+        let r = rec([Some(HEADSET), Some(HEADSET), Some(WEBCAM)]);
+        let mut calls = 0;
+        let out = put_back(&r, &now([Some(HEADSET), Some(HEADSET), Some(WEBCAM)]), |_, _| {
+            calls += 1;
+            true
+        });
+        assert_eq!(out, [Outcome::AlreadyBack; 3]);
+        assert_eq!(calls, 0);
+        assert_eq!(put_back_text(&out), "recording default already back");
+
+        let out = put_back(&r, &now([Some(OURS), Some(HEADSET), Some(OURS)]), |_, _| true);
+        assert_eq!(out, [Outcome::Put, Outcome::AlreadyBack, Outcome::Put]);
+        assert_eq!(put_back_text(&out), "recording default put back");
+
+        let read = [Ok(Some(OURS.to_string())), Err("0x88890004".to_string()), Ok(Some(OURS.to_string()))];
+        let out = put_back(&r, &read, |i, _| i == 0);
+        assert_eq!(out, [Outcome::Put, Outcome::Failed, Outcome::Failed]);
+        assert_eq!(
+            put_back_text(&out),
+            "recording default: console put back; multimedia and communications could not be put back"
+        );
+        let out = [Outcome::Moved, Outcome::Moved, Outcome::Moved];
+        assert_eq!(
+            put_back_text(&out),
+            "recording default: console, multimedia and communications changed since, left alone"
+        );
+        let out = [Outcome::AlreadyBack, Outcome::Moved, Outcome::Put];
+        assert_eq!(
+            put_back_text(&out),
+            "recording default: communications put back; console already back; multimedia changed since, left alone"
+        );
     }
 
     #[test]

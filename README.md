@@ -361,6 +361,43 @@ same port: there is nothing to set up.
 - **Through a relay,** copies are carried like the rest of the session,
   encrypted end to end; the relay needs no update.
 
+## Microphone
+
+What the Mac's microphone hears can be heard on the PC, as if a microphone
+were plugged into the PC: apps there (a call, a voice chat, a recorder) hear
+you speak into the Mac. The host plays it into a virtual microphone on the
+PC, by default the one Steam installs, **Steam Streaming Microphone**. It
+travels inside the same encrypted session, directly or through a relay.
+
+- **Set it up once:** Steam installs that microphone with its recording side
+  disabled. Either run `hyperspace-host --mic-setup` once: it shows both
+  sides of the device, enables the recording side if it is disabled, and
+  exits (it starts no session). Or do it by hand: Sound settings >
+  Recording > show disabled devices > right-click Steam Streaming Microphone
+  > Enable. Until then the host's log says `mic: not available: the
+  recording side of 'Steam Streaming Microphone' is disabled: run
+  --mic-setup or enable it in Sound settings`, and the session goes on
+  without the microphone.
+- **While it is on,** the virtual microphone is the PC's recording default,
+  so apps that record from the default hear it with nothing to change. The
+  earlier defaults come back once the microphone has been quiet for 5 s, at
+  the end of the session, or when the host exits; a default changed in the
+  meantime is left as it was set. If the host could not put them back (it
+  was killed, the PC lost power), it does so the next time it starts.
+  `--mic-default keep` leaves the defaults alone: choose Steam Streaming
+  Microphone in the app instead.
+- **Turn the Mac microphone on before you press record:** an app that is
+  already recording when the default changes may keep the earlier
+  microphone.
+- **Nothing of the sound is kept:** the host's log gives counts and a level
+  at the start and the end of each stretch of speech, never the sound.
+- **Options:** `--mic off` turns it off; `--mic-device <NAME>` plays into
+  another virtual microphone (the name shown under it in Sound settings);
+  `--view-only` turns it off too.
+- **From the client:** this version's client window does not send its
+  microphone yet. `hyperspace-client --headless --mic-tone 440` sends a test
+  tone instead, to check the PC side.
+
 ## With the monitor off
 
 With every monitor of the PC turned off or unplugged, Windows hands the host
@@ -468,9 +505,10 @@ hyperspace-host [--port N] [--bind ADDR:PORT] [--display N] [--codec h264|hevc]
                 [--encoder auto|hw|sw] [--bitrate MBIT] [--max-fps N]
                 [--view-only] [--no-clipboard] [--once]
                 [--virtual-display auto|off]
+                [--mic auto|off] [--mic-device NAME] [--mic-default switch|keep]
                 [--public-host NAME] [--no-upnp] [--no-dht] [--new-key]
                 [--relay URL|off] [--relay-id] [--relay-check URL]
-                [--list] [--self-test]
+                [--list] [--self-test] [--mic-setup]
 
 hyperspace-relay --allow FILE [--listen ADDR:PORT] [--max-rooms N]
                  [--max-clients N] [--rate-mbit N]
@@ -495,6 +533,8 @@ hyperspace-relay --allow FILE [--listen ADDR:PORT] [--max-rooms N]
 - `--virtual-display off` stops the host from adding a virtual display when
   no monitor is connected (default `auto`, see
   [With the monitor off](#with-the-monitor-off)).
+- `--mic`, `--mic-device`, `--mic-default` and `--mic-setup`: see
+  [Microphone](#microphone).
 - `--relay URL` (`wss://...`) is remembered on both ends until `--relay off`;
   on the client it is used when the host's addresses do not answer.
   `--relay-check URL` checks that a relay can be reached, then exits.

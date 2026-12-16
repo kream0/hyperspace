@@ -6,6 +6,7 @@ pub mod clipboard;
 mod convert;
 mod encoder;
 pub mod input;
+pub mod mic;
 mod vdisplay;
 
 use crate::pipeline::{choose_bitrate, Config, Control, EncoderPref, Sink, StreamInfo, StreamRequest};
@@ -67,12 +68,14 @@ unsafe extern "system" fn console_handler(ctrl_type: u32) -> windows::core::BOOL
         // The process dies as soon as this returns: wait until serve() has
         // sent BYE, released held keys, closed the relay link and withdrawn
         // the router's mappings.
-        // A display mode still being put back (see vdisplay) gets what is
-        // left of the same time.
+        // A display mode still being put back (see vdisplay), then a
+        // recording default the session's end could not put back (see mic),
+        // get what is left of the same time.
         CTRL_CLOSE_EVENT => {
             let started = Instant::now();
             crate::wait_while(&crate::SERVING, CLOSE_WAIT);
             vdisplay::finish_restores_within(CLOSE_WAIT.saturating_sub(started.elapsed()));
+            mic::finish_restores_within(CLOSE_WAIT.saturating_sub(started.elapsed()));
         }
         // Ctrl+C and Ctrl+Break: the process lives on and serve() returns
         // by itself. Logoff and shutdown are not waited for: Windows calls
@@ -86,9 +89,11 @@ unsafe extern "system" fn console_handler(ctrl_type: u32) -> windows::core::BOOL
 }
 
 /// Called before the process ends: a display mode still being put back after
-/// a virtual display was removed gets the time to finish.
+/// a virtual display was removed gets the time to finish, and a recording
+/// default not put back yet gets one more try.
 pub fn finish_restores() {
     vdisplay::finish_restores();
+    mic::finish_restores();
 }
 
 /// COM (multithreaded apartment) + Media Foundation for the current thread.
