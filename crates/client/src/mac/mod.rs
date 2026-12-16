@@ -40,6 +40,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
@@ -905,6 +906,8 @@ impl Running {
                     return;
                 }
                 let down = event.state == ElementState::Pressed;
+                // The Mac's code for the key: how the menu knows its release.
+                let id = event.physical_key.to_scancode().unwrap_or(u32::MAX);
                 // Local shortcuts: Ctrl+Option+Cmd + letter (by the letter the
                 // layout prints, so they work on any keyboard layout).
                 if down && self.mods.control_key() && self.mods.alt_key() && self.mods.super_key() {
@@ -935,7 +938,7 @@ impl Running {
                             }
                             "m" => {
                                 if !event.repeat {
-                                    self.menu.toggle();
+                                    self.menu.toggle(id);
                                 }
                                 return;
                             }
@@ -944,8 +947,15 @@ impl Running {
                     }
                 }
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                // The menu takes the keys while it is open; a double Escape opens it.
-                if down && !self.menu.key_down(menu_key(code), event.repeat, Instant::now()) {
+                // The menu takes the keys while the pointer is over it; a
+                // double Escape calls it up. A key goes where its press went
+                // until it comes up.
+                let to_pc = if down {
+                    self.menu.key_down(id, menu_key(code), event.repeat, Instant::now())
+                } else {
+                    self.menu.key_up(id)
+                };
+                if !to_pc {
                     return;
                 }
                 let Some(sc) = scancode(code, self.held.mode()) else { return };

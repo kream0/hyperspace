@@ -445,7 +445,7 @@ Only a paired client can connect, and everything is encrypted.
 | `Ctrl+Option+Cmd+F` | Toggle fullscreen |
 | `Ctrl+Option+Cmd+S` | Toggle the statistics in the title bar |
 | `Ctrl+Option+Cmd+M` | Open or close the settings menu |
-| `Escape` twice | Show the menu button (both presses still reach the PC) |
+| `Escape` twice | Show the menu button (the first press still reaches the PC) |
 
 Keys are forwarded by physical position: `Control` is Ctrl, `Option` is Alt
 and `Command` is the Windows key. So by default `Cmd+V` reaches the PC as
@@ -467,11 +467,13 @@ launch wins for that run. System shortcuts that macOS handles itself
 The window has a small settings menu that floats over the video and stays
 out of the way while you control the PC.
 
-- **Calling it up:** press `Escape` twice quickly (within 0.35 s). Both
-  presses still reach the PC, without delay, so `Escape` works on the PC as
-  before. A faint *Menu* button appears at the top of the video; with the
-  pointer over it, it turns opaque, and a click (or `Enter`) opens the
-  settings. Left alone, the button goes away after 5 seconds.
+- **Calling it up:** press `Escape` twice quickly (within 0.35 s). The first
+  press reaches the PC without delay, so `Escape` works on the PC as before;
+  the second only calls up the menu, so the PC sees one `Escape`. To send the
+  PC two quick `Escape`s, set *Menu shortcut* to Off. A faint *Menu* button
+  appears at the top of the video; with the pointer over it, it turns opaque,
+  and a click (or `Enter`) opens the settings. Left alone, the button goes
+  away after 5 seconds.
   `Ctrl+Option+Cmd+M` opens and closes the settings directly, always.
 - **While the pointer is over the menu,** the mouse and keyboard stay on the
   Mac: nothing reaches the PC. When the pointer comes over the menu, or the
@@ -479,11 +481,13 @@ out of the way while you control the PC.
 - **Closing it:** `Escape`, the `×`, `Ctrl+Option+Cmd+M`, or a click in the
   video. A click in the video only closes the settings; with only the button
   showing, the click also reaches the PC. Typing with the pointer away from
-  the settings closes them and the key goes to the PC.
+  the settings closes them and the key goes to the PC. A key that opened or
+  closed the menu stays on the Mac until you let it go.
 - **Moving it:** drag the button or the settings' title. The menu keeps its
   place, also in full screen and from one launch to the next.
 - **In the settings,** click a value to go to the next one (the arrow on its
-  left goes back), or use the arrow keys and `Enter`. The top line shows the
+  left goes back), or, with the pointer over the settings, use the arrow keys
+  and `Enter`. The top line shows the
   latency, frame rate, bitrate and packet loss, every second.
 
 | Setting | Values | Takes effect |
@@ -497,7 +501,7 @@ out of the way while you control the PC.
 | Stats in the title | On, Off | At once |
 | Menu shortcut | Double Esc, Off (`Ctrl+Option+Cmd+M` only) | At once |
 | Microphone | Off, On (see [The microphone](#the-microphone)); off at every start | At once |
-| Disconnect | Ends the session and closes the window | At once |
+| Disconnect | Ends the session and closes the window (by a click only) | At once |
 
 A quick reconnect starts a new session at once with the new setting: the
 picture stops for a moment (from the code; not yet tried on a Mac).

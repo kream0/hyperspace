@@ -376,6 +376,9 @@ pub struct Menu {
     /// their release is the menu's too.
     captured: u8,
     selected: Option<usize>,
+    /// The keys (by the Mac's key code) whose press was the menu's: their
+    /// repeats and their release are the menu's too.
+    taken: Vec<u32>,
     tap: DoubleTap,
     /// The host does not take bitrate changes (a stream from a file).
     fixed_bitrate: bool,
@@ -405,6 +408,7 @@ impl Menu {
             press: None,
             captured: 0,
             selected: None,
+            taken: Vec::new(),
             tap: DoubleTap::new(DOUBLE_ESCAPE),
             fixed_bitrate: false,
             stats: String::new(),
@@ -504,8 +508,10 @@ impl Menu {
         }
     }
 
-    /// Ctrl+Option+Cmd+M: opens the settings, or hides them.
-    pub fn toggle(&mut self) {
+    /// Ctrl+Option+Cmd+M, with `key` the M: opens the settings, or hides
+    /// them. The M is the menu's until it comes up.
+    pub fn toggle(&mut self, key: u32) {
+        self.take(key);
         if self.shown == Shown::Open {
             self.hide();
         } else {
@@ -670,28 +676,60 @@ impl Menu {
             self.actions.push(Action::Moved);
         }
         self.captured = 0;
+        self.taken.clear();
     }
 
-    /// A key went down: true when it goes to the PC.
-    pub fn key_down(&mut self, k: MenuKey, repeat: bool, now: Instant) -> bool {
+    fn take(&mut self, key: u32) {
+        if !self.taken.contains(&key) {
+            self.taken.push(key);
+        }
+    }
+
+    /// A key went down: true when it goes to the PC. `key` is the Mac's
+    /// code for it, `k` what it means to the menu. A key goes where its
+    /// press went until it comes up: its repeats follow the press and
+    /// change nothing here.
+    pub fn key_down(&mut self, key: u32, k: MenuKey, repeat: bool, now: Instant) -> bool {
+        if repeat {
+            return !self.taken.contains(&key);
+        }
+        self.taken.retain(|&t| t != key);
+        let to_pc = self.press(k, now);
+        if !to_pc {
+            self.take(key);
+        }
+        to_pc
+    }
+
+    /// A key went up: true when it goes to the PC, false when its press was
+    /// the menu's.
+    pub fn key_up(&mut self, key: u32) -> bool {
+        let n = self.taken.len();
+        self.taken.retain(|&t| t != key);
+        self.taken.len() == n
+    }
+
+    /// A key went down, not a repeat: true when it goes to the PC.
+    fn press(&mut self, k: MenuKey, now: Instant) -> bool {
         match self.shown {
             Shown::Hidden => {
-                if !repeat {
-                    if k == MenuKey::Escape && self.prefs.shortcut == Shortcut::DoubleEscape {
-                        if self.tap.press(now) {
-                            self.show_pill(now);
-                        }
-                    } else {
-                        self.tap.other();
+                if k == MenuKey::Escape && self.prefs.shortcut == Shortcut::DoubleEscape {
+                    // The first Escape went on to the PC; the second shows
+                    // the pill and is the menu's: the PC sees one Escape.
+                    if self.tap.press(now) {
+                        self.show_pill(now);
+                        return false;
                     }
+                } else {
+                    self.tap.other();
                 }
                 true
             }
             _ if k == MenuKey::Modifier => !self.hover,
             Shown::Pill if self.hover => {
                 match k {
-                    MenuKey::Enter | MenuKey::Space if !repeat => self.open(),
-                    MenuKey::Escape if !repeat => self.hide(),
+                    MenuKey::Enter | MenuKey::Space => self.open(),
+                    MenuKey::Escape => self.hide(),
                     _ => {}
                 }
                 false
@@ -717,9 +755,9 @@ impl Menu {
                             Some(i) => (i + n - 1) % n,
                         });
                     }
-                    MenuKey::Left | MenuKey::Right if !repeat => self.activate_selected(k == MenuKey::Right),
-                    MenuKey::Enter | MenuKey::Space if !repeat => self.activate_selected(true),
-                    MenuKey::Escape if !repeat => self.hide(),
+                    MenuKey::Left | MenuKey::Right => self.activate_selected(k == MenuKey::Right),
+                    MenuKey::Enter | MenuKey::Space => self.activate_selected(true),
+                    MenuKey::Escape => self.hide(),
                     _ => {}
                 }
                 false
@@ -906,11 +944,23 @@ mod tests {
         m
     }
 
-    /// Escape twice: the pill shows, and both presses go to the PC.
+    /// The Mac's code for a test key: one per meaning is enough here.
+    fn code(k: MenuKey) -> u32 {
+        k as u32
+    }
+
+    /// The M of Ctrl+Option+Cmd+M.
+    const KEY_M: u32 = 46;
+
+    /// Escape twice: the pill shows. The first Escape, press and release,
+    /// goes to the PC; the second is the menu's.
     fn show_pill(m: &mut Menu, t: Instant) {
-        assert!(m.key_down(MenuKey::Escape, false, t));
-        assert!(m.key_down(MenuKey::Escape, false, t + ms(200)));
+        let esc = code(MenuKey::Escape);
+        assert!(m.key_down(esc, MenuKey::Escape, false, t));
+        assert!(m.key_up(esc));
+        assert!(!m.key_down(esc, MenuKey::Escape, false, t + ms(200)));
         assert_eq!(m.shown(), Shown::Pill);
+        assert!(!m.key_up(esc), "the PC sees one Escape");
     }
 
     fn centre(r: Rect) -> (f64, f64) {
@@ -960,14 +1010,14 @@ mod tests {
     }
 
     #[test]
-    fn escape_twice_shows_the_pill_and_every_key_still_goes_to_the_pc() {
+    fn escape_twice_shows_the_pill_and_the_pc_sees_one_escape() {
         let t = Instant::now();
         let mut m = menu();
         // Key repeats and other keys do not count.
-        assert!(m.key_down(MenuKey::Escape, false, t));
-        assert!(m.key_down(MenuKey::Escape, true, t + ms(100)));
-        assert!(m.key_down(MenuKey::Other, false, t + ms(150)));
-        assert!(m.key_down(MenuKey::Escape, false, t + ms(200)));
+        assert!(m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t));
+        assert!(m.key_down(code(MenuKey::Escape), MenuKey::Escape, true, t + ms(100)));
+        assert!(m.key_down(code(MenuKey::Other), MenuKey::Other, false, t + ms(150)));
+        assert!(m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t + ms(200)));
         assert_eq!(m.shown(), Shown::Hidden);
         show_pill(&mut m, t + ms(1000));
         assert!(m.take_actions().is_empty(), "showing the pill sends nothing");
@@ -976,10 +1026,10 @@ mod tests {
         let mut m = Menu::new(Prefs { shortcut: Shortcut::Off, ..Prefs::default() }, Pinned::default(), t);
         m.resize(1280.0, 800.0);
         for i in 0..4 {
-            assert!(m.key_down(MenuKey::Escape, false, t + ms(i * 100)));
+            assert!(m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t + ms(i * 100)));
         }
         assert_eq!(m.shown(), Shown::Hidden);
-        m.toggle();
+        m.toggle(KEY_M);
         assert_eq!(m.shown(), Shown::Open);
     }
 
@@ -1016,8 +1066,8 @@ mod tests {
         assert!(m.holds_pointer());
         assert_eq!(m.take_actions(), [Action::Release]);
         assert_eq!(m.scene().opacity, 1.0);
-        assert!(!m.key_down(MenuKey::Other, false, t));
-        assert!(!m.key_down(MenuKey::Modifier, false, t));
+        assert!(!m.key_down(code(MenuKey::Other), MenuKey::Other, false, t));
+        assert!(!m.key_down(code(MenuKey::Modifier), MenuKey::Modifier, false, t));
         assert!(!m.wheel());
         // A button pressed before the pointer came keeps going to the PC.
         assert!(m.button(1, false));
@@ -1031,7 +1081,7 @@ mod tests {
         assert!(m.wheel());
         assert_eq!(m.scene().opacity, PILL_ALPHA);
         // A key while the pointer is elsewhere hides the pill and goes on.
-        assert!(m.key_down(MenuKey::Other, false, t));
+        assert!(m.key_down(code(MenuKey::Other), MenuKey::Other, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
     }
 
@@ -1052,10 +1102,10 @@ mod tests {
         assert_eq!(click(&mut m, (10.0, 790.0)), (true, true));
         assert_eq!(m.shown(), Shown::Hidden);
         // A button down on the menu that comes up after it hid stays here.
-        m.toggle();
+        m.toggle(KEY_M);
         m.pointer_moved(centre(m.box_rect().unwrap()));
         assert!(!m.button(2, true));
-        assert!(!m.key_down(MenuKey::Escape, false, t));
+        assert!(!m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
         assert!(!m.button(2, false));
         assert!(m.button(2, false));
@@ -1065,43 +1115,95 @@ mod tests {
     fn the_keys_drive_the_settings_while_the_pointer_is_over_them() {
         let t = Instant::now();
         let mut m = menu();
-        m.toggle();
+        m.toggle(KEY_M);
         assert_eq!(m.take_actions(), [Action::Release]);
         assert_eq!(m.selected, None, "no row for the keys yet");
         // The pointer on the title: the keys are the menu's.
         let r = m.box_rect().unwrap();
         m.pointer_moved((r.x + 20.0, r.y + 10.0));
         assert_eq!(m.take_actions(), [Action::Release]);
-        assert!(!m.key_down(MenuKey::Down, false, t));
-        assert!(!m.key_down(MenuKey::Down, false, t));
+        assert!(!m.key_down(code(MenuKey::Down), MenuKey::Down, false, t));
+        assert!(!m.key_down(code(MenuKey::Down), MenuKey::Down, false, t));
         assert_eq!(ROWS[m.selected.unwrap()], Row::Bitrate);
-        assert!(!m.key_down(MenuKey::Right, false, t));
+        assert!(!m.key_down(code(MenuKey::Right), MenuKey::Right, false, t));
         assert_eq!(m.prefs().bitrate_kbps, 5_000);
         assert_eq!(m.take_actions(), [Action::Changed(Key::Bitrate)]);
         // A held arrow steps once: each step can reconnect.
-        assert!(!m.key_down(MenuKey::Right, true, t));
-        assert!(!m.key_down(MenuKey::Left, false, t));
+        assert!(!m.key_down(code(MenuKey::Right), MenuKey::Right, true, t));
+        assert!(!m.key_down(code(MenuKey::Left), MenuKey::Left, false, t));
         assert_eq!(m.prefs().bitrate_kbps, 0);
         // Up from the top: Disconnect, which no key ends the session with.
-        assert!(!m.key_down(MenuKey::Up, false, t));
-        assert!(!m.key_down(MenuKey::Up, false, t));
+        assert!(!m.key_down(code(MenuKey::Up), MenuKey::Up, false, t));
+        assert!(!m.key_down(code(MenuKey::Up), MenuKey::Up, false, t));
+        assert_eq!(m.selected, Some(ROWS.len() - 1));
+        // A held Up steps once too.
+        assert!(!m.key_down(code(MenuKey::Up), MenuKey::Up, true, t));
         assert_eq!(m.selected, Some(ROWS.len() - 1));
         m.take_actions();
         for k in [MenuKey::Right, MenuKey::Left, MenuKey::Enter, MenuKey::Space] {
-            assert!(!m.key_down(k, false, t));
+            assert!(!m.key_down(code(k), k, false, t));
         }
         assert!(m.take_actions().is_empty());
         assert_eq!(m.shown(), Shown::Open);
         // Any other key, a modifier too, stays here.
-        assert!(!m.key_down(MenuKey::Other, false, t));
-        assert!(!m.key_down(MenuKey::Modifier, false, t));
+        assert!(!m.key_down(code(MenuKey::Other), MenuKey::Other, false, t));
+        assert!(!m.key_down(code(MenuKey::Modifier), MenuKey::Modifier, false, t));
         assert_eq!(m.shown(), Shown::Open);
         // Escape closes them; Ctrl+Option+Cmd+M opens and closes them.
-        assert!(!m.key_down(MenuKey::Escape, false, t));
+        assert!(!m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
-        m.toggle();
-        m.toggle();
+        m.toggle(KEY_M);
+        m.toggle(KEY_M);
         assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn a_key_goes_where_its_press_went_until_it_comes_up() {
+        let t = Instant::now();
+        let esc = code(MenuKey::Escape);
+        let a = code(MenuKey::Other);
+        let mut m = menu();
+        // The Escape that showed the pill, held: its repeats and its
+        // release stay here, and the pill stays.
+        assert!(m.key_down(esc, MenuKey::Escape, false, t));
+        assert!(m.key_up(esc));
+        assert!(!m.key_down(esc, MenuKey::Escape, false, t + ms(200)));
+        assert_eq!(m.shown(), Shown::Pill);
+        for i in 1..5 {
+            assert!(!m.key_down(esc, MenuKey::Escape, true, t + ms(200 + i * 50)));
+        }
+        assert_eq!(m.shown(), Shown::Pill);
+        assert!(!m.key_up(esc));
+        // The M that opened the settings is not the PC's either.
+        m.toggle(KEY_M);
+        assert!(!m.key_down(KEY_M, MenuKey::Other, true, t + ms(600)));
+        assert!(!m.key_up(KEY_M));
+        // The Escape that closed them, held, the same.
+        let r = m.box_rect().unwrap();
+        m.pointer_moved((r.x + 20.0, r.y + 10.0));
+        assert!(!m.key_down(esc, MenuKey::Escape, false, t + ms(2000)));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(!m.key_down(esc, MenuKey::Escape, true, t + ms(2050)));
+        assert!(!m.key_up(esc));
+        // A key held from before the pill: its repeats and its release go on
+        // to the PC, and do not hide the pill.
+        let mut m = menu();
+        assert!(m.key_down(a, MenuKey::Other, false, t));
+        show_pill(&mut m, t + ms(100));
+        assert!(m.key_down(a, MenuKey::Other, true, t + ms(400)));
+        assert_eq!(m.shown(), Shown::Pill);
+        assert!(m.key_up(a));
+        // A key that folded the settings with the pointer away is the PC's.
+        m.toggle(KEY_M);
+        assert!(!m.key_up(KEY_M));
+        assert!(m.key_down(a, MenuKey::Other, false, t + ms(1000)));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(m.key_down(a, MenuKey::Other, true, t + ms(1050)));
+        assert!(m.key_up(a));
+        // Focus lost with a key of the menu's held: nothing is kept.
+        m.toggle(KEY_M);
+        m.focus_lost();
+        assert!(m.taken.is_empty());
     }
 
     #[test]
@@ -1111,14 +1213,14 @@ mod tests {
         for k in [Space, Enter, Left, Right, Up, Escape, Other] {
             for row in [Row::Disconnect, Row::Bitrate, Row::Codec, Row::Microphone] {
                 let mut m = menu();
-                m.toggle();
+                m.toggle(KEY_M);
                 // Out of the panel across a row, into the video.
                 m.pointer_moved(row_point(&m, row, false));
                 assert_eq!(m.selected.map(|i| ROWS[i]), Some(row));
                 m.pointer_moved((10.0, 790.0));
                 assert_eq!(m.selected, None, "off the panel, no row is selected");
                 m.take_actions();
-                assert!(m.key_down(k, false, t), "{k:?} after {row:?}");
+                assert!(m.key_down(code(k), k, false, t), "{k:?} after {row:?}");
                 assert_eq!(m.shown(), Shown::Hidden);
                 assert!(m.take_actions().is_empty(), "{k:?} after {row:?}: nothing changed, no disconnect");
                 assert_eq!((*m.prefs(), m.mic()), (Prefs::default(), false));
@@ -1126,23 +1228,23 @@ mod tests {
         }
         // Modifiers go to the PC and leave the settings open.
         let mut m = menu();
-        m.toggle();
-        assert!(m.key_down(MenuKey::Modifier, false, t));
+        m.toggle(KEY_M);
+        assert!(m.key_down(code(MenuKey::Modifier), MenuKey::Modifier, false, t));
         assert_eq!(m.shown(), Shown::Open);
         // The pointer left the window from a row: the same.
         m.pointer_moved(row_point(&m, Row::Disconnect, false));
         m.pointer_left();
         assert_eq!(m.selected, None);
-        assert!(m.key_down(MenuKey::Enter, false, t));
+        assert!(m.key_down(code(MenuKey::Enter), MenuKey::Enter, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
         assert!(m.take_actions().iter().all(|a| *a == Action::Release));
         // Opened again with the pointer away: no row.
-        m.toggle();
+        m.toggle(KEY_M);
         assert_eq!(m.selected, None);
         // Opened under the pointer: the row under it.
-        m.toggle();
+        m.toggle(KEY_M);
         m.pointer_moved((640.0, 100.0));
-        m.toggle();
+        m.toggle(KEY_M);
         assert!(m.selected.is_some());
         assert_eq!(m.pointer.map(|p| m.target(p)), Some(Target::Row(m.selected.unwrap(), false)));
     }
@@ -1150,7 +1252,7 @@ mod tests {
     #[test]
     fn clicks_step_the_choices_both_ways_and_flip_the_switches() {
         let mut m = menu();
-        m.toggle();
+        m.toggle(KEY_M);
         click_row(&mut m, Row::Fps, false);
         assert_eq!(m.prefs().fps, 30);
         click_row(&mut m, Row::Fps, true);
@@ -1186,7 +1288,7 @@ mod tests {
     fn the_microphone_switch_is_the_app_s_and_shows_why_it_is_off() {
         let t = Instant::now();
         let mut m = menu();
-        m.toggle();
+        m.toggle(KEY_M);
         assert_eq!(ROWS[0], Row::Microphone, "first, to be found at once");
         assert_eq!(Row::Microphone.key(), None, "never saved");
         assert_eq!(m.value(Row::Microphone), "Off");
@@ -1194,8 +1296,8 @@ mod tests {
         assert_eq!(m.value(Row::Microphone), "On");
         assert_eq!(m.hint(), Row::Microphone.help());
         // The arrows and Enter switch it too.
-        assert!(!m.key_down(MenuKey::Left, false, t));
-        assert!(!m.key_down(MenuKey::Enter, false, t));
+        assert!(!m.key_down(code(MenuKey::Left), MenuKey::Left, false, t));
+        assert!(!m.key_down(code(MenuKey::Enter), MenuKey::Enter, false, t));
         let actions: Vec<Action> = m.take_actions().into_iter().filter(|a| *a != Action::Release).collect();
         assert_eq!(actions, [Action::Mic(true), Action::Mic(false), Action::Mic(true)]);
         assert_eq!(*m.prefs(), Prefs::default(), "no setting changed");
@@ -1207,11 +1309,11 @@ mod tests {
         assert_eq!(m.value(Row::Microphone), "Off");
         assert!(m.hint().contains("Privacy & Security > Microphone"));
         // The note is the microphone row's only.
-        assert!(!m.key_down(MenuKey::Down, false, t));
+        assert!(!m.key_down(code(MenuKey::Down), MenuKey::Down, false, t));
         assert_eq!(m.hint(), Row::Bitrate.help());
         // Switched on again, the old note goes.
-        assert!(!m.key_down(MenuKey::Up, false, t));
-        assert!(!m.key_down(MenuKey::Enter, false, t));
+        assert!(!m.key_down(code(MenuKey::Up), MenuKey::Up, false, t));
+        assert!(!m.key_down(code(MenuKey::Enter), MenuKey::Enter, false, t));
         assert_eq!(m.hint(), Row::Microphone.help());
         assert!(m.hint().contains("before you press record on the PC"));
         m.set_mic_note(Some(MicNote::NotTaken));
@@ -1223,7 +1325,7 @@ mod tests {
     #[test]
     fn the_microphone_level_shows_as_a_bar_left_of_its_switch() {
         let mut m = menu();
-        m.toggle();
+        m.toggle(KEY_M);
         let lit = |m: &Menu| {
             let fills: Vec<Rgba> = m
                 .scene()
@@ -1282,7 +1384,7 @@ mod tests {
         pinned.pin(Key::Fullscreen, "--fullscreen");
         let mut m = Menu::new(Prefs { fps: 30, fullscreen: true, ..Prefs::default() }, pinned, Instant::now());
         m.resize(1280.0, 800.0);
-        m.toggle();
+        m.toggle(KEY_M);
         click_row(&mut m, Row::Fps, false);
         assert_eq!(m.prefs().fps, 30);
         assert_eq!(m.hint(), "Set by --fps for this run.");
@@ -1327,7 +1429,7 @@ mod tests {
         let r = m.box_rect().unwrap();
         near((r.x, r.y), (640.0 - PILL.0 / 2.0 - 300.0, MARGIN + 100.0));
         // The settings open at the same place in their own room.
-        m.toggle();
+        m.toggle(KEY_M);
         let p = m.box_rect().unwrap();
         let (fx, fy) = m.prefs().position;
         assert_eq!((p.x, p.y), (MARGIN + fx as f64 * (1280.0 - 2.0 * MARGIN - PANEL_W), MARGIN + fy as f64 * (800.0 - 2.0 * MARGIN - p.h)));
@@ -1372,7 +1474,7 @@ mod tests {
         m.stats(&s);
         assert_eq!(m.stats, "Latency -   58 fps   1.0 Mbit/s   Loss 3.3%");
         show_pill(&mut m, t);
-        m.toggle();
+        m.toggle(KEY_M);
         let scene = m.scene();
         let r = m.box_rect().unwrap();
         assert_eq!(scene.opacity, PANEL_ALPHA);
