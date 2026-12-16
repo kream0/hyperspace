@@ -432,6 +432,10 @@ Only a paired client can connect, and everything is encrypted.
 - Logs name each copy shared through the clipboard by its type and size
   only. Copies an app marks private are not shared, and `--no-clipboard`
   turns sharing off (see [Copy and paste](#copy-and-paste)).
+- The microphone is off at every start. Its sound is sealed like every other
+  packet, and neither end writes it anywhere: the host logs only its level
+  and packet counts, at the start and end of each burst (see
+  [The microphone](#the-microphone)).
 
 ### Client shortcuts
 
@@ -492,6 +496,7 @@ out of the way while you control the PC.
 | Full screen | On, Off | At once |
 | Stats in the title | On, Off | At once |
 | Menu shortcut | Double Esc, Off (`Ctrl+Option+Cmd+M` only) | At once |
+| Microphone | Off, On (see [The microphone](#the-microphone)); off at every start | At once; the first time in a run, a quick reconnect |
 | Disconnect | Ends the session and closes the window | At once |
 
 A quick reconnect starts a new session at once with the new setting: the
@@ -507,6 +512,45 @@ and cannot be changed, except *Full screen*, which can be toggled but is not
 saved then. With no `settings.txt`, the client behaves exactly as without
 the menu.
 
+### The microphone
+
+The menu's *Microphone* row sends this Mac's microphone to the PC, where
+programs can record it as a microphone, for a voice message or a call. It
+is off at every start and the menu never remembers it. While it is off, the
+client opens no audio device, asks macOS nothing and sends nothing more
+than without it.
+
+- **Turning it on:** open the settings (`Escape` twice then the *Menu*
+  button, or `Ctrl+Option+Cmd+M`) and click *Microphone*. A bar next to the
+  switch shows the level, so you can see that it hears you. Click again to
+  turn it off: the sound stops at once.
+- **The first time,** macOS asks whether the microphone may be used. The
+  answer goes to the terminal app that started the client (Terminal, iTerm
+  and so on), not to hyperspace, and macOS remembers it. To change it later:
+  System Settings > Privacy & Security > Microphone.
+- **The first time in a run,** the client offers the microphone to the host,
+  which takes a quick reconnect. Later switches are instant.
+- **What is sent:** the Mac's default input, mixed down to mono, as 48 kHz
+  16-bit samples: under 1 Mbit/s, only while the switch is on. If that input
+  goes away (a headset unplugged), the client starts again on the new
+  default input (from the code; not yet tried on a Mac).
+
+When the microphone cannot go to the PC, the switch goes back off and a
+line under the rows says why:
+
+| Line | What it means |
+| --- | --- |
+| *Answer the macOS dialog…* | macOS is asking; the sound starts once you allow it |
+| *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
+| *This PC has no virtual microphone…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
+| *This Mac's microphone could not start.* | No input on this Mac, or macOS could not open it; the client's log says why |
+
+On the PC, the host plays the sound into a virtual microphone (`--mic-device
+NAME`, by default *Steam Streaming Microphone*). While it plays, that
+microphone is the PC's recording default, and the previous default comes
+back after; `--mic-default keep` leaves the default alone. `--mic off` turns
+it off on the host.
+
 ### Options
 
 ```
@@ -519,6 +563,7 @@ hyperspace-client [HOST[:PORT]] [--fps N] [--bitrate MBIT] [--codec h264|hevc]
 hyperspace-host [--port N] [--bind ADDR:PORT] [--display N] [--codec h264|hevc]
                 [--encoder auto|hw|sw] [--bitrate MBIT] [--max-fps N]
                 [--view-only] [--no-clipboard] [--once]
+                [--mic auto|off] [--mic-device NAME] [--mic-default switch|keep]
                 [--virtual-display auto|off]
                 [--public-host NAME] [--no-upnp] [--no-dht] [--new-key]
                 [--relay URL|off] [--relay-id] [--relay-check URL]
@@ -600,9 +645,12 @@ side. The pipeline only runs while a client is connected.
 
 ## Limitations
 
-- No audio, file transfer or multi-monitor switching (`--display N` picks
-  which monitor to stream). The clipboard carries text and images only (see
-  [Copy and paste](#copy-and-paste)).
+- No sound from the PC, file transfer or multi-monitor switching
+  (`--display N` picks which monitor to stream). The clipboard carries text
+  and images only (see [Copy and paste](#copy-and-paste)).
+- The host cannot play the Mac's microphone on Windows yet: it says
+  `mic: not available` and the menu says the PC has no virtual microphone
+  (see [The microphone](#the-microphone)).
 - With every monitor of the PC off, the picture needs the Parsec Virtual
   Display Driver, installed separately; without it the Mac shows a black
   screen (see [With the monitor off](#with-the-monitor-off)).
