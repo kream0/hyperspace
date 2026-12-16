@@ -549,8 +549,9 @@ the host's answer says whether it takes one.
   answer goes to the terminal app that started the client, not to
   hyperspace, and macOS remembers it. Terminal and iTerm2 are known to carry
   the text macOS needs to ask; another terminal may refuse the microphone.
-  To change the answer later: System Settings > Privacy & Security >
-  Microphone.
+  When no terminal app started it, macOS asks for hyperspace itself, with
+  the text the client carries for that. To change the answer later: System
+  Settings > Privacy & Security > Microphone.
 - **What is sent:** the Mac's default input, mixed down to mono, as 48 kHz
   16-bit samples: under 1 Mbit/s, only while the switch is on. Of an
   interface with several inputs, only those that carried sound in the last
