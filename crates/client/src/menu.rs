@@ -615,10 +615,16 @@ impl Menu {
     }
 
     fn show_pill(&mut self, now: Instant) {
+        // Shown from hidden only: the pointer may be on the microphone's
+        // dot, which let what is held through. The pill takes it.
+        let on_dot = self.holds_pointer();
         self.shown = Shown::Pill;
         self.shown_at = now;
         self.touched = false;
         self.rehover();
+        if on_dot && self.holds_pointer() {
+            self.release();
+        }
     }
 
     fn hide(&mut self) {
@@ -655,14 +661,15 @@ impl Menu {
 
     /// Whether the pointer is over the menu, now that something moved;
     /// never while a button pressed in the video is held. When the menu
-    /// takes the mouse, the PC lets go of what was held. The row under the
+    /// takes the mouse, the PC lets go of what was held; not for the
+    /// microphone's dot, which lets the keys through. The row under the
     /// pointer is the selected one; off the panel, none is.
     fn rehover(&mut self) {
         let held = self.holds_pointer();
         self.hover =
             self.pc_buttons == 0 && matches!((self.pointer, self.box_rect()), (Some(p), Some(r)) if r.contains(p));
         self.touched |= self.hover;
-        if self.holds_pointer() && !held {
+        if self.holds_pointer() && !held && self.shown != Shown::Hidden {
             self.release();
         }
         if !self.hover {
@@ -1602,6 +1609,45 @@ mod tests {
         assert!(m.scene().items.is_empty());
         assert!(!m.holds_pointer());
         assert_eq!(click(&mut m, centre(dot)), (true, true));
+    }
+
+    #[test]
+    fn the_microphone_dot_lets_go_of_nothing_the_pc_holds() {
+        let t = Instant::now();
+        let mut m = menu();
+        let away = (20.0, 780.0);
+        m.pointer_moved(away);
+        m.set_mic_live(true);
+        let dot = centre(m.box_rect().unwrap());
+        // Crossing the dot, back and forth: the PC keeps its keys, and they
+        // still go there.
+        for _ in 0..3 {
+            m.pointer_moved(dot);
+            assert!(m.holds_pointer());
+            assert!(m.key_down(code(MenuKey::Other), MenuKey::Other, false, t));
+            m.pointer_moved(away);
+        }
+        // Capture starting with the pointer already there: the same.
+        m.set_mic_live(false);
+        m.pointer_moved(dot);
+        m.set_mic_live(true);
+        assert!(m.holds_pointer());
+        assert!(m.take_actions().is_empty());
+        // The pill showing under the pointer takes the keys: the PC lets go,
+        // once.
+        show_pill(&mut m, t + ms(1000));
+        assert!(m.holds_pointer());
+        assert_eq!(m.take_actions(), [Action::Release]);
+        assert!(!m.key_down(code(MenuKey::Other), MenuKey::Other, false, t + ms(1100)));
+        // Closed with the pointer still there, back on the dot: nothing more.
+        assert!(!m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t + ms(1200)));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(m.holds_pointer());
+        assert!(m.take_actions().is_empty());
+        // A click on the dot opens the settings: the PC lets go there.
+        assert_eq!(click(&mut m, dot), (false, false));
+        assert_eq!(m.shown(), Shown::Open);
+        assert!(m.take_actions().contains(&Action::Release));
     }
 
     #[test]
