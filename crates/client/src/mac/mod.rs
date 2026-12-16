@@ -1083,12 +1083,14 @@ impl Running {
                 // Command keys send the left Alt.
                 let sent = match mac_modifier(code) {
                     Some(m) => self.held.modifier_key(m, down),
+                    None if down && event.repeat => self.held.repeat(sc),
                     None => self.held.key(sc, down),
                 };
                 let Some((guard, key)) = sent else {
                     // Nothing to send: the release of a key we never
-                    // forwarded (local shortcut), or a Command key while the
-                    // other holds the left Alt.
+                    // forwarded (local shortcut), a Command key while the
+                    // other holds the left Alt, or the repeat of a key
+                    // released for the menu.
                     return;
                 };
                 if let Some(tap) = guard {

@@ -163,6 +163,17 @@ impl Held {
         Some((first, InputEvent::Key { scancode: sc, down }))
     }
 
+    /// A key's auto-repeat: as `key` going down while the key is down on the
+    /// PC, nothing (`None`) once it went up with `release_all`, so a key
+    /// released for the menu stays up until it is pressed again.
+    pub fn repeat(&mut self, sc: u16) -> Option<(Option<[InputEvent; 2]>, InputEvent)> {
+        if self.keys.contains(&sc) {
+            self.key(sc, true)
+        } else {
+            None
+        }
+    }
+
     /// A Mac modifier key goes down or up: as `key` for the scancode the mode
     /// sends, except with --cmd-as-alt for the two Command keys, which share
     /// the left Alt. It goes down when a Command key goes down while the
@@ -707,6 +718,24 @@ mod tests {
         assert_eq!(h.key(0x2a, false), Some((None, ev(0x2a, false))));
         assert_eq!(h.release_all(), [ev(0x1e, false), ev(0x1d, false)]);
         assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_key_released_for_the_menu_stays_up_through_its_repeats() {
+        // W held in a game, then released when the menu opens: its next
+        // auto-repeats send nothing, nor does its own release.
+        let mut h = Held::new(Mode::CmdAsWin);
+        assert_eq!(h.key(0x11, true), Some((None, ev(0x11, true))));
+        assert_eq!(h.repeat(0x11), Some((None, ev(0x11, true))));
+        assert_eq!(h.release_all(), [ev(0x11, false)]);
+        assert_eq!(h.repeat(0x11), None);
+        assert_eq!(h.repeat(0x11), None);
+        assert!(h.release_all().is_empty());
+        assert_eq!(h.key(0x11, false), None);
+        // Pressed again, it goes down, and its repeats follow.
+        assert_eq!(h.key(0x11, true), Some((None, ev(0x11, true))));
+        assert_eq!(h.repeat(0x11), Some((None, ev(0x11, true))));
+        assert_eq!(h.release_all(), [ev(0x11, false)]);
     }
 
     #[test]
