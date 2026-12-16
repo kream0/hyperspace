@@ -110,12 +110,17 @@ enum UserEvent {
 /// client log says it there.
 const INPUT_BLOCKED_NOTICE: &str = " - the PC is refusing the mouse and keyboard (a window there runs as administrator)";
 
+/// Follows the PC's name in the window title while the microphone is
+/// captured, first of the notices: it is never live without a sign.
+const MIC_NOTICE: &str = " - microphone on";
+
 /// The window title, before any statistics: they follow it, so a notice
 /// stays in view when the title is cut short.
-fn window_title(host: &str, relayed: bool, input_blocked: bool) -> String {
+fn window_title(host: &str, relayed: bool, mic: bool, input_blocked: bool) -> String {
     format!(
-        "hyperspace - {host}{}{}",
+        "hyperspace - {host}{}{}{}",
         if relayed { " (relay)" } else { "" },
+        if mic { MIC_NOTICE } else { "" },
         if input_blocked { INPUT_BLOCKED_NOTICE } else { "" }
     )
 }
@@ -257,6 +262,8 @@ struct Running {
     held: Held,
     buttons: u8,
     wheel: (f64, f64),
+    /// The PC's name, at the head of the title.
+    host: String,
     title: String,
     show_stats: bool,
     cursor_shape: Option<CursorShape>,
@@ -386,7 +393,7 @@ impl App {
                 scale = scale.min(s.width as f64 * 0.92 / vw).min(s.height as f64 * 0.82 / vh);
             }
         }
-        let title = window_title(&self.args.host_name, conn.relayed, false);
+        let title = window_title(&self.args.host_name, conn.relayed, false, false);
         let relayed = conn.relayed;
         let mut attrs = Window::default_attributes()
             .with_title(title.clone())
@@ -469,6 +476,7 @@ impl App {
             held: Held::new(self.args.key_mode),
             buttons: 0,
             wheel: (0.0, 0.0),
+            host: self.args.host_name.clone(),
             title,
             show_stats: prefs.title_stats,
             cursor_shape: None,
@@ -753,6 +761,7 @@ impl Running {
                 self.menu.set_mic_note(Some(MicNote::Failed));
             }
         }
+        self.mic_shown();
     }
 
     /// The switch goes off, or the session ends: the capture stops and the
@@ -761,8 +770,26 @@ impl Running {
     fn mic_stop(&mut self) {
         if self.mic_capture.take().is_some() {
             log!("microphone off");
+            self.mic_shown();
         }
         self.mic_off();
+    }
+
+    /// The microphone's signs, the menu's red dot and the title, follow the
+    /// capture: never captured without them.
+    fn mic_shown(&mut self) {
+        self.menu.set_mic_live(self.mic_capture.is_some());
+        self.retitle();
+    }
+
+    /// The title as things are now. Statistics follow it again at their
+    /// next second.
+    fn retitle(&mut self) {
+        let title = window_title(&self.host, self.relayed, self.mic_capture.is_some(), self.input_blocked);
+        if title != self.title {
+            self.title = title;
+            self.window.set_title(&self.title);
+        }
     }
 
     fn mic_off(&self) {
@@ -787,6 +814,7 @@ impl Running {
             self.mic_off();
             self.menu.set_mic(false);
             self.menu.set_mic_note(Some(MicNote::Failed));
+            self.mic_shown();
         }
     }
 
@@ -1094,8 +1122,7 @@ impl ApplicationHandler<UserEvent> for App {
                 r.menu.session(fixed_bitrate);
                 r.mic_session(mic);
                 r.relayed = relayed;
-                r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
-                r.window.set_title(&r.title);
+                r.retitle();
             }
             UserEvent::Retuning => r.menu.applying(),
             UserEvent::Applied(n) => {
@@ -1106,8 +1133,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Refused(n) => r.refused(n),
             UserEvent::InputBlocked(blocked) => {
                 r.input_blocked = blocked;
-                r.title = window_title(&self.args.host_name, r.relayed, blocked);
-                r.window.set_title(&r.title);
+                r.retitle();
             }
             UserEvent::Stats(s) => {
                 // About once a second: time to see whether the capture still runs.
@@ -1210,21 +1236,32 @@ mod tests {
 
     #[test]
     fn the_title_says_while_the_pc_refuses_the_mouse_and_keyboard() {
-        assert_eq!(window_title("studio", false, false), "hyperspace - studio");
-        assert_eq!(window_title("studio", true, false), "hyperspace - studio (relay)");
+        assert_eq!(window_title("studio", false, false, false), "hyperspace - studio");
+        assert_eq!(window_title("studio", true, false, false), "hyperspace - studio (relay)");
         assert_eq!(
-            window_title("studio", false, true),
+            window_title("studio", false, false, true),
             "hyperspace - studio - the PC is refusing the mouse and keyboard (a window there runs as administrator)"
         );
         assert_eq!(
-            window_title("studio", true, true),
+            window_title("studio", true, false, true),
             "hyperspace - studio (relay) - the PC is refusing the mouse and keyboard (a window there runs as \
              administrator)"
         );
         // Cleared: back to the plain title.
         assert_eq!(
-            window_title("studio", true, true).replace(INPUT_BLOCKED_NOTICE, ""),
-            window_title("studio", true, false)
+            window_title("studio", true, false, true).replace(INPUT_BLOCKED_NOTICE, ""),
+            window_title("studio", true, false, false)
+        );
+    }
+
+    #[test]
+    fn the_title_says_while_the_microphone_is_captured() {
+        assert_eq!(window_title("studio", false, true, false), "hyperspace - studio - microphone on");
+        // First of the notices, so the last cut when the title is too long.
+        assert!(window_title("studio", true, true, true).starts_with("hyperspace - studio (relay) - microphone on - "));
+        assert_eq!(
+            window_title("studio", true, true, true).replace(MIC_NOTICE, ""),
+            window_title("studio", true, false, true)
         );
     }
 }

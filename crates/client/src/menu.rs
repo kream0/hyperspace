@@ -42,6 +42,10 @@ const ARROW_W: f64 = 26.0;
 const LEVEL_SEG_W: f64 = 5.0;
 const LEVEL_GAP: f64 = 2.0;
 const LEVEL_H: f64 = 8.0;
+/// The microphone's sign while the menu is hidden: a red dot on a dark disc,
+/// in the middle of where the pill sits.
+const DOT: f64 = 14.0;
+const DOT_CORE: f64 = 8.0;
 /// How opaque the menu is while the pointer is not over it.
 const PILL_ALPHA: f64 = 0.4;
 const PANEL_ALPHA: f64 = 0.9;
@@ -365,6 +369,8 @@ pub enum MenuKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Pill,
+    /// The microphone's dot: a click on it opens the settings.
+    Dot,
     Header,
     Close,
     /// A row, and whether the point is on its step-back arrow.
@@ -419,6 +425,8 @@ pub struct Menu {
     /// The microphone's level, in steps up to [`LEVEL_STEPS`], while it is
     /// captured.
     mic_level: Option<u8>,
+    /// The microphone is captured: while the menu is hidden, its dot shows.
+    mic_live: bool,
     actions: Vec<Action>,
 }
 
@@ -446,6 +454,7 @@ impl Menu {
             mic: false,
             mic_note: None,
             mic_level: None,
+            mic_live: false,
             actions: Vec::new(),
         }
     }
@@ -493,9 +502,17 @@ impl Menu {
         self.mic_level = level.map(|l| l.min(LEVEL_STEPS));
     }
 
+    /// Whether the microphone is captured. While it is and the menu is
+    /// hidden, a red dot shows where the pill sits, and takes the mouse as
+    /// the pill does: never a click to the PC by accident.
+    pub fn set_mic_live(&mut self, live: bool) {
+        self.mic_live = live;
+        self.rehover();
+    }
+
     /// The mouse is the menu's: nothing of it goes to the PC.
     pub fn holds_pointer(&self) -> bool {
-        self.shown != Shown::Hidden && (self.hover || self.press.is_some())
+        self.box_rect().is_some() && (self.hover || self.press.is_some())
     }
 
     pub fn take_actions(&mut self) -> Vec<Action> {
@@ -601,10 +618,18 @@ impl Menu {
         self.shown = Shown::Hidden;
         self.hover = false;
         self.selected = None;
+        // The microphone's dot may be under the pointer.
+        self.rehover();
     }
 
+    /// Where the menu is: the pill, the settings, or, hidden while the
+    /// microphone is captured, its dot.
     fn box_rect(&self) -> Option<Rect> {
         match self.shown {
+            Shown::Hidden if self.mic_live => {
+                let p = place(self.view, PILL, self.prefs.position);
+                Some(Rect { x: p.x + (p.w - DOT) / 2.0, y: p.y + (p.h - DOT) / 2.0, w: DOT, h: DOT })
+            }
             Shown::Hidden => None,
             Shown::Pill => Some(place(self.view, PILL, self.prefs.position)),
             Shown::Open => Some(place(self.view, self.panel_size(), self.prefs.position)),
@@ -636,6 +661,9 @@ impl Menu {
 
     fn target(&self, p: (f64, f64)) -> Target {
         let Some(r) = self.box_rect().filter(|r| r.contains(p)) else { return Target::Outside };
+        if self.shown == Shown::Hidden {
+            return Target::Dot;
+        }
         if self.shown == Shown::Pill {
             return Target::Pill;
         }
@@ -697,7 +725,7 @@ impl Menu {
             self.rehover();
             return false;
         }
-        if self.shown == Shown::Hidden || self.pc_buttons != 0 {
+        if self.box_rect().is_none() || self.pc_buttons != 0 {
             self.pc_buttons |= bit;
             return true;
         }
@@ -729,7 +757,7 @@ impl Menu {
             return;
         }
         match p.target {
-            Target::Pill => self.open(),
+            Target::Pill | Target::Dot => self.open(),
             Target::Close => self.hide(),
             Target::Row(i, back) => self.activate(i, !back),
             Target::Header | Target::Panel | Target::Outside => {}
@@ -937,6 +965,15 @@ impl Menu {
 
     pub fn scene(&self) -> Scene {
         let Some(r) = self.box_rect() else { return Scene::default() };
+        if self.shown == Shown::Hidden {
+            let c = (DOT - DOT_CORE) / 2.0;
+            let core = Rect { x: r.x + c, y: r.y + c, w: DOT_CORE, h: DOT_CORE };
+            let items = vec![
+                Item::Fill { rect: r, color: BACKGROUND, radius: DOT / 2.0 },
+                Item::Fill { rect: core, color: DANGER, radius: DOT_CORE / 2.0 },
+            ];
+            return Scene { items, opacity: if self.holds_pointer() { 1.0 } else { PILL_ALPHA } };
+        }
         if self.shown == Shown::Pill {
             let items = vec![Item::Fill { rect: r, color: BACKGROUND, radius: r.h / 2.0 }, text(r, "Menu", 12.0, TEXT, Align::Center)];
             return Scene { items, opacity: if self.holds_pointer() { 1.0 } else { PILL_ALPHA } };
@@ -1500,6 +1537,53 @@ mod tests {
         m.set_mic_level(Some(3));
         m.set_mic(false);
         assert_eq!(lit(&m), (0, 0));
+    }
+
+    #[test]
+    fn while_the_microphone_is_captured_a_red_dot_shows_where_the_pill_sits() {
+        let t = Instant::now();
+        let mut m = menu();
+        let away = (20.0, 780.0);
+        m.pointer_moved(away);
+        assert!(m.scene().items.is_empty());
+        m.set_mic_live(true);
+        let dot = m.box_rect().unwrap();
+        near(centre(dot), centre(place(m.view, PILL, m.prefs.position)));
+        let s = m.scene();
+        assert_eq!(s.opacity, PILL_ALPHA, "faint, as the pill at rest");
+        assert!(s.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == DANGER)));
+        // Elsewhere, the mouse and the keys are the PC's.
+        assert_eq!(click(&mut m, away), (true, true));
+        assert!(m.wheel());
+        assert!(m.key_down(code(MenuKey::Enter), MenuKey::Enter, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        // Over it, the mouse is the Mac's, as over the pill.
+        m.pointer_moved(centre(dot));
+        assert!(m.holds_pointer());
+        assert!(!m.wheel());
+        assert_eq!(m.scene().opacity, 1.0);
+        // A press dragged off it moves nothing and does nothing.
+        let at = m.prefs().position;
+        assert!(!m.button(0, true));
+        m.pointer_moved((centre(dot).0 + 60.0, centre(dot).1 + 60.0));
+        assert!(!m.button(0, false));
+        assert_eq!((m.prefs().position, m.shown()), (at, Shown::Hidden));
+        // A click on it opens the settings, which hide it.
+        assert_eq!(click(&mut m, centre(dot)), (false, false));
+        assert_eq!(m.shown(), Shown::Open);
+        assert!(!m.scene().items.iter().any(|i| matches!(i, Item::Fill { rect, .. } if *rect == dot)));
+        assert!(!m.take_actions().contains(&Action::Moved));
+        // Closed with the pointer still there: the dot has the mouse at once.
+        assert!(!m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(m.holds_pointer());
+        assert_eq!(click(&mut m, centre(dot)), (false, false));
+        m.toggle(KEY_M);
+        // Capture over: no dot, and the mouse is the PC's there again.
+        m.set_mic_live(false);
+        assert!(m.scene().items.is_empty());
+        assert!(!m.holds_pointer());
+        assert_eq!(click(&mut m, centre(dot)), (true, true));
     }
 
     #[test]
