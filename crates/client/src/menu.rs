@@ -433,6 +433,11 @@ impl Menu {
         self.shown
     }
 
+    /// The microphone switch: on while the microphone goes, or is on its way.
+    pub fn mic(&self) -> bool {
+        self.mic
+    }
+
     /// The microphone switch as the app sets it: off when it could not go.
     pub fn set_mic(&mut self, on: bool) {
         self.mic = on;

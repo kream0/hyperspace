@@ -6,6 +6,7 @@
 //! crosses a thread boundary between arriving and being shown.
 
 mod clip;
+mod mic;
 mod overlay;
 mod render;
 mod video;
@@ -14,7 +15,7 @@ mod video;
 pub(crate) use clip::installed as clipboard;
 
 use crate::keymap::{mac_modifier, scancode, Held, SC_CAPS};
-use crate::menu::{Action, Menu, MenuKey};
+use crate::menu::{Action, Menu, MenuKey, MicNote};
 use crate::session::{self, Control, Exit, Handler, InputTx, Stats};
 use crate::settings::{Key as Pref, Pinned, Store};
 use crate::Args;
@@ -53,6 +54,9 @@ const STOP_WAIT: Duration = Duration::from_millis(600);
 /// (`hyperspace_bridge::GOODBYE_PAUSE`), then the link's close, which waits
 /// a second at most for the relay's answer.
 const STOP_WAIT_RELAYED: Duration = Duration::from_millis(1500);
+/// A capture that stops by itself after this long starts again: the Mac's
+/// input changed. One that stops sooner could not keep going.
+const MIC_RESTART_AFTER: Duration = Duration::from_secs(5);
 
 /// State shared between the UI thread and the render thread.
 #[derive(Default)]
@@ -76,8 +80,9 @@ enum UserEvent {
     InputBlocked(bool),
     Stats(Stats),
     /// A new session replaced the last (after a reconnect). `fixed_bitrate`:
-    /// its host takes no bitrate changes.
-    Session { relayed: bool, fixed_bitrate: bool },
+    /// its host takes no bitrate changes. `mic`: once the microphone was
+    /// offered, whether this host took it.
+    Session { relayed: bool, fixed_bitrate: bool, mic: Option<bool> },
     Ended { exit: Exit, decoded: u64, presented: u64 },
     /// A stop signal came (Ctrl+C, a stop signal or a hangup): stop as a
     /// closed window does. The frames asked for arriving does not send it:
@@ -85,6 +90,11 @@ enum UserEvent {
     Stop,
     /// The clipboard asks the main thread to read or write the pasteboard.
     Clip(clip::Ask),
+    /// The microphone's level changed: a step of the menu's bar, or None
+    /// once nothing is captured.
+    MicLevel(Option<u8>),
+    /// macOS's answer to its microphone dialog.
+    MicAccess(bool),
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
@@ -127,6 +137,8 @@ struct NetHandler {
     last_surface: (u32, u32),
     /// Settings changed in the menu.
     controls: mpsc::Receiver<Control>,
+    /// The microphone was offered: each new session says whether its host took it.
+    mic_asked: bool,
 }
 
 impl Handler for NetHandler {
@@ -178,11 +190,16 @@ impl Handler for NetHandler {
     fn new_session(&mut self, w: &Welcome, relayed: bool) {
         // The new stream starts over with its own parameter sets.
         self.decoder = Decoder::new(w.codec);
-        let _ = self.proxy.send_event(UserEvent::Session { relayed, fixed_bitrate: w.max_bitrate_kbps == 0 });
+        let mic = self.mic_asked.then(|| crate::mic::granted(w));
+        let _ = self.proxy.send_event(UserEvent::Session { relayed, fixed_bitrate: w.max_bitrate_kbps == 0, mic });
     }
 
     fn control(&mut self) -> Option<Control> {
-        self.controls.try_recv().ok()
+        let c = self.controls.try_recv().ok();
+        if matches!(c, Some(Control::Mic)) {
+            self.mic_asked = true;
+        }
+        c
     }
 
     fn idle(&mut self) {
@@ -258,6 +275,21 @@ struct Running {
     custom_cursor: Option<CustomCursor>,
     /// The pointer is the menu's: the plain arrow shows instead of the PC's cursor.
     menu_cursor: bool,
+    /// Where the microphone's sender finds the session.
+    mic_sessions: Arc<crate::mic::Sessions>,
+    /// To the microphone's sender thread, started with the first capture.
+    mic_tx: Option<mpsc::Sender<crate::mic::Msg>>,
+    /// The microphone, while it is captured.
+    mic_capture: Option<mic::Capture>,
+    /// The last capture's number.
+    mic_next_id: u64,
+    /// The session was asked to offer the microphone to the host.
+    mic_offered: bool,
+    /// Once offered, whether the session's host took the microphone.
+    mic_granted: Option<bool>,
+    /// macOS's microphone dialog is open.
+    mic_asking: bool,
+    proxy: EventLoopProxy<UserEvent>,
 }
 
 struct App {
@@ -371,8 +403,12 @@ impl App {
         let (controls, control_rx) = mpsc::channel::<Control>();
 
         let input = Arc::new(InputTx::new(conn.link.clone()));
+        // Nothing goes to the microphone's session before it is switched on.
+        let mic_sessions = Arc::new(crate::mic::Sessions::default());
+        mic_sessions.connected(&conn);
         let net = {
             let (input, shared, proxy) = (input.clone(), shared.clone(), self.proxy.clone());
+            let sessions = mic_sessions.clone();
             let args = self.args.clone();
             let (max_frames, print_stats, codec) = (self.args.frames, self.args.stats, w.codec);
             std::thread::Builder::new()
@@ -392,10 +428,12 @@ impl App {
                         print_stats,
                         last_surface: (0, 0),
                         controls: control_rx,
+                        mic_asked: false,
                     };
                     let mut on_connect = |c: &session::Connection| {
                         args.remember(c);
                         log_connected(c);
+                        sessions.connected(c);
                     };
                     let exit = session::run_sessions(&opts, conn, &input, stop, &mut h, None, relay.as_mut(), &mut on_connect);
                     // The relay link's last counters go to the log before the window closes.
@@ -435,6 +473,14 @@ impl App {
             host_cursor_visible: true,
             custom_cursor: None,
             menu_cursor: false,
+            mic_sessions,
+            mic_tx: None,
+            mic_capture: None,
+            mic_next_id: 0,
+            mic_offered: false,
+            mic_granted: None,
+            mic_asking: false,
+            proxy: self.proxy.clone(),
         })
     }
 }
@@ -490,6 +536,7 @@ impl Running {
     fn begin_stop(&mut self, el: &ActiveEventLoop) {
         if self.stopping_since.is_none() {
             self.release_all();
+            self.mic_capture = None;
             self.stop.store(true, Ordering::Relaxed);
             self.stopping_since = Some(Instant::now());
             // The network thread says goodbye to the host (and closes the
@@ -534,6 +581,7 @@ impl Running {
                     self.apply_pref(key);
                 }
                 Action::Moved => self.save(Pref::MenuPosition),
+                Action::Mic(on) => self.mic_switch(on),
                 Action::Disconnect => self.begin_stop(el),
             }
         }
@@ -553,6 +601,157 @@ impl Running {
             }
         }
         self.overlay.draw(&self.menu.scene(), self.window.scale_factor());
+    }
+
+    /// The menu's microphone switch. On, it goes through macOS's permission,
+    /// then the host's, before anything is captured.
+    fn mic_switch(&mut self, on: bool) {
+        if !on {
+            return self.mic_stop();
+        }
+        match mic::access() {
+            mic::Access::Granted => self.mic_want(),
+            mic::Access::Undecided => {
+                self.menu.set_mic_note(Some(MicNote::Asking));
+                // Asked once: switching off and on meanwhile waits for the same answer.
+                if !self.mic_asking {
+                    self.mic_asking = true;
+                    mic::ask(self.proxy.clone());
+                }
+            }
+            mic::Access::Refused => {
+                log!("macOS refuses the microphone to this terminal");
+                self.menu.set_mic(false);
+                self.menu.set_mic_note(Some(MicNote::Refused));
+            }
+            mic::Access::Unavailable => {
+                log!("the microphone cannot be used: no AVFoundation");
+                self.menu.set_mic(false);
+                self.menu.set_mic_note(Some(MicNote::Failed));
+            }
+        }
+    }
+
+    /// macOS answered its dialog.
+    fn mic_access(&mut self, granted: bool) {
+        self.mic_asking = false;
+        if !self.menu.mic() {
+            return;
+        }
+        if granted {
+            self.menu.set_mic_note(None);
+            self.mic_want();
+        } else {
+            log!("macOS refuses the microphone to this terminal");
+            self.menu.set_mic(false);
+            self.menu.set_mic_note(Some(MicNote::Refused));
+        }
+    }
+
+    /// macOS allows the microphone: capture it if the host takes it, or offer
+    /// it to the host first (the session reconnects once).
+    fn mic_want(&mut self) {
+        match self.mic_granted {
+            Some(true) => self.mic_start(),
+            Some(false) => {
+                self.menu.set_mic(false);
+                self.menu.set_mic_note(Some(MicNote::NotTaken));
+            }
+            None => {
+                if !self.mic_offered {
+                    self.mic_offered = true;
+                    log!("offering the microphone to the host: the session reconnects");
+                    let _ = self.controls.send(Control::Mic);
+                }
+            }
+        }
+    }
+
+    /// A new session, after the microphone was offered: `granted` says
+    /// whether its host took it.
+    fn mic_session(&mut self, granted: bool) {
+        self.mic_granted = Some(granted);
+        // Off, or still waiting for macOS: the switch decides later.
+        if !self.menu.mic() || self.mic_asking {
+            return;
+        }
+        if granted {
+            self.mic_start();
+        } else {
+            self.mic_stop();
+            log!("the host does not take the microphone");
+            self.menu.set_mic(false);
+            self.menu.set_mic_note(Some(MicNote::NotTaken));
+        }
+    }
+
+    /// The microphone's sender thread, started the first time it is needed.
+    fn mic_sender(&mut self) -> Option<mpsc::Sender<crate::mic::Msg>> {
+        if self.mic_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let (sessions, proxy) = (self.mic_sessions.clone(), self.proxy.clone());
+            // Not joined: it ends with the window, or with the process.
+            let spawned = std::thread::Builder::new().name("mic-send".into()).spawn(move || {
+                // Sound sent late is heard late: ahead of background work.
+                unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+                crate::mic::run(rx, &sessions, &mut |level| proxy.send_event(UserEvent::MicLevel(level)).is_ok());
+            });
+            if let Err(e) = spawned {
+                log!("cannot start the microphone's sender: {e}");
+                return None;
+            }
+            self.mic_tx = Some(tx);
+        }
+        self.mic_tx.clone()
+    }
+
+    /// Captures the microphone, unless it already is.
+    fn mic_start(&mut self) {
+        if self.mic_capture.is_some() {
+            return;
+        }
+        let started = match self.mic_sender() {
+            Some(tx) => {
+                self.mic_next_id += 1;
+                mic::Capture::start(tx, self.mic_next_id)
+            }
+            None => Err("no sender".into()),
+        };
+        match started {
+            Ok(c) => {
+                self.mic_capture = Some(c);
+                self.menu.set_mic_note(None);
+                log!("microphone on");
+            }
+            Err(e) => {
+                log!("the microphone could not start: {e}");
+                self.menu.set_mic(false);
+                self.menu.set_mic_note(Some(MicNote::Failed));
+            }
+        }
+    }
+
+    fn mic_stop(&mut self) {
+        if self.mic_capture.take().is_some() {
+            log!("microphone off");
+        }
+    }
+
+    /// AVAudioEngine stops by itself when the Mac's input changes: start
+    /// again on the new one, unless it stopped soon after starting.
+    fn mic_check(&mut self) {
+        if self.mic_capture.as_ref().is_none_or(|c| c.running()) {
+            return;
+        }
+        let lasted = self.mic_capture.take().map_or(Duration::ZERO, |c| c.started.elapsed());
+        if lasted >= MIC_RESTART_AFTER {
+            log!("the microphone stopped (its input changed?): starting it again");
+            self.mic_start();
+        } else {
+            log!("the microphone stopped by itself");
+            self.menu.set_mic(false);
+            self.menu.set_mic_note(Some(MicNote::Failed));
+        }
     }
 
     /// Saves a setting the menu changed, unless an option set it for this run.
@@ -817,8 +1016,11 @@ impl ApplicationHandler<UserEvent> for App {
                     r.window.set_cursor_visible(v);
                 }
             }
-            UserEvent::Session { relayed, fixed_bitrate } => {
+            UserEvent::Session { relayed, fixed_bitrate, mic } => {
                 r.menu.session(fixed_bitrate);
+                if let Some(granted) = mic {
+                    r.mic_session(granted);
+                }
                 r.relayed = relayed;
                 r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
                 r.window.set_title(&r.title);
@@ -829,12 +1031,15 @@ impl ApplicationHandler<UserEvent> for App {
                 r.window.set_title(&r.title);
             }
             UserEvent::Stats(s) => {
+                // About once a second: time to see whether the capture still runs.
+                r.mic_check();
                 r.menu.stats(&s);
                 if r.show_stats {
                     r.window.set_title(&format!("{} - {}", r.title, s.summary()));
                 }
             }
             UserEvent::Ended { exit, decoded, presented } => {
+                r.mic_capture = None;
                 if let Some(t) = r.net.take() {
                     let _ = t.join();
                 }
@@ -859,6 +1064,12 @@ impl ApplicationHandler<UserEvent> for App {
                     r.clip_wait = true;
                 }
             }
+            UserEvent::MicLevel(level) => {
+                if r.mic_capture.is_some() {
+                    r.menu.set_mic_level(level);
+                }
+            }
+            UserEvent::MicAccess(granted) => r.mic_access(granted),
         }
     }
 
@@ -888,6 +1099,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// the network thread has ended or after that wait: nothing to do then.
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         let Some(r) = self.running.as_mut() else { return };
+        r.mic_capture = None;
         if r.net.as_ref().is_none_or(|t| t.is_finished()) {
             return;
         }
