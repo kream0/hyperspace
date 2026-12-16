@@ -371,17 +371,32 @@ impl App {
         // The menu's saved settings, except those an option gave for this run.
         let store = Store::new(self.args.settings_path.clone());
         let saved = store.load();
+        // This run without the saved settings: the options and the defaults.
+        let given = self.args.clone();
         self.args.apply(&saved);
-        let prefs = self.args.in_use(&saved);
+        let mut prefs = self.args.in_use(&saved);
         let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
         // Match this display: more would be wasted, less would add latency.
         let hz = monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()).map(|m| (m + 500) / 1000).unwrap_or(60);
         let display_hz = hz.clamp(30, 240) as u16;
-        let fps = if self.args.fps != 0 { self.args.fps } else { display_hz };
-        let opts = self.args.session_options(fps);
+        let fps_of = |a: &Args| if a.fps != 0 { a.fps } else { display_hz };
+        let opts = self.args.session_options(fps_of(&self.args));
+        // A PC that cannot start a stream with the saved settings must not
+        // keep the window shut: the connect goes once more without them.
+        let plain = given.session_options(fps_of(&given));
+        let fallback = (session::hello_of(&opts) != session::hello_of(&plain)).then_some(&plain);
         let mut relay = self.args.relay_link();
         let stop: &'static AtomicBool = &crate::headless::STOP;
-        let conn = session::connect(&opts, relay.as_mut(), stop)?;
+        let (conn, fell_back) = session::connect_at_launch(&opts, fallback, relay.as_mut(), stop)?;
+        // Its reconnects too, and the menu shows that. The file keeps the
+        // saved settings: the next launch tries them again.
+        let opts = if fell_back {
+            prefs = prefs.with_session_of(&given.in_use(&saved));
+            plain
+        } else {
+            opts
+        };
+        let fps = opts.fps;
         self.args.remember(&conn);
         log_connected(&conn);
         let w = conn.welcome;
@@ -426,6 +441,9 @@ impl App {
         let sf = window.scale_factor();
         menu.resize(size.width as f64 / sf, size.height as f64 / sf);
         menu.session(w.max_bitrate_kbps == 0);
+        if fell_back {
+            menu.refused_at_launch();
+        }
         let (controls, control_rx) = mpsc::channel::<Control>();
 
         let input = Arc::new(InputTx::new(conn.link.clone()));

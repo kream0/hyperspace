@@ -513,7 +513,12 @@ it. If the PC refuses it (a host started with `--codec hevc`, asked for
 H.264), the client connects again with the settings it had, the row goes
 back to its old value, nothing is saved, and the top line says *The PC
 refused the change: settings put back.* until the next change or until the
-settings close. All of this is from the code; not yet tried on a Mac.
+settings close. The same holds at launch: if the PC cannot start a stream
+with the saved bitrate, frame rate, codec or clipboard setting, the client
+connects again with the defaults for those four (an option on the command
+line still wins), and the settings open on that red line. The file is not
+changed, so the next launch tries the saved values again; picking a value
+the PC takes saves it. All of this is from the code; not yet tried on a Mac.
 `Ctrl+Option+Cmd+F` and `Ctrl+Option+Cmd+S` change *Full screen* and *Stats
 in the title* for the current run only; the menu's rows remember them.
 Settings are remembered in `settings.txt` in `~/.config/hyperspace`, next to
