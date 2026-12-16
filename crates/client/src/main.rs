@@ -10,6 +10,9 @@ mod keymap;
 mod mac;
 mod relay;
 mod session;
+// The window client reads and writes it; the tests check it everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod settings;
 
 use hyperspace_proto::pairing::{config_dir, resolve_addr, Pairing};
 use hyperspace_proto::secure::Key;
@@ -67,6 +70,10 @@ pub struct Args {
     pub host_name: String,
     /// Where the remembered host is stored.
     pub saved_path: PathBuf,
+    /// Where the window client's settings are remembered (see `settings`).
+    pub settings_path: PathBuf,
+    /// The settings an option gave for this run.
+    pub pinned: settings::Pinned,
     /// 0 = auto.
     pub fps: u16,
     pub bitrate_kbps: u32,
@@ -76,6 +83,8 @@ pub struct Args {
     /// What the Command and Option keys send (--cmd-as-ctrl, --cmd-as-alt).
     pub key_mode: keymap::Mode,
     pub no_clipboard: bool,
+    /// The clipboard setting of the menu (on unless turned off there).
+    pub clipboard: bool,
     pub stats: bool,
     pub headless: bool,
     pub frames: Option<u64>,
@@ -114,6 +123,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
                 if !(1..=480).contains(&a.fps) {
                     return Err("--fps must be 1..=480".into());
                 }
+                a.pinned.pin(settings::Key::Fps, "--fps");
             }
             "--bitrate" => {
                 let m: f64 = val("--bitrate")?.parse().map_err(|_| "invalid --bitrate")?;
@@ -121,13 +131,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
                     return Err("--bitrate is in Mbit/s (0.1 - 1000)".into());
                 }
                 a.bitrate_kbps = (m * 1000.0) as u32;
+                a.pinned.pin(settings::Key::Bitrate, "--bitrate");
             }
             "--codec" => {
                 a.codecs = match val("--codec")?.as_str() {
                     "h264" | "avc" => Codec::H264.mask(),
                     "hevc" | "h265" => Codec::Hevc.mask(),
                     other => return Err(format!("unknown codec '{other}'")),
-                }
+                };
+                a.pinned.pin(settings::Key::Codec, "--codec");
             }
             "--packet-size" => {
                 let n: usize = val("--packet-size")?.parse().map_err(|_| "invalid --packet-size")?;
@@ -142,10 +154,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
                 a.connect_timeout = std::time::Duration::from_secs_f64(secs.clamp(0.5, 600.0));
             }
             "--config-dir" => dir = val("--config-dir")?.into(),
-            "--fullscreen" => a.fullscreen = true,
-            "--cmd-as-ctrl" => a.key_mode = a.key_mode.with(keymap::Mode::CmdAsCtrl)?,
-            "--cmd-as-alt" => a.key_mode = a.key_mode.with(keymap::Mode::CmdAsAlt)?,
-            "--no-clipboard" => a.no_clipboard = true,
+            "--fullscreen" => {
+                a.fullscreen = true;
+                a.pinned.pin(settings::Key::Fullscreen, "--fullscreen");
+            }
+            "--cmd-as-ctrl" => {
+                a.key_mode = a.key_mode.with(keymap::Mode::CmdAsCtrl)?;
+                a.pinned.pin(settings::Key::Keys, "--cmd-as-ctrl");
+            }
+            "--cmd-as-alt" => {
+                a.key_mode = a.key_mode.with(keymap::Mode::CmdAsAlt)?;
+                a.pinned.pin(settings::Key::Keys, "--cmd-as-alt");
+            }
+            "--no-clipboard" => {
+                a.no_clipboard = true;
+                a.pinned.pin(settings::Key::Clipboard, "--no-clipboard");
+            }
             "--stats" => a.stats = true,
             "--headless" => a.headless = true,
             "--frames" => a.frames = Some(val("--frames")?.parse().map_err(|_| "invalid --frames")?),
@@ -175,6 +199,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     }
     let relay_path = dir.join("relay.txt");
     a.saved_path = dir.join("host.txt");
+    a.settings_path = dir.join(settings::FILE_NAME);
     // Whatever is wrong with host.txt, there is no paired host, as before:
     // pairing again writes over it.
     let saved = Pairing::load(&a.saved_path).ok();
@@ -238,6 +263,8 @@ impl Args {
             connect_timeout: std::time::Duration::from_secs(15),
             host_name: String::new(),
             saved_path: PathBuf::new(),
+            settings_path: PathBuf::new(),
+            pinned: settings::Pinned::default(),
             fps: 0,
             bitrate_kbps: 0,
             codecs: wire::CODEC_MASK_ALL,
@@ -245,6 +272,7 @@ impl Args {
             fullscreen: false,
             key_mode: keymap::Mode::CmdAsWin,
             no_clipboard: false,
+            clipboard: true,
             stats: false,
             headless: !cfg!(target_os = "macos"),
             frames: None,
@@ -271,10 +299,43 @@ impl Args {
             // must never drop its session for a test.
             cut_first_session: (self.headless && self.test_reconnect)
                 .then_some(std::time::Duration::from_secs(2)),
-            clipboard: clipboard::setting(self.no_clipboard),
+            // --no-clipboard wins over the menu's setting.
+            clipboard: if self.no_clipboard || self.clipboard {
+                clipboard::setting(self.no_clipboard)
+            } else {
+                hyperspace_proto::clip::Setting::Off("set in the menu")
+            },
             // Headless only too: the Mac app must never press keys on the
             // PC for a test.
             test_paste: self.headless && self.test_paste,
+        }
+    }
+
+    /// The window client's settings for this run: the remembered ones,
+    /// except those an option gave.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn apply(&mut self, p: &settings::Prefs) {
+        use settings::Key;
+        let free = |key| self.pinned.by(key).is_none();
+        let (bitrate, fps, codec, keys, clip, full) =
+            (free(Key::Bitrate), free(Key::Fps), free(Key::Codec), free(Key::Keys), free(Key::Clipboard), free(Key::Fullscreen));
+        if bitrate {
+            self.bitrate_kbps = p.bitrate_kbps;
+        }
+        if fps {
+            self.fps = p.fps;
+        }
+        if codec {
+            self.codecs = p.codecs;
+        }
+        if keys {
+            self.key_mode = p.key_mode;
+        }
+        if clip {
+            self.clipboard = p.clipboard;
+        }
+        if full {
+            self.fullscreen = p.fullscreen;
         }
     }
 
@@ -457,6 +518,65 @@ mod tests {
         assert_eq!(mode_of(&["--cmd-as-ctrl", "--cmd-as-ctrl"]), Ok(Some(keymap::Mode::CmdAsCtrl)));
         assert_eq!(mode_of(&["--cmd-as-alt", "--cmd-as-alt"]), Ok(Some(keymap::Mode::CmdAsAlt)));
         // Nothing about the keys is saved: the folder holds the pairing only.
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["host.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the hello carries, from the session options.
+    fn hello_fields(a: &Args) -> (u16, u32, u8, u16, String) {
+        let o = a.session_options(60);
+        (o.fps, o.bitrate_kbps, o.codecs, o.max_datagram, format!("{:?}", o.clipboard))
+    }
+
+    #[test]
+    fn no_settings_file_leaves_the_sessions_as_they_were() {
+        let before = Args::defaults();
+        let mut a = Args::defaults();
+        a.apply(&settings::parse("").0);
+        assert_eq!(hello_fields(&a), hello_fields(&before));
+        assert_eq!(hello_fields(&a), (60, 0, wire::CODEC_MASK_ALL, 0, hello_fields(&before).4));
+        assert!(!matches!(a.session_options(60).clipboard, hyperspace_proto::clip::Setting::Off(_)));
+        assert_eq!((a.key_mode, a.fullscreen), (keymap::Mode::CmdAsWin, false));
+    }
+
+    #[test]
+    fn options_win_over_the_settings_for_the_run() {
+        let dir = scratch_dir("pinned");
+        let p = Pairing { key: Key::from_bytes([8; 32]), addrs: vec!["192.0.2.10/45800".into()] };
+        p.save(&dir.join("host.txt")).unwrap();
+        let d = dir.to_str().unwrap();
+        let saved = settings::parse(
+            "bitrate = 40\nfps = 30\ncodec = h264\nkeys = alt\nclipboard = off\nfullscreen = on\n",
+        )
+        .0;
+
+        // No options: the saved settings.
+        let mut a = parse(&["--config-dir", d]).unwrap().unwrap();
+        assert_eq!(a.settings_path, dir.join(settings::FILE_NAME));
+        a.apply(&saved);
+        assert_eq!((a.bitrate_kbps, a.fps, a.codecs, a.key_mode), (40_000, 30, Codec::H264.mask(), keymap::Mode::CmdAsAlt));
+        assert!(a.fullscreen);
+        assert_eq!(format!("{:?}", a.session_options(30).clipboard), "Off(set in the menu)");
+
+        // Every option: the options.
+        let mut a = parse(&[
+            "--config-dir", d, "--bitrate", "5", "--fps", "120", "--codec", "hevc", "--cmd-as-ctrl", "--no-clipboard",
+            "--fullscreen",
+        ])
+        .unwrap()
+        .unwrap();
+        let unsaved = settings::parse("fullscreen = off\nclipboard = on\n").0;
+        a.apply(&saved);
+        a.apply(&unsaved);
+        assert_eq!((a.bitrate_kbps, a.fps, a.codecs, a.key_mode), (5_000, 120, Codec::Hevc.mask(), keymap::Mode::CmdAsCtrl));
+        assert!(a.fullscreen);
+        assert_eq!(format!("{:?}", a.session_options(120).clipboard), "Off(--no-clipboard)");
+        assert_eq!(a.pinned.by(settings::Key::Keys), Some("--cmd-as-ctrl"));
+        assert_eq!(a.pinned.by(settings::Key::TitleStats), None);
+
+        // Reading the options never writes the settings file.
         let names: Vec<String> =
             std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["host.txt"]);
