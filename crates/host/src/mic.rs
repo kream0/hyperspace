@@ -606,9 +606,13 @@ impl Volume {
         self.db.abs() < AT_0_DB
     }
 
-    /// The slider's place, as Sound settings shows it.
-    fn percent(&self) -> i32 {
-        (self.scalar * 100.0).round() as i32
+    /// The slider's place as a percent, to 0.1.
+    fn percent(&self) -> String {
+        let mut p = format!("{:.1}", self.scalar * 100.0);
+        if p.ends_with(".0") {
+            p.truncate(p.len() - 2);
+        }
+        p
     }
 
     fn text(&self) -> String {
@@ -618,6 +622,15 @@ impl Volume {
             format!("{} % ({:+.1} dB)", self.percent(), self.db)
         }
     }
+}
+
+/// What `--mic-setup` sets a volume to: 0 dB, or back to the slider's
+/// place it was found at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum VolumeTo {
+    ZeroDb,
+    Scalar(f32),
 }
 
 /// What a gain of `db` does to the client's microphone, in words.
@@ -653,18 +666,33 @@ pub fn gain_line(play: Volume, rec: Volume) -> Option<String> {
     ))
 }
 
+/// Where side `tab`'s volume of `name` is set by hand.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn levels(tab: &str, name: &str) -> String {
+    format!("Sound settings > {tab} > right-click '{name}' > Properties > Levels")
+}
+
+/// How to show a volume in dB in Levels.
+#[cfg_attr(not(windows), allow(dead_code))]
+const IN_DB: &str = "in Levels, right-click the number to show it in dB";
+
 /// `--mic-setup`'s volume step for the virtual microphone `name`: sets
 /// both its volumes to 0 dB, so the PC hears the client's microphone as
-/// loud as it is sent. `read(i)` reads side `i`'s volume, `set(i)` sets it
-/// to 0 dB (sides in the order of [`VOLUME_SIDES`]). A side already at 0 dB
-/// is not set; when both are, nothing is. Returns the lines to print (the
-/// volumes found, the volumes now, and how to put them back by hand), and
-/// Err when a volume could not be read (then none is set) or set.
+/// loud as it is sent. `read(i)` reads side `i`'s volume, `range(i)` its
+/// range in dB (lowest, highest), `set(i, level)` sets it (sides in the
+/// order of [`VOLUME_SIDES`]). A side already at 0 dB is not set; when both
+/// are, nothing is. Nothing is set either unless every side to set can
+/// reach 0 dB, and when one cannot be set, those already set are put back
+/// as they were found: one side alone at 0 dB could make the sound louder
+/// than both as found. Returns the lines to print (the volumes found, the
+/// volumes now, and how to put them back by hand), and Err when the
+/// volumes could not all be set to 0 dB.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn volumes_to_zero(
     name: &str,
     mut read: impl FnMut(usize) -> Result<Volume, String>,
-    mut set: impl FnMut(usize) -> Result<(), String>,
+    mut range: impl FnMut(usize) -> Result<(f32, f32), String>,
+    mut set: impl FnMut(usize, VolumeTo) -> Result<(), String>,
 ) -> (Vec<String>, Result<(), String>) {
     let mut lines = vec!["Volumes found:".to_string()];
     let mut found = Vec::new();
@@ -685,42 +713,87 @@ pub fn volumes_to_zero(
         lines.push("Both are at 0 dB already: nothing changed.".into());
         return (lines, Ok(()));
     }
+    for (i, ((side, _), was)) in VOLUME_SIDES.iter().zip(&found).enumerate() {
+        if was.at_0_db() {
+            continue;
+        }
+        match range(i) {
+            Ok((min, max)) if (min..=max).contains(&0.0) => {}
+            Ok((min, max)) => {
+                return (
+                    lines,
+                    Err(format!(
+                        "'{name}' cannot be brought to 0 dB: its {side} side's volume only goes from \
+                         {min:+.1} to {max:+.1} dB. No volume was changed"
+                    )),
+                )
+            }
+            Err(e) => {
+                return (
+                    lines,
+                    Err(format!("the {side} side's volume range cannot be read ({e}), so no volume is changed")),
+                )
+            }
+        }
+    }
     lines.push(format!("Together they make the client's microphone {}: each is set to 0 dB.", gain_words(gain)));
     lines.push("Volumes now:".into());
-    let mut undo = Vec::new();
+    let mut set_ones = Vec::new();
     let mut failed = None;
-    for (i, ((side, tab), was)) in VOLUME_SIDES.iter().zip(&found).enumerate() {
+    for (i, ((side, _), was)) in VOLUME_SIDES.iter().zip(&found).enumerate() {
         if was.at_0_db() {
             lines.push(format!("  {side} side: {} (unchanged)", was.text()));
             continue;
         }
-        let by_hand = format!("Sound settings > {tab} > right-click '{name}' > Properties > Levels");
-        if let Err(e) = set(i) {
+        if let Err(e) = set(i, VolumeTo::ZeroDb) {
             lines.push(format!("  {side} side: {} (not changed: {e})", was.text()));
-            failed.get_or_insert(format!(
-                "the {side} side's volume could not be set to 0 dB ({e}); set it by hand: {by_hand} \
-                 (right-click the number to show it in dB)"
-            ));
-            continue;
+            failed = Some(format!("the {side} side's volume could not be set to 0 dB ({e})"));
+            break;
         }
-        undo.push(format!("{by_hand}: {}", was.percent()));
+        set_ones.push(i);
         match read(i) {
             Ok(now) => {
                 lines.push(format!("  {side} side: {}", now.text()));
                 if !now.at_0_db() {
-                    failed.get_or_insert(format!(
-                        "the {side} side's volume is {} after it was set to 0 dB",
-                        now.text()
-                    ));
+                    failed = Some(format!("the {side} side's volume is {} after it was set to 0 dB", now.text()));
+                    break;
                 }
             }
             Err(e) => lines.push(format!("  {side} side: set to 0 dB, but it cannot be read back ({e})")),
         }
     }
-    if !undo.is_empty() {
-        lines.push(format!("To put them back as they were: {}.", undo.join("; ")));
+    let undo = |i: usize| {
+        let ((_, tab), was) = (VOLUME_SIDES[i], found[i]);
+        format!("{}: {}", levels(tab, name), was.text())
+    };
+    let Some(failed) = failed else {
+        let ways: Vec<String> = set_ones.into_iter().map(undo).collect();
+        lines.push(format!("To put them back as they were: {} ({IN_DB}).", ways.join("; ")));
+        return (lines, Ok(()));
+    };
+    // Put back the sides already set, so the two stay as they were found.
+    let mut not_back = Vec::new();
+    for i in set_ones.into_iter().rev() {
+        let (side, _) = VOLUME_SIDES[i];
+        match set(i, VolumeTo::Scalar(found[i].scalar)) {
+            Ok(()) => lines.push(format!("  {side} side: put back to {}, as it was found", found[i].text())),
+            Err(e) => {
+                lines.push(format!("  {side} side: cannot be put back ({e})"));
+                not_back.push(i);
+            }
+        }
     }
-    (lines, failed.map_or(Ok(()), Err))
+    let err = if not_back.is_empty() {
+        let tabs: Vec<&str> = VOLUME_SIDES.iter().map(|(_, tab)| *tab).collect();
+        format!(
+            "{failed}; both volumes are as they were found. To set them to 0 dB by hand: {} ({IN_DB})",
+            levels(&tabs.join(", then "), name)
+        )
+    } else {
+        let ways: Vec<String> = not_back.into_iter().map(undo).collect();
+        format!("{failed}; put back by hand what was set: {} ({IN_DB})", ways.join("; "))
+    };
+    (lines, Err(err))
 }
 
 impl Setting {
@@ -1736,24 +1809,33 @@ mod tests {
         assert!(gain_line(vol(1.0, 0.0), vol(0.7, 1.5)).is_some());
     }
 
-    /// The virtual microphone's two volumes, as a fake: setting one puts it
-    /// at 0 dB, at the slider's place `zero`, unless refused or ignored.
+    /// The virtual microphone's two volumes, as a fake: setting one to 0 dB
+    /// puts its slider at `zero`, unless refused or ignored; setting it back
+    /// puts it at the slider's place given, unless that is refused too.
     struct Volumes {
         now: [Volume; 2],
+        found: [Volume; 2],
         zero: [f32; 2],
+        ranges: [(f32, f32); 2],
         unreadable: Option<usize>,
+        range_unreadable: Option<usize>,
         refused: Option<usize>,
+        refused_back: Option<usize>,
         ignored: Option<usize>,
-        sets: Vec<usize>,
+        sets: Vec<(usize, VolumeTo)>,
     }
 
     impl Volumes {
         fn new(play: Volume, rec: Volume) -> std::cell::RefCell<Volumes> {
             std::cell::RefCell::new(Volumes {
                 now: [play, rec],
-                zero: [1.0, 0.68],
+                found: [play, rec],
+                zero: [1.0, 0.537],
+                ranges: [(-96.0, 0.0), (-96.0, 30.0)],
                 unreadable: None,
+                range_unreadable: None,
                 refused: None,
+                refused_back: None,
                 ignored: None,
                 sets: Vec::new(),
             })
@@ -1773,15 +1855,30 @@ mod tests {
                 Ok(v.now[i])
             },
             |i| {
+                let v = v.borrow();
+                if v.range_unreadable == Some(i) {
+                    return Err("0x88890004".into());
+                }
+                Ok(v.ranges[i])
+            },
+            |i, level| {
                 let mut v = v.borrow_mut();
-                v.sets.push(i);
-                if v.refused == Some(i) {
-                    return Err("Windows refused (it may take an administrator)".into());
+                v.sets.push((i, level));
+                match level {
+                    VolumeTo::ZeroDb if v.refused == Some(i) => Err("Windows refused (it may take an administrator)".into()),
+                    VolumeTo::ZeroDb => {
+                        if v.ignored != Some(i) {
+                            v.now[i] = vol(v.zero[i], 0.0);
+                        }
+                        Ok(())
+                    }
+                    VolumeTo::Scalar(_) if v.refused_back == Some(i) => Err("0x8007001f".into()),
+                    VolumeTo::Scalar(s) => {
+                        assert_eq!(s, v.found[i].scalar, "put back elsewhere than found");
+                        v.now[i] = v.found[i];
+                        Ok(())
+                    }
                 }
-                if v.ignored != Some(i) {
-                    v.now[i] = vol(v.zero[i], 0.0);
-                }
-                Ok(())
             },
         )
     }
@@ -1800,13 +1897,15 @@ mod tests {
                 "Together they make the client's microphone 6.4 dB louder than it is sent: each is set to 0 dB.",
                 "Volumes now:",
                 "  playback side: 100 % (0 dB)",
-                "  recording side: 68 % (0 dB)",
+                "  recording side: 53.7 % (0 dB)",
                 "To put them back as they were: \
-                 Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21; \
-                 Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: 100.",
+                 Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: \
+                 21 % (-23.6 dB); \
+                 Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: \
+                 100 % (+30.0 dB) (in Levels, right-click the number to show it in dB).",
             ]
         );
-        assert_eq!(v.borrow().sets, [0, 1]);
+        assert_eq!(v.borrow().sets, [(0, VolumeTo::ZeroDb), (1, VolumeTo::ZeroDb)]);
     }
 
     #[test]
@@ -1825,59 +1924,131 @@ mod tests {
         );
         assert!(v.borrow().sets.is_empty());
 
-        // One at 0 dB: only the other is set, and only it is in the way back.
+        // One at 0 dB: only the other is set, and only it is in the way
+        // back; the range of the one at 0 dB is not needed.
         let v = Volumes::new(vol(1.0, 0.0), vol(1.0, 30.0));
+        v.borrow_mut().range_unreadable = Some(0);
         let (lines, done) = to_zero(&v);
         assert_eq!(done, Ok(()));
-        assert_eq!(v.borrow().sets, [1]);
+        assert_eq!(v.borrow().sets, [(1, VolumeTo::ZeroDb)]);
         assert_eq!(lines[5], "  playback side: 100 % (0 dB) (unchanged)");
-        assert_eq!(lines[6], "  recording side: 68 % (0 dB)");
+        assert_eq!(lines[6], "  recording side: 53.7 % (0 dB)");
         assert_eq!(
             lines[7],
             "To put them back as they were: \
-             Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: 100."
+             Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: \
+             100 % (+30.0 dB) (in Levels, right-click the number to show it in dB)."
         );
     }
 
     #[test]
-    fn mic_setup_says_which_volume_could_not_be_read_or_set() {
-        // Unreadable: nothing is set.
+    fn mic_setup_changes_no_volume_when_one_cannot_reach_0_db() {
+        // 0 dB out of a side's range: said plainly, and nothing set.
         let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        v.borrow_mut().ranges[1] = (6.0, 30.0);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(
+            done,
+            Err("'Steam Streaming Microphone' cannot be brought to 0 dB: its recording side's volume only goes \
+                 from +6.0 to +30.0 dB. No volume was changed"
+                .into())
+        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(v.borrow().sets.is_empty());
+
+        // A range that cannot be read: nothing set either.
+        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        v.borrow_mut().range_unreadable = Some(1);
+        let (_, done) = to_zero(&v);
+        assert_eq!(
+            done,
+            Err("the recording side's volume range cannot be read (0x88890004), so no volume is changed".into())
+        );
+        assert!(v.borrow().sets.is_empty());
+    }
+
+    #[test]
+    fn mic_setup_says_which_volume_could_not_be_read_or_set() {
+        let found = [vol(0.21, -23.62), vol(1.0, 30.0)];
+        let both_by_hand = "both volumes are as they were found. To set them to 0 dB by hand: \
+             Sound settings > Playback, then Recording > right-click 'Steam Streaming Microphone' > Properties > \
+             Levels (in Levels, right-click the number to show it in dB)";
+
+        // Unreadable: nothing is set.
+        let v = Volumes::new(found[0], found[1]);
         v.borrow_mut().unreadable = Some(1);
         let (lines, done) = to_zero(&v);
         assert_eq!(done, Err("the recording side's volume cannot be read, so no volume is changed".into()));
         assert_eq!(lines.last().map(String::as_str), Some("  recording side: cannot be read (0x88890004)"));
         assert!(v.borrow().sets.is_empty());
 
-        // Refused on one side: the other is still set, and its old value given.
-        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        // Refused on the second side: the first, already at 0 dB, is put
+        // back, since 0 dB on one side alone (here +30 dB in all) is louder
+        // than both as found.
+        let v = Volumes::new(found[0], found[1]);
         v.borrow_mut().refused = Some(1);
         let (lines, done) = to_zero(&v);
         assert_eq!(
             done,
-            Err("the recording side's volume could not be set to 0 dB (Windows refused (it may take an administrator)); \
-                 set it by hand: Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > \
-                 Levels (right-click the number to show it in dB)"
-                .into())
+            Err(format!(
+                "the recording side's volume could not be set to 0 dB \
+                 (Windows refused (it may take an administrator)); {both_by_hand}"
+            ))
         );
-        assert_eq!(v.borrow().sets, [0, 1]);
+        assert_eq!(v.borrow().sets, [(0, VolumeTo::ZeroDb), (1, VolumeTo::ZeroDb), (0, VolumeTo::Scalar(0.21))]);
+        assert_eq!(v.borrow().now, found);
         assert_eq!(
-            lines[6],
-            "  recording side: 100 % (+30.0 dB) (not changed: Windows refused (it may take an administrator))"
-        );
-        assert_eq!(
-            lines[7],
-            "To put them back as they were: \
-             Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21."
+            lines[5..],
+            [
+                "  playback side: 100 % (0 dB)",
+                "  recording side: 100 % (+30.0 dB) (not changed: Windows refused (it may take an administrator))",
+                "  playback side: put back to 21 % (-23.6 dB), as it was found",
+            ]
         );
 
-        // Set, but it did not move: said, with the way back all the same.
-        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        // Refused on the first side: the second is not tried.
+        let v = Volumes::new(found[0], found[1]);
+        v.borrow_mut().refused = Some(0);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(
+            done,
+            Err(format!(
+                "the playback side's volume could not be set to 0 dB \
+                 (Windows refused (it may take an administrator)); {both_by_hand}"
+            ))
+        );
+        assert_eq!(v.borrow().sets, [(0, VolumeTo::ZeroDb)]);
+        assert_eq!(v.borrow().now, found);
+        assert_eq!(lines.len(), 6, "{lines:?}");
+
+        // Refused, and the side already set cannot be put back: its old
+        // value is given, to put back by hand.
+        let v = Volumes::new(found[0], found[1]);
+        v.borrow_mut().refused = Some(1);
+        v.borrow_mut().refused_back = Some(0);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(
+            done,
+            Err("the recording side's volume could not be set to 0 dB \
+                 (Windows refused (it may take an administrator)); put back by hand what was set: \
+                 Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: \
+                 21 % (-23.6 dB) (in Levels, right-click the number to show it in dB)"
+                .into())
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("  playback side: cannot be put back (0x8007001f)"));
+
+        // Set, but it did not move: said, it is put back, and the second
+        // side is not tried.
+        let v = Volumes::new(found[0], found[1]);
         v.borrow_mut().ignored = Some(0);
         let (lines, done) = to_zero(&v);
-        assert_eq!(done, Err("the playback side's volume is 21 % (-23.6 dB) after it was set to 0 dB".into()));
+        assert_eq!(
+            done,
+            Err(format!("the playback side's volume is 21 % (-23.6 dB) after it was set to 0 dB; {both_by_hand}"))
+        );
+        assert_eq!(v.borrow().sets, [(0, VolumeTo::ZeroDb), (0, VolumeTo::Scalar(0.21))]);
         assert_eq!(lines[5], "  playback side: 21 % (-23.6 dB)");
-        assert!(lines[7].contains("Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21"));
+        assert_eq!(lines[6], "  playback side: put back to 21 % (-23.6 dB), as it was found");
     }
 
     fn temp_dir(test: &str) -> PathBuf {

@@ -13,8 +13,8 @@
 //! microphone switched on, then off) ends with a packet flagged
 //! [`LAST`]; the next burst goes on from the position the last
 //! one reached. LAST is sent only when the user switches the microphone
-//! off, or as the session ends: never at a pause in speech, which is sent
-//! as the silence it is.
+//! off, as the session ends, or after a failed capture restart: never at a
+//! pause in speech, which is sent as the silence it is.
 //!
 //! [`feature::MIC`]: crate::wire::feature::MIC
 //! [`LAST`]: crate::wire::mic_flag::LAST
