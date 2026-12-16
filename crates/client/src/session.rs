@@ -224,7 +224,52 @@ pub fn hello_of(opts: &Options) -> Hello {
 /// starts at once and joins the race after the direct addresses' head start
 /// (at once if there is no direct address, or if the relay carried the last
 /// session); if the host answers directly, the link closes.
-pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, String> {
+pub fn connect(opts: &Options, relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, String> {
+    try_connect(opts, relay, stop).map_err(Failed::text)
+}
+
+/// Why a connect failed.
+#[derive(Debug, PartialEq, Eq)]
+enum Failed {
+    /// The host could not start a stream for this hello (a host held to one
+    /// codec answers so when the hello offers only the other).
+    Refused(String),
+    /// Anything else: no answer, a network error, another goodbye.
+    Other(String),
+}
+
+impl Failed {
+    fn text(self) -> String {
+        match self {
+            Failed::Refused(s) | Failed::Other(s) => s,
+        }
+    }
+}
+
+impl From<String> for Failed {
+    fn from(s: String) -> Failed {
+        Failed::Other(s)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(s: &str) -> Failed {
+        Failed::Other(s.into())
+    }
+}
+
+/// The host's goodbye while it sets up the stream, as a connect error.
+fn refusal(reason: u8) -> Failed {
+    let text = format!("host refused the connection: {}", bye::describe(reason));
+    if reason == bye::INIT_FAILED {
+        Failed::Refused(text)
+    } else {
+        Failed::Other(text)
+    }
+}
+
+/// [`connect`], telling the host's refusal of this hello apart.
+fn try_connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, Failed> {
     let hello = wire::hello(&hello_of(opts));
     let mut init = Initiator::new(&opts.key, &hello);
     let mut socks: Vec<(UdpSocket, SocketAddr)> = Vec::new();
@@ -246,7 +291,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
     let mut relay_sock: Option<(UdpSocket, SocketAddr)> = relay.as_deref_mut().and_then(Relay::start);
     let relay_line = |relay: Option<&Relay>| relay.map(|r| format!("\n  relay {}: {}", r.url(), r.diagnose())).unwrap_or_default();
     if socks.is_empty() && !opts.lookup && relay_sock.is_none() {
-        return Err(format!("no usable address for the host{}", relay_line(relay.as_deref())));
+        return Err(format!("no usable address for the host{}", relay_line(relay.as_deref())).into());
     }
     let mut relay_joined = relay_sock.is_some() && (socks.is_empty() || relay.as_deref().is_some_and(Relay::won_last));
     let relay_url = relay.as_deref().map(|r| r.url().to_string()).unwrap_or_default();
@@ -307,7 +352,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
             if cfg!(target_os = "macos") {
                 msg += "\nOn macOS, System Settings > Privacy & Security > Local Network must allow the terminal you launched this from.";
             }
-            return Err(msg);
+            return Err(msg.into());
         }
         if last_send.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
             last_send = Some(Instant::now());
@@ -434,9 +479,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
                 }
                 return Ok(Connection { link: Arc::new(link), welcome: w, peer, learned, relayed, hosts_seen });
             }
-            Some(Packet::Bye(reason)) => {
-                return Err(format!("host refused the connection: {}", bye::describe(reason)));
-            }
+            Some(Packet::Bye(reason)) => return Err(refusal(reason)),
             _ => {}
         }
     }
@@ -652,6 +695,15 @@ pub trait Handler {
     fn control(&mut self) -> Option<Control> {
         None
     }
+    /// A change needs a new session: the reconnect starts now.
+    fn retuning(&mut self) {}
+    /// The next `n` changes taken from `control`, in the order taken, are in
+    /// use: live in this session, or carried by a new session that is up.
+    fn changes_applied(&mut self, _n: usize) {}
+    /// The next `n` changes taken from `control` did not take: the host
+    /// refused the session that carried them, and the next connect goes back
+    /// to the settings from before them.
+    fn changes_refused(&mut self, _n: usize) {}
 }
 
 /// A setting changed while a session runs (from the menu of the macOS window).
@@ -704,6 +756,107 @@ pub fn bitrate_plan(asked: u32, w: &Welcome, want: u32) -> BitratePlan {
     } else {
         BitratePlan::Reconnect
     }
+}
+
+/// The window's changes during one session.
+#[derive(Default)]
+struct Changes {
+    /// In use already: bitrates this session took live (or a host that keeps
+    /// its own took no notice of).
+    live: Vec<Control>,
+    /// For the next hello: the first change this session cannot carry, and
+    /// every change after it.
+    retune: Vec<Control>,
+}
+
+/// Takes the window's waiting changes into `changes`. Until one needs a new
+/// session, a bitrate goes to the host now: the last one's `(start, max)` is
+/// returned to send. `asked` is what this session's hello asked for.
+fn take_changes(handler: &mut dyn Handler, asked: u32, w: &Welcome, changes: &mut Changes) -> Option<(u32, u32)> {
+    let (mut send, mut live) = (None, 0);
+    while let Some(c) = handler.control() {
+        let plan = match &c {
+            _ if !changes.retune.is_empty() => BitratePlan::Reconnect,
+            Control::Bitrate(k) => bitrate_plan(asked, w, *k),
+            _ => BitratePlan::Reconnect,
+        };
+        match plan {
+            BitratePlan::Live { start, max } => {
+                log!("bitrate set in the menu: asking the host for {:.1} Mbit/s", start as f64 / 1000.0);
+                send = Some((start, max));
+            }
+            BitratePlan::Fixed => log!("bitrate set in the menu: this host keeps its own"),
+            BitratePlan::Reconnect => {
+                changes.retune.push(c);
+                continue;
+            }
+        }
+        changes.live.push(c);
+        live += 1;
+    }
+    if live > 0 {
+        handler.changes_applied(live);
+    }
+    send
+}
+
+/// A session ended: what it took live holds from now on. Returns the options
+/// to go back to if the host refuses the rest, which go into `opts` for the
+/// next hello, and how many changes that is.
+fn settle(changes: &mut Changes, opts: &mut Options) -> (Options, usize) {
+    for c in changes.live.drain(..) {
+        c.apply(opts);
+    }
+    let before = opts.clone();
+    let pending = changes.retune.len();
+    for c in changes.retune.drain(..) {
+        c.apply(opts);
+    }
+    (before, pending)
+}
+
+/// Takes the window's waiting changes into `opts` before a connect, so its
+/// hello carries them all; returns how many.
+fn take_controls(handler: &mut dyn Handler, opts: &mut Options) -> usize {
+    let mut n = 0;
+    while let Some(c) = handler.control() {
+        c.apply(opts);
+        n += 1;
+    }
+    n
+}
+
+/// What follows a failed connect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Try the same options again.
+    Retry,
+    /// Go back to the options from before the window's changes.
+    FallBack,
+    /// The session is over.
+    GiveUp,
+}
+
+/// `refused`: the host turned this hello down. `changed`: the options carry
+/// changes no session ran with yet. `attempts`: the failures so far.
+fn after_failure(refused: bool, changed: bool, attempts: u32) -> Next {
+    if changed && (refused || attempts >= RETRY_ATTEMPTS) {
+        Next::FallBack
+    } else if attempts >= RETRY_ATTEMPTS {
+        Next::GiveUp
+    } else {
+        Next::Retry
+    }
+}
+
+/// The window's changes are going back: tells it about the `taken` ones, and
+/// any still waiting (made while they were on their way), which go back too.
+fn refuse_changes(handler: &mut dyn Handler, taken: usize) {
+    let mut n = taken;
+    while handler.control().is_some() {
+        n += 1;
+    }
+    handler.changes_refused(n);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -862,7 +1015,7 @@ fn rate_interval_line(t_us: u64, iv: &IntervalSample) -> String {
 /// goodbye (testing only). `clipboard` is shared when the host shares its
 /// own; the session's totals are logged at the end.
 /// `opts` are the options this session connected with; the window's changes
-/// during it go to `changes`, for the next connect.
+/// during it go to `changes` (see [`take_changes`]).
 #[allow(clippy::too_many_arguments)]
 fn receive_loop(
     conn: &Connection,
@@ -874,7 +1027,7 @@ fn receive_loop(
     cut_after: Option<Duration>,
     mut relay: Option<&mut Relay>,
     input_blocked: &mut bool,
-    changes: &mut Vec<Control>,
+    changes: &mut Changes,
 ) -> Exit {
     let (clipboard, paste_wanted) = (&opts.clipboard, opts.test_paste);
     let cut_at = cut_after.map(|d| Instant::now() + d);
@@ -1041,23 +1194,11 @@ fn receive_loop(
         }
 
         handler.idle();
-        let mut retune = false;
-        while let Some(c) = handler.control() {
-            match c {
-                Control::Bitrate(k) => match bitrate_plan(opts.bitrate_kbps, &conn.welcome, k) {
-                    BitratePlan::Live { start, max } => {
-                        log!("bitrate set in the menu: asking the host for {:.1} Mbit/s", start as f64 / 1000.0);
-                        rate = RateControl::new(start, max);
-                        link.send(&wire::set_bitrate(start));
-                    }
-                    BitratePlan::Reconnect => retune = true,
-                    BitratePlan::Fixed => log!("bitrate set in the menu: this host keeps its own"),
-                },
-                _ => retune = true,
-            }
-            changes.push(c);
+        if let Some((start, max)) = take_changes(handler, opts.bitrate_kbps, &conn.welcome, changes) {
+            rate = RateControl::new(start, max);
+            link.send(&wire::set_bitrate(start));
         }
-        if retune {
+        if !changes.retune.is_empty() {
             break Exit::Retune;
         }
 
@@ -1235,7 +1376,10 @@ fn retune_goodbye(conn: &Connection) -> Exit {
 /// each new connection; the handler hears about it through `new_session`.
 /// A setting the handler changes (see [`Handler::control`]) holds for every
 /// later connect; one the hello carries is followed by a connect at once,
-/// relay or not.
+/// relay or not. Changes made meanwhile join that connect's hello. If the
+/// host refuses it, or no connect with the changes succeeds, the next one
+/// goes back to the settings from before them; the handler hears which
+/// changes took and which did not.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sessions(
     opts: &Options,
@@ -1252,7 +1396,7 @@ pub fn run_sessions(
     let mut cut = opts.cut_first_session;
     // What the handler last heard in this session, about refused input.
     let mut input_blocked = false;
-    let mut changes = Vec::new();
+    let mut changes = Changes::default();
     loop {
         let began = Instant::now();
         let exit = receive_loop(
@@ -1267,9 +1411,7 @@ pub fn run_sessions(
             &mut input_blocked,
             &mut changes,
         );
-        for c in changes.drain(..) {
-            c.apply(&mut opts);
-        }
+        let (before, mut pending) = settle(&mut changes, &mut opts);
         input_flag_session_ended(handler, &mut input_blocked);
         let retune = exit == Exit::Retune;
         if retune {
@@ -1277,6 +1419,7 @@ pub fn run_sessions(
                 return retune_goodbye(&conn);
             }
             wait = RETRY_FIRST;
+            handler.retuning();
             log!("{}: connecting again", exit.describe());
         } else if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
             if exit == Exit::Local && conn.relayed {
@@ -1294,6 +1437,9 @@ pub fn run_sessions(
         let mut attempts = 0;
         // A retune's first connect does not wait.
         let mut at_once = retune;
+        // Back on the settings from before the changes: no more until a
+        // session is up with them.
+        let mut fallen_back = false;
         let next = loop {
             if !std::mem::take(&mut at_once) {
                 if !wait_unless_stopped(jittered(wait), stop) {
@@ -1301,16 +1447,28 @@ pub fn run_sessions(
                 }
                 wait = (wait * 2).min(RETRY_MAX);
             }
-            match connect(&opts, relay.as_deref_mut(), stop) {
+            if !fallen_back {
+                // Made while this connect was on its way: one hello for all.
+                pending += take_controls(handler, &mut opts);
+            }
+            let e = match try_connect(&opts, relay.as_deref_mut(), stop) {
                 Ok(c) => break Ok(c),
                 Err(_) if stop.load(Ordering::Relaxed) => break Err(Exit::Local),
-                Err(e) => {
-                    attempts += 1;
-                    if attempts >= RETRY_ATTEMPTS {
-                        break Err(Exit::Error(e));
-                    }
-                    log!("{e}");
+                Err(e) => e,
+            };
+            attempts += 1;
+            match after_failure(matches!(e, Failed::Refused(_)), pending > 0, attempts) {
+                Next::Retry => {
+                    log!("{}", e.text());
                     log!("connecting again");
+                }
+                Next::GiveUp => break Err(Exit::Error(e.text())),
+                Next::FallBack => {
+                    log!("{}", e.text());
+                    log!("connecting again with the settings from before the change");
+                    refuse_changes(handler, std::mem::take(&mut pending));
+                    opts = before.clone();
+                    (fallen_back, attempts, at_once, wait) = (true, 0, true, RETRY_FIRST);
                 }
             }
         };
@@ -1323,6 +1481,9 @@ pub fn run_sessions(
                 return exit;
             }
         };
+        if pending > 0 {
+            handler.changes_applied(pending);
+        }
         on_connect(&conn);
         input.set_link(conn.link.clone());
         handler.new_session(&conn.welcome, conn.relayed);
@@ -1441,9 +1602,8 @@ mod tests {
         assert_eq!(bitrate_plan(0, &welcome(8_000, 0), 0), Fixed);
     }
 
-    #[test]
-    fn a_change_holds_for_later_connects() {
-        let mut opts = Options {
+    fn options() -> Options {
+        Options {
             key: Key::from_bytes([7; 32]),
             candidates: vec![],
             lookup: false,
@@ -1456,7 +1616,142 @@ mod tests {
             clipboard: Setting::Unavailable,
             test_paste: false,
             mic: false,
-        };
+        }
+    }
+
+    /// The window's side: changes waiting to be taken, and what it heard.
+    #[derive(Default)]
+    struct Window {
+        waiting: std::collections::VecDeque<Control>,
+        applied: Vec<usize>,
+        refused: Vec<usize>,
+    }
+
+    impl Window {
+        fn with(changes: impl IntoIterator<Item = Control>) -> Window {
+            Window { waiting: changes.into_iter().collect(), ..Window::default() }
+        }
+    }
+
+    impl Handler for Window {
+        fn video_frame(&mut self, _: &Frame) -> bool {
+            true
+        }
+        fn cursor_shape(&mut self, _: CursorShape) {}
+        fn cursor_visible(&mut self, _: bool) {}
+        fn input_blocked(&mut self, _: bool) {}
+        fn input_blocked_reset(&mut self) {}
+        fn stats(&mut self, _: &Stats) {}
+        fn control(&mut self) -> Option<Control> {
+            self.waiting.pop_front()
+        }
+        fn changes_applied(&mut self, n: usize) {
+            self.applied.push(n);
+        }
+        fn changes_refused(&mut self, n: usize) {
+            self.refused.push(n);
+        }
+    }
+
+    fn names(changes: &[Control]) -> Vec<String> {
+        changes.iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    #[test]
+    fn bitrates_go_live_until_a_change_needs_a_new_session() {
+        use Control::*;
+        let w = welcome(10_000, 40_000);
+        let mut h = Window::with([Bitrate(20_000), Bitrate(30_000), Fps(30), Bitrate(5_000)]);
+        let mut changes = Changes::default();
+        // The last live one goes to the host; the bitrate after the frame
+        // rate waits with it for the new hello, in order.
+        assert_eq!(take_changes(&mut h, 0, &w, &mut changes), Some((30_000, 30_000)));
+        assert_eq!(names(&changes.live), names(&[Bitrate(20_000), Bitrate(30_000)]));
+        assert_eq!(names(&changes.retune), names(&[Fps(30), Bitrate(5_000)]));
+        assert_eq!(h.applied, [2]);
+        // Taken before the session ends: it waits too.
+        h.waiting.push_back(Bitrate(10_000));
+        assert_eq!(take_changes(&mut h, 0, &w, &mut changes), None);
+        assert_eq!(changes.retune.len(), 3);
+        assert_eq!(h.applied, [2]);
+        // Nothing waiting: nothing to hear.
+        let mut changes = Changes::default();
+        assert_eq!(take_changes(&mut h, 0, &w, &mut changes), None);
+        assert_eq!(h.applied, [2]);
+    }
+
+    #[test]
+    fn a_host_that_keeps_its_bitrate_takes_the_change_as_in_use() {
+        let mut h = Window::with([Control::Bitrate(20_000)]);
+        let mut changes = Changes::default();
+        assert_eq!(take_changes(&mut h, 0, &welcome(8_000, 0), &mut changes), None);
+        assert_eq!((changes.live.len(), changes.retune.len()), (1, 0));
+        assert_eq!(h.applied, [1]);
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_to_what_the_session_had() {
+        use Control::*;
+        let mut opts = options();
+        let mut changes = Changes { live: vec![Bitrate(20_000)], retune: vec![Codecs(1), Fps(30)] };
+        let (before, pending) = settle(&mut changes, &mut opts);
+        // The live bitrate holds either way; the rest only if the host takes it.
+        assert_eq!((before.bitrate_kbps, before.codecs, before.fps), (20_000, 3, 0));
+        assert_eq!((opts.bitrate_kbps, opts.codecs, opts.fps), (20_000, 1, 30));
+        assert_eq!(pending, 2);
+        assert!(changes.live.is_empty() && changes.retune.is_empty());
+    }
+
+    #[test]
+    fn changes_made_during_a_connect_join_its_hello() {
+        use Control::*;
+        let mut opts = options();
+        let mut h = Window::with([Codecs(2), Fps(30)]);
+        assert_eq!(take_controls(&mut h, &mut opts), 2);
+        assert_eq!((opts.codecs, opts.fps), (2, 30));
+        assert!(h.waiting.is_empty());
+        assert_eq!(take_controls(&mut h, &mut opts), 0);
+    }
+
+    #[test]
+    fn a_failed_connect_with_changes_goes_back_to_the_old_settings() {
+        use Next::*;
+        // The host turned the new hello down: back at once.
+        assert_eq!(after_failure(true, true, 1), FallBack);
+        // No answer with the changes, attempt after attempt: back too.
+        assert_eq!(after_failure(false, true, 1), Retry);
+        assert_eq!(after_failure(false, true, RETRY_ATTEMPTS - 1), Retry);
+        assert_eq!(after_failure(false, true, RETRY_ATTEMPTS), FallBack);
+        // Nothing changed (or already back): as before the menu.
+        assert_eq!(after_failure(true, false, 1), Retry);
+        assert_eq!(after_failure(false, false, RETRY_ATTEMPTS - 1), Retry);
+        assert_eq!(after_failure(true, false, RETRY_ATTEMPTS), GiveUp);
+        assert_eq!(after_failure(false, false, RETRY_ATTEMPTS), GiveUp);
+    }
+
+    #[test]
+    fn changes_still_waiting_go_back_with_the_refused_ones() {
+        let mut h = Window::with([Control::Fps(30)]);
+        refuse_changes(&mut h, 2);
+        assert_eq!(h.refused, [3]);
+        assert!(h.waiting.is_empty());
+    }
+
+    #[test]
+    fn only_a_host_that_cannot_start_the_stream_refuses_the_change() {
+        assert_eq!(
+            refusal(bye::INIT_FAILED),
+            Failed::Refused(format!("host refused the connection: {}", bye::describe(bye::INIT_FAILED)))
+        );
+        for reason in [bye::QUIT, bye::REPLACED, bye::VERSION_MISMATCH] {
+            assert!(matches!(refusal(reason), Failed::Other(_)), "{reason}");
+        }
+        assert_eq!(Failed::from("stopped").text(), "stopped");
+    }
+
+    #[test]
+    fn a_change_holds_for_later_connects() {
+        let mut opts = options();
         let changes = [
             Control::Bitrate(20_000),
             Control::Fps(30),
