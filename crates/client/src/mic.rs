@@ -8,7 +8,7 @@
 //! menu. Nothing here keeps, writes or logs the sound itself.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,18 @@ pub enum Msg {
     /// The switch went off, or the session is ending: what is queued goes,
     /// then the burst's LAST packet.
     Off,
+}
+
+/// Messages the way to the sender holds: 64 buffers, 6 s of the tap's
+/// usual 100 ms. The sender takes them all every 10 ms; a full way means it
+/// is stuck.
+const QUEUE: usize = 64;
+
+/// The way from the capture to the sender. The tap drops a buffer it finds
+/// no room for (`try_send`) rather than wait on an audio thread; the window's
+/// few messages wait for room, a tick of the sender at most.
+pub fn channel() -> (SyncSender<Msg>, Receiver<Msg>) {
+    sync_channel(QUEUE)
 }
 
 /// Whether the host took the microphone in this session.
@@ -1020,6 +1032,18 @@ mod tests {
         run_for(&mut s, &mut t, 50, None, &mut out);
         assert!(out.is_empty());
         assert!(!s.busy());
+    }
+
+    #[test]
+    fn a_full_way_to_the_sender_drops_the_buffer_without_waiting() {
+        let (tx, rx) = channel();
+        let chunk = || Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] };
+        for _ in 0..QUEUE {
+            assert!(tx.try_send(chunk()).is_ok());
+        }
+        assert!(matches!(tx.try_send(chunk()), Err(std::sync::mpsc::TrySendError::Full(_))));
+        drop(rx.recv());
+        assert!(tx.try_send(chunk()).is_ok());
     }
 
     #[test]

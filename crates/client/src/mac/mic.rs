@@ -8,7 +8,7 @@
 //! (see `crate::mic`), never to a file or the log.
 
 use std::ptr::NonNull;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Mutex;
 
 use super::UserEvent;
@@ -96,7 +96,7 @@ type TapBlock = RcBlock<dyn Fn(NonNull<AVAudioPCMBuffer>, NonNull<AVAudioTime>)>
 /// # Safety
 ///
 /// `buf` is the buffer the tap was handed, valid for the call.
-unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, mix: &Mutex<Downmix>, to: &Sender<Msg>) {
+unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, mix: &Mutex<Downmix>, to: &SyncSender<Msg>) {
     let (frames, stride, data) = (buf.frameLength() as usize, buf.stride(), buf.floatChannelData());
     if frames == 0 || stride == 0 || data.is_null() {
         return;
@@ -113,7 +113,8 @@ unsafe fn take(buf: &AVAudioPCMBuffer, id: u64, mix: &Mutex<Downmix>, to: &Sende
     let mut mono = Vec::with_capacity(frames);
     let Ok(mut mix) = mix.lock() else { return };
     mix.mix(&slices, stride, frames, rate, &mut mono);
-    let _ = to.send(Msg::Chunk { capture: id, rate, samples: mono });
+    // Dropped when the sender is behind: never a wait on this thread.
+    let _ = to.try_send(Msg::Chunk { capture: id, rate, samples: mono });
 }
 
 /// The default input, captured while this lives: its buffers go to the
@@ -124,21 +125,21 @@ pub struct Capture {
     _tap: TapBlock,
     /// Told of the engine's input changes until removed.
     observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    tx: Sender<Msg>,
+    tx: SyncSender<Msg>,
     id: u64,
 }
 
 impl Capture {
     /// Starts capture `id`. When the Mac's input changes, AVAudioEngine stops
     /// it and `UserEvent::MicChanged(id)` comes through `proxy`.
-    pub fn start(tx: Sender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
+    pub fn start(tx: SyncSender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
         if !has_input() {
             return Err("this Mac has no microphone".into());
         }
         autoreleasepool(|_| unsafe { Capture::open(tx, id, proxy) })
     }
 
-    unsafe fn open(tx: Sender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
+    unsafe fn open(tx: SyncSender<Msg>, id: u64, proxy: EventLoopProxy<UserEvent>) -> Result<Capture, String> {
         let engine = AVAudioEngine::new();
         let input = engine.inputNode();
         let format = input.outputFormatForBus(0);

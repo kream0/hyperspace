@@ -295,7 +295,7 @@ struct Running {
     /// Where the microphone's sender finds the session.
     mic_sessions: Arc<crate::mic::Sessions>,
     /// To the microphone's sender thread, started with the first capture.
-    mic_tx: Option<mpsc::Sender<crate::mic::Msg>>,
+    mic_tx: Option<mpsc::SyncSender<crate::mic::Msg>>,
     /// The microphone, while it is captured.
     mic_capture: Option<mic::Capture>,
     /// The last capture's number.
@@ -704,9 +704,9 @@ impl Running {
     }
 
     /// The microphone's sender thread, started the first time it is needed.
-    fn mic_sender(&mut self) -> Option<mpsc::Sender<crate::mic::Msg>> {
+    fn mic_sender(&mut self) -> Option<mpsc::SyncSender<crate::mic::Msg>> {
         if self.mic_tx.is_none() {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = crate::mic::channel();
             let (sessions, proxy) = (self.mic_sessions.clone(), self.proxy.clone());
             // Not joined: it ends with the window, or with the process.
             let spawned = std::thread::Builder::new().name("mic-send".into()).spawn(move || {
