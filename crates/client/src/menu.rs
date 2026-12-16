@@ -5,8 +5,8 @@
 //!
 //! Escape twice in quick succession shows a faint "Menu" pill; the pointer
 //! over it makes it opaque, a click opens the settings. While the pointer is
-//! over the menu, the mouse and keyboard stay off the PC. A click or a key
-//! elsewhere hides it, and control goes on.
+//! over the menu, the mouse and keyboard stay off the PC. A click elsewhere,
+//! or a key while the pointer is elsewhere, hides it, and control goes on.
 //!
 //! The microphone row is the one setting never saved: it is off at every
 //! start, and only the app switches it on (see `crate::mic`).
@@ -232,7 +232,7 @@ impl Row {
             Row::Fullscreen => "Also Ctrl+Option+Cmd+F.",
             Row::TitleStats => "Frame rate, bitrate and latency in the title bar. Also Ctrl+Option+Cmd+S.",
             Row::Shortcut => "What opens this menu. Ctrl+Option+Cmd+M always does.",
-            Row::Disconnect => "End the session and close the window. Also Ctrl+Option+Cmd+Q.",
+            Row::Disconnect => "Click to end the session and close the window. Also Ctrl+Option+Cmd+Q.",
         }
     }
 
@@ -516,7 +516,7 @@ impl Menu {
     fn open(&mut self) {
         self.shown = Shown::Open;
         self.tap.other();
-        self.selected.get_or_insert(0);
+        self.selected = None;
         self.actions.push(Action::Release);
         self.rehover();
     }
@@ -534,6 +534,7 @@ impl Menu {
         }
         self.shown = Shown::Hidden;
         self.hover = false;
+        self.selected = None;
     }
 
     fn box_rect(&self) -> Option<Rect> {
@@ -549,13 +550,19 @@ impl Menu {
     }
 
     /// Whether the pointer is over the menu, now that something moved.
-    /// When the menu takes the mouse, the PC lets go of what was held.
+    /// When the menu takes the mouse, the PC lets go of what was held. The
+    /// row under the pointer is the selected one; off the panel, none is.
     fn rehover(&mut self) {
         let held = self.holds_pointer();
         self.hover = matches!((self.pointer, self.box_rect()), (Some(p), Some(r)) if r.contains(p));
         self.touched |= self.hover;
         if self.holds_pointer() && !held {
             self.actions.push(Action::Release);
+        }
+        if !self.hover {
+            self.selected = None;
+        } else if let (Shown::Open, Some(Target::Row(i, _))) = (self.shown, self.pointer.map(|p| self.target(p))) {
+            self.selected = Some(i);
         }
     }
 
@@ -591,9 +598,6 @@ impl Menu {
             }
         }
         self.rehover();
-        if let (Shown::Open, Target::Row(i, _)) = (self.shown, self.target(p)) {
-            self.selected = Some(i);
-        }
     }
 
     /// The pointer left the window.
@@ -696,36 +700,38 @@ impl Menu {
                 self.hide();
                 true
             }
+            // The pointer is elsewhere: the key is for the PC.
+            Shown::Open if !self.hover => {
+                self.hide();
+                true
+            }
             Shown::Open => {
                 match k {
                     MenuKey::Up | MenuKey::Down => {
                         let n = ROWS.len();
                         let down = k == MenuKey::Down;
                         self.selected = Some(match self.selected {
-                            None => 0,
+                            None if down => 0,
+                            None => n - 1,
                             Some(i) if down => (i + 1) % n,
                             Some(i) => (i + n - 1) % n,
                         });
                     }
-                    MenuKey::Left | MenuKey::Right if !repeat => {
-                        if let Some(i) = self.selected.filter(|&i| ROWS[i] != Row::Disconnect) {
-                            self.activate(i, k == MenuKey::Right);
-                        }
-                    }
-                    MenuKey::Enter | MenuKey::Space if !repeat => {
-                        if let Some(i) = self.selected {
-                            self.activate(i, true);
-                        }
-                    }
+                    MenuKey::Left | MenuKey::Right if !repeat => self.activate_selected(k == MenuKey::Right),
+                    MenuKey::Enter | MenuKey::Space if !repeat => self.activate_selected(true),
                     MenuKey::Escape if !repeat => self.hide(),
-                    MenuKey::Other if !self.hover => {
-                        self.hide();
-                        return true;
-                    }
                     _ => {}
                 }
                 false
             }
+        }
+    }
+
+    /// A key on the selected row. Disconnect is by a click only: a key
+    /// meant for the PC must never end the session.
+    fn activate_selected(&mut self, forward: bool) {
+        if let Some(i) = self.selected.filter(|&i| ROWS[i] != Row::Disconnect) {
+            self.activate(i, forward);
         }
     }
 
@@ -801,7 +807,8 @@ impl Menu {
     /// The help line under the rows: for the selected row, or how to use the panel.
     fn hint(&self) -> String {
         let Some(row) = self.selected.map(|i| ROWS[i]) else {
-            return "Click a row, or use the arrow keys and Enter. Drag the title to move the menu.".into();
+            return "Click a row, or point at the panel and use the arrow keys and Enter. Drag the title to move the menu."
+                .into();
         };
         if let Some(why) = self.lock(row) {
             return why;
@@ -1055,13 +1062,17 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_drive_the_open_settings_and_any_other_key_closes_them() {
+    fn the_keys_drive_the_settings_while_the_pointer_is_over_them() {
         let t = Instant::now();
         let mut m = menu();
         m.toggle();
         assert_eq!(m.take_actions(), [Action::Release]);
-        assert_eq!(m.selected, Some(0));
-        // Right on the bitrate: the next choice.
+        assert_eq!(m.selected, None, "no row for the keys yet");
+        // The pointer on the title: the keys are the menu's.
+        let r = m.box_rect().unwrap();
+        m.pointer_moved((r.x + 20.0, r.y + 10.0));
+        assert_eq!(m.take_actions(), [Action::Release]);
+        assert!(!m.key_down(MenuKey::Down, false, t));
         assert!(!m.key_down(MenuKey::Down, false, t));
         assert_eq!(ROWS[m.selected.unwrap()], Row::Bitrate);
         assert!(!m.key_down(MenuKey::Right, false, t));
@@ -1071,27 +1082,69 @@ mod tests {
         assert!(!m.key_down(MenuKey::Right, true, t));
         assert!(!m.key_down(MenuKey::Left, false, t));
         assert_eq!(m.prefs().bitrate_kbps, 0);
-        // Up from the top: Disconnect, which Left and Right leave alone.
+        // Up from the top: Disconnect, which no key ends the session with.
         assert!(!m.key_down(MenuKey::Up, false, t));
         assert!(!m.key_down(MenuKey::Up, false, t));
         assert_eq!(m.selected, Some(ROWS.len() - 1));
         m.take_actions();
-        assert!(!m.key_down(MenuKey::Right, false, t));
+        for k in [MenuKey::Right, MenuKey::Left, MenuKey::Enter, MenuKey::Space] {
+            assert!(!m.key_down(k, false, t));
+        }
         assert!(m.take_actions().is_empty());
-        assert!(!m.key_down(MenuKey::Enter, false, t));
-        assert_eq!(m.take_actions(), [Action::Disconnect]);
-        // Modifiers go to the PC and leave the menu open (Ctrl+Option+Cmd+M
-        // closes it); another key closes it and goes on.
-        assert!(m.key_down(MenuKey::Modifier, false, t));
         assert_eq!(m.shown(), Shown::Open);
-        assert!(m.key_down(MenuKey::Other, false, t));
-        assert_eq!(m.shown(), Shown::Hidden);
-        m.toggle();
+        // Any other key, a modifier too, stays here.
+        assert!(!m.key_down(MenuKey::Other, false, t));
+        assert!(!m.key_down(MenuKey::Modifier, false, t));
+        assert_eq!(m.shown(), Shown::Open);
+        // Escape closes them; Ctrl+Option+Cmd+M opens and closes them.
         assert!(!m.key_down(MenuKey::Escape, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
         m.toggle();
         m.toggle();
         assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn with_the_pointer_off_the_settings_a_key_folds_them_and_goes_to_the_pc() {
+        let t = Instant::now();
+        use MenuKey::{Enter, Escape, Left, Other, Right, Space, Up};
+        for k in [Space, Enter, Left, Right, Up, Escape, Other] {
+            for row in [Row::Disconnect, Row::Bitrate, Row::Codec, Row::Microphone] {
+                let mut m = menu();
+                m.toggle();
+                // Out of the panel across a row, into the video.
+                m.pointer_moved(row_point(&m, row, false));
+                assert_eq!(m.selected.map(|i| ROWS[i]), Some(row));
+                m.pointer_moved((10.0, 790.0));
+                assert_eq!(m.selected, None, "off the panel, no row is selected");
+                m.take_actions();
+                assert!(m.key_down(k, false, t), "{k:?} after {row:?}");
+                assert_eq!(m.shown(), Shown::Hidden);
+                assert!(m.take_actions().is_empty(), "{k:?} after {row:?}: nothing changed, no disconnect");
+                assert_eq!((*m.prefs(), m.mic()), (Prefs::default(), false));
+            }
+        }
+        // Modifiers go to the PC and leave the settings open.
+        let mut m = menu();
+        m.toggle();
+        assert!(m.key_down(MenuKey::Modifier, false, t));
+        assert_eq!(m.shown(), Shown::Open);
+        // The pointer left the window from a row: the same.
+        m.pointer_moved(row_point(&m, Row::Disconnect, false));
+        m.pointer_left();
+        assert_eq!(m.selected, None);
+        assert!(m.key_down(MenuKey::Enter, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(m.take_actions().iter().all(|a| *a == Action::Release));
+        // Opened again with the pointer away: no row.
+        m.toggle();
+        assert_eq!(m.selected, None);
+        // Opened under the pointer: the row under it.
+        m.toggle();
+        m.pointer_moved((640.0, 100.0));
+        m.toggle();
+        assert!(m.selected.is_some());
+        assert_eq!(m.pointer.map(|p| m.target(p)), Some(Target::Row(m.selected.unwrap(), false)));
     }
 
     #[test]
