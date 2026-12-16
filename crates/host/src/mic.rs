@@ -42,8 +42,9 @@ pub const TEST_ENV: &str = "HYPERSPACE_TEST_MIC";
 pub const DEFAULT_DEVICE: &str = "Steam Streaming Microphone";
 
 /// A burst with no packet for this long is cut short (its LAST packet was
-/// lost, or the client went away), and the playback closes.
-pub const BURST_TIMEOUT: Duration = Duration::from_secs(1);
+/// lost, or the client went away), and the playback closes. Shorter than
+/// [`RESTORE_AFTER`]: the playback is closed before the default goes back.
+pub const BURST_TIMEOUT: Duration = Duration::from_secs(2);
 /// The playback stays open this long after a burst's end, for the next one.
 pub const CLOSE_AFTER_END: Duration = Duration::from_millis(300);
 /// The recording default goes back this long after the last MIC packet,
@@ -576,6 +577,152 @@ pub fn put_back_leftover_in(
     Some((line, Some(rec)))
 }
 
+/// One side's volume, as Windows applies it to the sound: where its slider
+/// is (0 to 1; Sound settings shows it as a percent) and the gain that
+/// gives, in dB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Volume {
+    pub scalar: f32,
+    pub db: f32,
+}
+
+/// The virtual microphone's two sides, in the order their volumes are read
+/// and set: the side the host plays into, then the side programs record
+/// from; and the tab of Sound settings where each is.
+#[cfg_attr(not(windows), allow(dead_code))]
+const VOLUME_SIDES: [(&str, &str); 2] = [("playback", "Playback"), ("recording", "Recording")];
+/// A volume this close to 0 dB is at 0 dB.
+#[cfg_attr(not(windows), allow(dead_code))]
+const AT_0_DB: f32 = 0.05;
+/// The two volumes together changing the sound by more than this many dB
+/// is said in the log.
+#[cfg_attr(not(windows), allow(dead_code))]
+const GAIN_SAID_OVER: f32 = 1.0;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Volume {
+    fn at_0_db(&self) -> bool {
+        self.db.abs() < AT_0_DB
+    }
+
+    /// The slider's place, as Sound settings shows it.
+    fn percent(&self) -> i32 {
+        (self.scalar * 100.0).round() as i32
+    }
+
+    fn text(&self) -> String {
+        if self.at_0_db() {
+            format!("{} % (0 dB)", self.percent())
+        } else {
+            format!("{} % ({:+.1} dB)", self.percent(), self.db)
+        }
+    }
+}
+
+/// What a gain of `db` does to the client's microphone, in words.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gain_words(db: f32) -> String {
+    if db.abs() < AT_0_DB {
+        "as loud as it is sent".into()
+    } else if db > 0.0 {
+        format!("{db:.1} dB louder than it is sent")
+    } else {
+        format!("{:.1} dB quieter than it is sent", -db)
+    }
+}
+
+/// The line the host logs, once per start, when the virtual microphone's
+/// two volumes (`play`, the side it plays into; `rec`, the side programs
+/// record from) together make the client's microphone louder or quieter on
+/// the PC than it is sent, by more than [`GAIN_SAID_OVER`] dB. The host
+/// never changes them itself: `--mic-setup` does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn gain_line(play: Volume, rec: Volume) -> Option<String> {
+    let gain = play.db + rec.db;
+    if gain.is_nan() || gain.abs() <= GAIN_SAID_OVER {
+        return None;
+    }
+    let clipped = if gain > 0.0 { " (loud sounds come out clipped)" } else { "" };
+    Some(format!(
+        "mic: the virtual microphone's volumes (playback {} %, recording {} %) make the client's microphone {}{clipped}: \
+         run --mic-setup to set them to 0 dB",
+        play.percent(),
+        rec.percent(),
+        gain_words(gain)
+    ))
+}
+
+/// `--mic-setup`'s volume step for the virtual microphone `name`: sets
+/// both its volumes to 0 dB, so the PC hears the client's microphone as
+/// loud as it is sent. `read(i)` reads side `i`'s volume, `set(i)` sets it
+/// to 0 dB (sides in the order of [`VOLUME_SIDES`]). A side already at 0 dB
+/// is not set; when both are, nothing is. Returns the lines to print (the
+/// volumes found, the volumes now, and how to put them back by hand), and
+/// Err when a volume could not be read (then none is set) or set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn volumes_to_zero(
+    name: &str,
+    mut read: impl FnMut(usize) -> Result<Volume, String>,
+    mut set: impl FnMut(usize) -> Result<(), String>,
+) -> (Vec<String>, Result<(), String>) {
+    let mut lines = vec!["Volumes found:".to_string()];
+    let mut found = Vec::new();
+    for (i, (side, _)) in VOLUME_SIDES.iter().enumerate() {
+        match read(i) {
+            Ok(v) => {
+                lines.push(format!("  {side} side: {}", v.text()));
+                found.push(v);
+            }
+            Err(e) => {
+                lines.push(format!("  {side} side: cannot be read ({e})"));
+                return (lines, Err(format!("the {side} side's volume cannot be read, so no volume is changed")));
+            }
+        }
+    }
+    let gain = found.iter().map(|v| v.db).sum::<f32>();
+    if found.iter().all(Volume::at_0_db) {
+        lines.push("Both are at 0 dB already: nothing changed.".into());
+        return (lines, Ok(()));
+    }
+    lines.push(format!("Together they make the client's microphone {}: each is set to 0 dB.", gain_words(gain)));
+    lines.push("Volumes now:".into());
+    let mut undo = Vec::new();
+    let mut failed = None;
+    for (i, ((side, tab), was)) in VOLUME_SIDES.iter().zip(&found).enumerate() {
+        if was.at_0_db() {
+            lines.push(format!("  {side} side: {} (unchanged)", was.text()));
+            continue;
+        }
+        let by_hand = format!("Sound settings > {tab} > right-click '{name}' > Properties > Levels");
+        if let Err(e) = set(i) {
+            lines.push(format!("  {side} side: {} (not changed: {e})", was.text()));
+            failed.get_or_insert(format!(
+                "the {side} side's volume could not be set to 0 dB ({e}); set it by hand: {by_hand} \
+                 (right-click the number to show it in dB)"
+            ));
+            continue;
+        }
+        undo.push(format!("{by_hand}: {}", was.percent()));
+        match read(i) {
+            Ok(now) => {
+                lines.push(format!("  {side} side: {}", now.text()));
+                if !now.at_0_db() {
+                    failed.get_or_insert(format!(
+                        "the {side} side's volume is {} after it was set to 0 dB",
+                        now.text()
+                    ));
+                }
+            }
+            Err(e) => lines.push(format!("  {side} side: set to 0 dB, but it cannot be read back ({e})")),
+        }
+    }
+    if !undo.is_empty() {
+        lines.push(format!("To put them back as they were: {}.", undo.join("; ")));
+    }
+    (lines, failed.map_or(Ok(()), Err))
+}
+
 impl Setting {
     /// The device for a session whose client sent `peer` as its features
     /// (None: a client older than 0.4.0), and the line to log about it.
@@ -887,10 +1034,10 @@ impl MicSession {
             self.lost(now, None, &mut lines);
         }
         if self.burst.is_some() && self.last_packet.is_some_and(|t| now.duration_since(t) >= BURST_TIMEOUT) {
-            self.cut(now, " cut short (no packet for 1 s)", &mut lines);
+            self.cut(now, &format!(" cut short (no packet for {} s)", BURST_TIMEOUT.as_secs()), &mut lines);
             self.close();
         }
-        // A burst still open here had a packet within the last second, and
+        // A burst still open here had a packet within BURST_TIMEOUT, and
         // lasts as long as the client's switch is on: a playback lost in it
         // opens again, at most once a second.
         let reopen = self.stream.is_none()
@@ -1558,6 +1705,181 @@ mod tests {
         );
     }
 
+    fn vol(scalar: f32, db: f32) -> Volume {
+        Volume { scalar, db }
+    }
+
+    #[test]
+    fn the_log_says_when_the_virtual_microphone_volumes_change_the_sound() {
+        // As Steam installs it: 21 % on the side played into, the most on
+        // the side recorded from.
+        assert_eq!(
+            gain_line(vol(0.21, -23.62), vol(1.0, 30.0)).as_deref(),
+            Some(
+                "mic: the virtual microphone's volumes (playback 21 %, recording 100 %) make the client's \
+                 microphone 6.4 dB louder than it is sent (loud sounds come out clipped): \
+                 run --mic-setup to set them to 0 dB"
+            )
+        );
+        assert_eq!(
+            gain_line(vol(0.8, -3.0), vol(0.7, 0.0)).as_deref(),
+            Some(
+                "mic: the virtual microphone's volumes (playback 80 %, recording 70 %) make the client's \
+                 microphone 3.0 dB quieter than it is sent: run --mic-setup to set them to 0 dB"
+            )
+        );
+        // Within 1 dB of 0 dB together: nothing said.
+        assert_eq!(gain_line(vol(1.0, 0.0), vol(0.7, 0.0)), None);
+        assert_eq!(gain_line(vol(1.0, 0.0), vol(0.7, 1.0)), None);
+        assert_eq!(gain_line(vol(1.0, 0.0), vol(0.6, -1.0)), None);
+        assert_eq!(gain_line(vol(0.5, -10.0), vol(0.9, 10.0)), None);
+        assert!(gain_line(vol(1.0, 0.0), vol(0.7, 1.5)).is_some());
+    }
+
+    /// The virtual microphone's two volumes, as a fake: setting one puts it
+    /// at 0 dB, at the slider's place `zero`, unless refused or ignored.
+    struct Volumes {
+        now: [Volume; 2],
+        zero: [f32; 2],
+        unreadable: Option<usize>,
+        refused: Option<usize>,
+        ignored: Option<usize>,
+        sets: Vec<usize>,
+    }
+
+    impl Volumes {
+        fn new(play: Volume, rec: Volume) -> std::cell::RefCell<Volumes> {
+            std::cell::RefCell::new(Volumes {
+                now: [play, rec],
+                zero: [1.0, 0.68],
+                unreadable: None,
+                refused: None,
+                ignored: None,
+                sets: Vec::new(),
+            })
+        }
+    }
+
+    const STEAM: &str = "Steam Streaming Microphone";
+
+    fn to_zero(v: &std::cell::RefCell<Volumes>) -> (Vec<String>, Result<(), String>) {
+        volumes_to_zero(
+            STEAM,
+            |i| {
+                let v = v.borrow();
+                if v.unreadable == Some(i) {
+                    return Err("0x88890004".into());
+                }
+                Ok(v.now[i])
+            },
+            |i| {
+                let mut v = v.borrow_mut();
+                v.sets.push(i);
+                if v.refused == Some(i) {
+                    return Err("Windows refused (it may take an administrator)".into());
+                }
+                if v.ignored != Some(i) {
+                    v.now[i] = vol(v.zero[i], 0.0);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn mic_setup_sets_both_volumes_to_0_db_and_says_how_to_put_them_back() {
+        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        let (lines, done) = to_zero(&v);
+        assert_eq!(done, Ok(()));
+        assert_eq!(
+            lines,
+            [
+                "Volumes found:",
+                "  playback side: 21 % (-23.6 dB)",
+                "  recording side: 100 % (+30.0 dB)",
+                "Together they make the client's microphone 6.4 dB louder than it is sent: each is set to 0 dB.",
+                "Volumes now:",
+                "  playback side: 100 % (0 dB)",
+                "  recording side: 68 % (0 dB)",
+                "To put them back as they were: \
+                 Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21; \
+                 Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: 100.",
+            ]
+        );
+        assert_eq!(v.borrow().sets, [0, 1]);
+    }
+
+    #[test]
+    fn mic_setup_changes_no_volume_already_at_0_db() {
+        let v = Volumes::new(vol(1.0, 0.0), vol(0.68, 0.02));
+        let (lines, done) = to_zero(&v);
+        assert_eq!(done, Ok(()));
+        assert_eq!(
+            lines,
+            [
+                "Volumes found:",
+                "  playback side: 100 % (0 dB)",
+                "  recording side: 68 % (0 dB)",
+                "Both are at 0 dB already: nothing changed.",
+            ]
+        );
+        assert!(v.borrow().sets.is_empty());
+
+        // One at 0 dB: only the other is set, and only it is in the way back.
+        let v = Volumes::new(vol(1.0, 0.0), vol(1.0, 30.0));
+        let (lines, done) = to_zero(&v);
+        assert_eq!(done, Ok(()));
+        assert_eq!(v.borrow().sets, [1]);
+        assert_eq!(lines[5], "  playback side: 100 % (0 dB) (unchanged)");
+        assert_eq!(lines[6], "  recording side: 68 % (0 dB)");
+        assert_eq!(
+            lines[7],
+            "To put them back as they were: \
+             Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > Levels: 100."
+        );
+    }
+
+    #[test]
+    fn mic_setup_says_which_volume_could_not_be_read_or_set() {
+        // Unreadable: nothing is set.
+        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        v.borrow_mut().unreadable = Some(1);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(done, Err("the recording side's volume cannot be read, so no volume is changed".into()));
+        assert_eq!(lines.last().map(String::as_str), Some("  recording side: cannot be read (0x88890004)"));
+        assert!(v.borrow().sets.is_empty());
+
+        // Refused on one side: the other is still set, and its old value given.
+        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        v.borrow_mut().refused = Some(1);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(
+            done,
+            Err("the recording side's volume could not be set to 0 dB (Windows refused (it may take an administrator)); \
+                 set it by hand: Sound settings > Recording > right-click 'Steam Streaming Microphone' > Properties > \
+                 Levels (right-click the number to show it in dB)"
+                .into())
+        );
+        assert_eq!(v.borrow().sets, [0, 1]);
+        assert_eq!(
+            lines[6],
+            "  recording side: 100 % (+30.0 dB) (not changed: Windows refused (it may take an administrator))"
+        );
+        assert_eq!(
+            lines[7],
+            "To put them back as they were: \
+             Sound settings > Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21."
+        );
+
+        // Set, but it did not move: said, with the way back all the same.
+        let v = Volumes::new(vol(0.21, -23.62), vol(1.0, 30.0));
+        v.borrow_mut().ignored = Some(0);
+        let (lines, done) = to_zero(&v);
+        assert_eq!(done, Err("the playback side's volume is 21 % (-23.6 dB) after it was set to 0 dB".into()));
+        assert_eq!(lines[5], "  playback side: 21 % (-23.6 dB)");
+        assert!(lines[7].contains("Playback > right-click 'Steam Streaming Microphone' > Properties > Levels: 21"));
+    }
+
     fn temp_dir(test: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("hyperspace-host-{test}-{}-{nanos}", std::process::id()));
@@ -1691,9 +2013,12 @@ mod tests {
         }
         play_out(&s);
         assert_eq!(s.tick(after(t, 500)), [SWITCHED]);
-        let lines = s.tick(after(t, 1030));
+        // Cut short 2 s after the last packet (at 30 ms), not before.
+        assert!(s.tick(after(t, 2029)).is_empty());
+        assert_eq!(stops(&w), [false]);
+        let lines = s.tick(after(t, 2030));
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("mic: burst 1 cut short (no packet for 1 s) after 1.0s: 4 packets, 0 late"), "{lines:?}");
+        assert!(lines[0].starts_with("mic: burst 1 cut short (no packet for 2 s) after 2.0s: 4 packets, 0 late"), "{lines:?}");
         assert!(lines[0].contains("1 underruns"), "{lines:?}");
         assert_eq!(stops(&w), [true]);
         assert!(s.tick(after(t, 3029)).is_empty());

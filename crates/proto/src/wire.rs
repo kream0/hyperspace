@@ -65,9 +65,10 @@ pub mod mic_format {
 /// Bits of the flags byte of a MIC packet; bits not listed here are
 /// ignored, kept for later.
 pub mod mic_flag {
-    /// The last packet of a burst: the user switched the microphone off,
-    /// or the session is ending. Never sent at a pause in speech: the
-    /// client sends silence then. The host closes its playback 300 ms
+    /// The last packet of a burst: sent when the user switched the
+    /// microphone off, when the session is ending, or after a failed
+    /// capture restart. Never sent at a pause in speech: the client sends
+    /// silence then. The host closes its playback 300 ms
     /// after it; the recording default goes back 3 s after the last MIC
     /// packet, with or without this flag.
     pub const LAST: u8 = 1;
