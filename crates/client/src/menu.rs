@@ -1,0 +1,1142 @@
+//! The window client's menu, apart from AppKit: when it shows, where it
+//! sits, what each row says and does, and which input it keeps from the PC.
+//! Positions are in points from the window's top-left corner. The mac side
+//! passes it the window's events and draws the scene it builds.
+//!
+//! Escape twice in quick succession shows a faint "Menu" pill; the pointer
+//! over it makes it opaque, a click opens the settings. While the pointer is
+//! over the menu, the mouse and keyboard stay off the PC. A click or a key
+//! elsewhere hides it, and control goes on.
+
+use crate::keymap::Mode;
+use crate::session::Stats;
+use crate::settings::{mbit_text, Key, Pinned, Prefs, Shortcut};
+use hyperspace_proto::{wire, Codec};
+use std::time::{Duration, Instant};
+
+/// The most time between the two presses of a double Escape.
+pub const DOUBLE_ESCAPE: Duration = Duration::from_millis(350);
+/// A pill the pointer never reached hides after this long.
+const PILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How far a press moves before it drags, in points.
+const DRAG_START: f64 = 3.0;
+/// The room kept between the menu and the window's edges.
+const MARGIN: f64 = 8.0;
+const PILL: (f64, f64) = (64.0, 22.0);
+const PANEL_W: f64 = 320.0;
+const HEADER_H: f64 = 28.0;
+const STATS_H: f64 = 20.0;
+const ROW_H: f64 = 26.0;
+const HINT_H: f64 = 44.0;
+const PAD: f64 = 12.0;
+const CLOSE_W: f64 = 32.0;
+/// The value column of a row, and its arrows at each end.
+const VALUE_W: f64 = 140.0;
+const ARROW_W: f64 = 26.0;
+/// How opaque the menu is while the pointer is not over it.
+const PILL_ALPHA: f64 = 0.4;
+const PANEL_ALPHA: f64 = 0.9;
+
+/// Two presses of a key in quick succession.
+pub struct DoubleTap {
+    window: Duration,
+    last: Option<Instant>,
+}
+
+impl DoubleTap {
+    pub fn new(window: Duration) -> DoubleTap {
+        DoubleTap { window, last: None }
+    }
+
+    /// A press of the key (not a repeat): true when it ends a pair. The
+    /// next press starts a new one.
+    pub fn press(&mut self, now: Instant) -> bool {
+        match self.last.take() {
+            Some(t) if now.saturating_duration_since(t) <= self.window => true,
+            _ => {
+                self.last = Some(now);
+                false
+            }
+        }
+    }
+
+    /// Another key went down: no pair.
+    pub fn other(&mut self) {
+        self.last = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn contains(&self, (x, y): (f64, f64)) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Red, green, blue and alpha, from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba(pub f64, pub f64, pub f64, pub f64);
+
+const BACKGROUND: Rgba = Rgba(0.11, 0.11, 0.12, 1.0);
+const LINE: Rgba = Rgba(1.0, 1.0, 1.0, 0.12);
+const SELECTED: Rgba = Rgba(1.0, 1.0, 1.0, 0.1);
+const TEXT: Rgba = Rgba(0.95, 0.95, 0.96, 1.0);
+const DIM: Rgba = Rgba(0.6, 0.6, 0.63, 1.0);
+const ON: Rgba = Rgba(0.45, 0.85, 0.5, 1.0);
+const DANGER: Rgba = Rgba(1.0, 0.45, 0.42, 1.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// What the menu draws, back to front.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Fill { rect: Rect, color: Rgba, radius: f64 },
+    /// Text centred down its rectangle: one line cut short with an ellipsis,
+    /// or, when `wrap`, lines from the top.
+    Text { rect: Rect, text: String, size: f64, color: Rgba, align: Align, wrap: bool },
+}
+
+/// The menu as it looks now; no items when it is hidden.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub items: Vec<Item>,
+    pub opacity: f64,
+}
+
+fn text(rect: Rect, s: impl Into<String>, size: f64, color: Rgba, align: Align) -> Item {
+    Item::Text { rect, text: s.into(), size, color, align, wrap: false }
+}
+
+/// Where a box of this size sits for the position `pos`: fractions of the
+/// room the view leaves it, across and down.
+fn place(view: (f64, f64), size: (f64, f64), pos: (f32, f32)) -> Rect {
+    let at = |v: f64, s: f64, f: f32| MARGIN + f as f64 * (v - 2.0 * MARGIN - s).max(0.0);
+    Rect { x: at(view.0, size.0, pos.0), y: at(view.1, size.1, pos.1), w: size.0, h: size.1 }
+}
+
+/// The position that puts a box of this size with its top-left corner at
+/// `corner`. Across a view too small for the box, the position stays.
+fn position(view: (f64, f64), size: (f64, f64), corner: (f64, f64), was: (f32, f32)) -> (f32, f32) {
+    let f = |v: f64, s: f64, c: f64, was: f32| {
+        let room = v - 2.0 * MARGIN - s;
+        if room <= 0.0 {
+            was
+        } else {
+            ((c - MARGIN) / room).clamp(0.0, 1.0) as f32
+        }
+    };
+    (f(view.0, size.0, corner.0, was.0), f(view.1, size.1, corner.1, was.1))
+}
+
+/// The rows of the settings panel, top to bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Bitrate,
+    Fps,
+    Codec,
+    Keys,
+    Clipboard,
+    Fullscreen,
+    TitleStats,
+    Shortcut,
+    Disconnect,
+}
+
+pub const ROWS: [Row; 9] = [
+    Row::Bitrate,
+    Row::Fps,
+    Row::Codec,
+    Row::Keys,
+    Row::Clipboard,
+    Row::Fullscreen,
+    Row::TitleStats,
+    Row::Shortcut,
+    Row::Disconnect,
+];
+
+const BITRATES: [u32; 6] = [0, 5_000, 10_000, 20_000, 40_000, 80_000];
+const FRAME_RATES: [u32; 3] = [0, 30, 60];
+const MODES: [Mode; 3] = [Mode::CmdAsWin, Mode::CmdAsCtrl, Mode::CmdAsAlt];
+
+fn codecs() -> [u8; 3] {
+    [wire::CODEC_MASK_ALL, Codec::Hevc.mask(), Codec::H264.mask()]
+}
+
+impl Row {
+    /// The setting the row changes; None for Disconnect.
+    pub fn key(self) -> Option<Key> {
+        Some(match self {
+            Row::Bitrate => Key::Bitrate,
+            Row::Fps => Key::Fps,
+            Row::Codec => Key::Codec,
+            Row::Keys => Key::Keys,
+            Row::Clipboard => Key::Clipboard,
+            Row::Fullscreen => Key::Fullscreen,
+            Row::TitleStats => Key::TitleStats,
+            Row::Shortcut => Key::MenuShortcut,
+            Row::Disconnect => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Row::Bitrate => "Video bitrate",
+            Row::Fps => "Frame rate",
+            Row::Codec => "Codec",
+            Row::Keys => "Command key sends",
+            Row::Clipboard => "Shared clipboard",
+            Row::Fullscreen => "Full screen",
+            Row::TitleStats => "Stats in the title",
+            Row::Shortcut => "Menu shortcut",
+            Row::Disconnect => "Disconnect",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by a quick reconnect.",
+            Row::Fps => "Display follows this screen's refresh rate. Applies by a quick reconnect.",
+            Row::Codec => "Auto takes the best one the PC offers. Applies by a quick reconnect.",
+            Row::Keys => "What the Command keys send to the PC. Applies at once.",
+            Row::Clipboard => "Copy on one side, paste on the other. Applies by a quick reconnect.",
+            Row::Fullscreen => "Also Ctrl+Option+Cmd+F.",
+            Row::TitleStats => "Frame rate, bitrate and latency in the title bar. Also Ctrl+Option+Cmd+S.",
+            Row::Shortcut => "What opens this menu. Ctrl+Option+Cmd+M always does.",
+            Row::Disconnect => "End the session and close the window. Also Ctrl+Option+Cmd+Q.",
+        }
+    }
+
+    /// A row of choices, stepped both ways; the others are switches, or Disconnect.
+    fn steps(self) -> bool {
+        matches!(self, Row::Bitrate | Row::Fps | Row::Codec | Row::Keys | Row::Shortcut)
+    }
+}
+
+/// The next value in a list sorted from low to high, round past the end
+/// (or the one before). From a value not in the list: the nearest that way.
+fn step(list: &[u32], cur: u32, forward: bool) -> u32 {
+    let n = list.len();
+    match list.iter().position(|&v| v == cur) {
+        Some(i) if forward => list[(i + 1) % n],
+        Some(i) => list[(i + n - 1) % n],
+        None if forward => list.iter().copied().find(|&v| v > cur).unwrap_or(list[0]),
+        None => list.iter().rev().copied().find(|&v| v < cur).unwrap_or(list[n - 1]),
+    }
+}
+
+/// The next choice in a list, round past the end; the first from one not in it.
+fn cycle<T: Copy + PartialEq>(list: &[T], cur: T, forward: bool) -> T {
+    let n = list.len();
+    match list.iter().position(|&v| v == cur) {
+        Some(i) if forward => list[(i + 1) % n],
+        Some(i) => list[(i + n - 1) % n],
+        None => list[0],
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b {
+        "On"
+    } else {
+        "Off"
+    }
+}
+
+/// What the menu shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Hidden,
+    /// The small "Menu" pill.
+    Pill,
+    /// The settings panel.
+    Open,
+}
+
+/// What the app does after an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Let go of every key and button held on the PC: the menu takes the input.
+    Release,
+    /// A setting changed: apply it, and save it unless an option set it for the run.
+    Changed(Key),
+    /// The menu was moved: save where it is.
+    Moved,
+    Disconnect,
+}
+
+/// A key going down, as the menu sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKey {
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Space,
+    /// Shift, Control, Option, Command, Caps Lock, Fn.
+    Modifier,
+    Other,
+}
+
+/// Where a point falls on the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Pill,
+    Header,
+    Close,
+    /// A row, and whether the point is on its step-back arrow.
+    Row(usize, bool),
+    /// The panel, off its controls.
+    Panel,
+    Outside,
+}
+
+/// The left button went down on the menu and is not up yet.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    at: (f64, f64),
+    /// The box when it went down.
+    origin: Rect,
+    target: Target,
+    dragging: bool,
+}
+
+pub struct Menu {
+    prefs: Prefs,
+    pinned: Pinned,
+    view: (f64, f64),
+    shown: Shown,
+    pointer: Option<(f64, f64)>,
+    /// The pointer is over the menu.
+    hover: bool,
+    shown_at: Instant,
+    /// The pointer reached the pill: it no longer hides by itself.
+    touched: bool,
+    press: Option<Press>,
+    /// The mouse buttons (bits by wire number) that went down on the menu:
+    /// their release is the menu's too.
+    captured: u8,
+    selected: Option<usize>,
+    tap: DoubleTap,
+    /// The host does not take bitrate changes (a stream from a file).
+    fixed_bitrate: bool,
+    stats: String,
+    dropped: Option<u64>,
+    actions: Vec<Action>,
+}
+
+impl Menu {
+    pub fn new(prefs: Prefs, pinned: Pinned, now: Instant) -> Menu {
+        Menu {
+            prefs,
+            pinned,
+            view: (0.0, 0.0),
+            shown: Shown::Hidden,
+            pointer: None,
+            hover: false,
+            shown_at: now,
+            touched: false,
+            press: None,
+            captured: 0,
+            selected: None,
+            tap: DoubleTap::new(DOUBLE_ESCAPE),
+            fixed_bitrate: false,
+            stats: String::new(),
+            dropped: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// The settings in use, as the menu shows them.
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
+    /// Full screen, or the stats in the title, changed by a shortcut: shown
+    /// here, not saved.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.prefs.fullscreen = on;
+    }
+
+    pub fn set_title_stats(&mut self, on: bool) {
+        self.prefs.title_stats = on;
+    }
+
+    pub fn shown(&self) -> Shown {
+        self.shown
+    }
+
+    /// The mouse is the menu's: nothing of it goes to the PC.
+    pub fn holds_pointer(&self) -> bool {
+        self.shown != Shown::Hidden && (self.hover || self.press.is_some())
+    }
+
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// The window's size in points.
+    pub fn resize(&mut self, w: f64, h: f64) {
+        self.view = (w, h);
+        self.rehover();
+    }
+
+    /// A session started: whether its host takes bitrate changes.
+    pub fn session(&mut self, fixed_bitrate: bool) {
+        self.fixed_bitrate = fixed_bitrate;
+        self.dropped = None;
+    }
+
+    /// The last second's statistics, for the panel's top line.
+    pub fn stats(&mut self, s: &Stats) {
+        let dropped = self.dropped.map_or(0, |d| s.frames_dropped.saturating_sub(d)) as f64;
+        self.dropped = Some(s.frames_dropped);
+        let loss = if s.fps + dropped > 0.0 { dropped * 100.0 / (s.fps + dropped) } else { 0.0 };
+        let latency = s.latency_ms.map_or("-".into(), |l| format!("{l:.0} ms"));
+        self.stats = format!("Latency {latency}   {:.0} fps   {:.1} Mbit/s   Loss {loss:.1}%", s.fps, s.mbps);
+        if s.relayed {
+            self.stats += "   Relay";
+        }
+    }
+
+    /// Hides a pill the pointer never reached once its time is up.
+    pub fn tick(&mut self, now: Instant) {
+        if self.shown == Shown::Pill && !self.touched && !self.hover && now.saturating_duration_since(self.shown_at) >= PILL_TIMEOUT {
+            self.hide();
+        }
+    }
+
+    /// Ctrl+Option+Cmd+M: opens the settings, or hides them.
+    pub fn toggle(&mut self) {
+        if self.shown == Shown::Open {
+            self.hide();
+        } else {
+            self.open();
+        }
+    }
+
+    fn open(&mut self) {
+        self.shown = Shown::Open;
+        self.tap.other();
+        self.selected.get_or_insert(0);
+        self.actions.push(Action::Release);
+        self.rehover();
+    }
+
+    fn show_pill(&mut self, now: Instant) {
+        self.shown = Shown::Pill;
+        self.shown_at = now;
+        self.touched = false;
+        self.rehover();
+    }
+
+    fn hide(&mut self) {
+        if self.press.take().is_some_and(|p| p.dragging) {
+            self.actions.push(Action::Moved);
+        }
+        self.shown = Shown::Hidden;
+        self.hover = false;
+    }
+
+    fn box_rect(&self) -> Option<Rect> {
+        match self.shown {
+            Shown::Hidden => None,
+            Shown::Pill => Some(place(self.view, PILL, self.prefs.position)),
+            Shown::Open => Some(place(self.view, self.panel_size(), self.prefs.position)),
+        }
+    }
+
+    fn panel_size(&self) -> (f64, f64) {
+        (PANEL_W, HEADER_H + STATS_H + ROWS.len() as f64 * ROW_H + HINT_H)
+    }
+
+    /// Whether the pointer is over the menu, now that something moved.
+    /// When the menu takes the mouse, the PC lets go of what was held.
+    fn rehover(&mut self) {
+        let held = self.holds_pointer();
+        self.hover = matches!((self.pointer, self.box_rect()), (Some(p), Some(r)) if r.contains(p));
+        self.touched |= self.hover;
+        if self.holds_pointer() && !held {
+            self.actions.push(Action::Release);
+        }
+    }
+
+    fn target(&self, p: (f64, f64)) -> Target {
+        let Some(r) = self.box_rect().filter(|r| r.contains(p)) else { return Target::Outside };
+        if self.shown == Shown::Pill {
+            return Target::Pill;
+        }
+        let y = p.1 - r.y;
+        if y < HEADER_H {
+            return if p.0 >= r.x + r.w - CLOSE_W { Target::Close } else { Target::Header };
+        }
+        let y = y - HEADER_H - STATS_H;
+        if y < 0.0 || y >= ROWS.len() as f64 * ROW_H {
+            return Target::Panel;
+        }
+        let i = (y / ROW_H) as usize;
+        let value_x = r.x + r.w - PAD - VALUE_W;
+        Target::Row(i, ROWS[i].steps() && p.0 >= value_x && p.0 < value_x + ARROW_W)
+    }
+
+    pub fn pointer_moved(&mut self, p: (f64, f64)) {
+        self.pointer = Some(p);
+        if let Some(press) = self.press.as_mut() {
+            let (dx, dy) = (p.0 - press.at.0, p.1 - press.at.1);
+            let drags = matches!(press.target, Target::Pill | Target::Header);
+            if drags && !press.dragging && dx.hypot(dy) > DRAG_START {
+                press.dragging = true;
+            }
+            if press.dragging {
+                let o = press.origin;
+                self.prefs.position = position(self.view, (o.w, o.h), (o.x + dx, o.y + dy), self.prefs.position);
+            }
+        }
+        self.rehover();
+        if let (Shown::Open, Target::Row(i, _)) = (self.shown, self.target(p)) {
+            self.selected = Some(i);
+        }
+    }
+
+    /// The pointer left the window.
+    pub fn pointer_left(&mut self) {
+        self.pointer = None;
+        self.rehover();
+    }
+
+    /// A mouse button (by its wire number) went down or up at the pointer.
+    /// True: it goes to the PC.
+    pub fn button(&mut self, button: u8, down: bool) -> bool {
+        let bit = 1u8 << button.min(7);
+        if !down {
+            if self.captured & bit == 0 {
+                return true;
+            }
+            self.captured &= !bit;
+            if button == 0 {
+                if let Some(p) = self.press.take() {
+                    self.released(p);
+                }
+            }
+            self.rehover();
+            return false;
+        }
+        if self.shown == Shown::Hidden {
+            return true;
+        }
+        if self.holds_pointer() {
+            self.captured |= bit;
+            if let (0, None, true, Some(at), Some(origin)) = (button, self.press, self.hover, self.pointer, self.box_rect()) {
+                self.press = Some(Press { at, origin, target: self.target(at), dragging: false });
+            }
+            return false;
+        }
+        // A click in the video hides the menu. It goes on to the PC past
+        // the pill, but not past the settings: that click was to close them.
+        let open = self.shown == Shown::Open;
+        self.hide();
+        if open {
+            self.captured |= bit;
+        }
+        !open
+    }
+
+    fn released(&mut self, p: Press) {
+        if p.dragging {
+            self.actions.push(Action::Moved);
+            return;
+        }
+        if self.pointer.map(|q| self.target(q)) != Some(p.target) {
+            return;
+        }
+        match p.target {
+            Target::Pill => self.open(),
+            Target::Close => self.hide(),
+            Target::Row(i, back) => self.activate(i, !back),
+            Target::Header | Target::Panel | Target::Outside => {}
+        }
+    }
+
+    /// The wheel turned: true when it goes to the PC.
+    pub fn wheel(&self) -> bool {
+        !self.holds_pointer()
+    }
+
+    /// The window lost the keyboard and mouse: a press on the menu ends there.
+    pub fn focus_lost(&mut self) {
+        if self.press.take().is_some_and(|p| p.dragging) {
+            self.actions.push(Action::Moved);
+        }
+        self.captured = 0;
+    }
+
+    /// A key went down: true when it goes to the PC.
+    pub fn key_down(&mut self, k: MenuKey, repeat: bool, now: Instant) -> bool {
+        match self.shown {
+            Shown::Hidden => {
+                if !repeat {
+                    if k == MenuKey::Escape && self.prefs.shortcut == Shortcut::DoubleEscape {
+                        if self.tap.press(now) {
+                            self.show_pill(now);
+                        }
+                    } else {
+                        self.tap.other();
+                    }
+                }
+                true
+            }
+            _ if k == MenuKey::Modifier => !self.hover,
+            Shown::Pill if self.hover => {
+                match k {
+                    MenuKey::Enter | MenuKey::Space if !repeat => self.open(),
+                    MenuKey::Escape if !repeat => self.hide(),
+                    _ => {}
+                }
+                false
+            }
+            Shown::Pill => {
+                self.hide();
+                true
+            }
+            Shown::Open => {
+                match k {
+                    MenuKey::Up | MenuKey::Down => {
+                        let n = ROWS.len();
+                        let down = k == MenuKey::Down;
+                        self.selected = Some(match self.selected {
+                            None => 0,
+                            Some(i) if down => (i + 1) % n,
+                            Some(i) => (i + n - 1) % n,
+                        });
+                    }
+                    MenuKey::Left | MenuKey::Right if !repeat => {
+                        if let Some(i) = self.selected.filter(|&i| ROWS[i] != Row::Disconnect) {
+                            self.activate(i, k == MenuKey::Right);
+                        }
+                    }
+                    MenuKey::Enter | MenuKey::Space if !repeat => {
+                        if let Some(i) = self.selected {
+                            self.activate(i, true);
+                        }
+                    }
+                    MenuKey::Escape if !repeat => self.hide(),
+                    MenuKey::Other if !self.hover => {
+                        self.hide();
+                        return true;
+                    }
+                    _ => {}
+                }
+                false
+            }
+        }
+    }
+
+    /// Why a row cannot be changed now, if it cannot.
+    fn lock(&self, row: Row) -> Option<String> {
+        let by = row.key().filter(|&k| k != Key::Fullscreen).and_then(|k| self.pinned.by(k));
+        if let Some(option) = by {
+            return Some(format!("Set by {option} for this run."));
+        }
+        (row == Row::Bitrate && self.fixed_bitrate).then(|| "This PC's stream has a fixed bitrate.".into())
+    }
+
+    fn activate(&mut self, i: usize, forward: bool) {
+        let row = ROWS[i];
+        if self.lock(row).is_some() {
+            return;
+        }
+        let Some(key) = row.key() else {
+            self.actions.push(Action::Disconnect);
+            return;
+        };
+        let p = &mut self.prefs;
+        match row {
+            Row::Bitrate => p.bitrate_kbps = step(&BITRATES, p.bitrate_kbps, forward),
+            Row::Fps => p.fps = step(&FRAME_RATES, p.fps as u32, forward) as u16,
+            Row::Codec => p.codecs = cycle(&codecs(), p.codecs, forward),
+            Row::Keys => p.key_mode = cycle(&MODES, p.key_mode, forward),
+            Row::Clipboard => p.clipboard = !p.clipboard,
+            Row::Fullscreen => p.fullscreen = !p.fullscreen,
+            Row::TitleStats => p.title_stats = !p.title_stats,
+            Row::Shortcut => p.shortcut = cycle(&[Shortcut::DoubleEscape, Shortcut::Off], p.shortcut, forward),
+            Row::Disconnect => {}
+        }
+        self.actions.push(Action::Changed(key));
+    }
+
+    /// A row's value as the panel shows it.
+    fn value(&self, row: Row) -> String {
+        let p = &self.prefs;
+        match row {
+            Row::Bitrate if p.bitrate_kbps == 0 => "Auto".into(),
+            Row::Bitrate => format!("{} Mbit/s", mbit_text(p.bitrate_kbps)),
+            Row::Fps if p.fps == 0 => "Display".into(),
+            Row::Fps => format!("{} fps", p.fps),
+            Row::Codec if p.codecs == Codec::Hevc.mask() => "HEVC".into(),
+            Row::Codec if p.codecs == Codec::H264.mask() => "H.264".into(),
+            Row::Codec => "Auto".into(),
+            Row::Keys => match p.key_mode {
+                Mode::CmdAsWin => "Windows",
+                Mode::CmdAsCtrl => "Ctrl",
+                Mode::CmdAsAlt => "Alt",
+            }
+            .into(),
+            Row::Clipboard => on_off(p.clipboard).into(),
+            Row::Fullscreen => on_off(p.fullscreen).into(),
+            Row::TitleStats => on_off(p.title_stats).into(),
+            Row::Shortcut if p.shortcut == Shortcut::DoubleEscape => "Double Esc".into(),
+            Row::Shortcut => "Off".into(),
+            Row::Disconnect => String::new(),
+        }
+    }
+
+    /// The help line under the rows: for the selected row, or how to use the panel.
+    fn hint(&self) -> String {
+        let Some(row) = self.selected.map(|i| ROWS[i]) else {
+            return "Click a row, or use the arrow keys and Enter. Drag the title to move the menu.".into();
+        };
+        if let Some(why) = self.lock(row) {
+            return why;
+        }
+        match self.pinned.by(Key::Fullscreen) {
+            Some(option) if row == Row::Fullscreen => format!("Set by {option} for this run: changes here are not saved."),
+            _ => row.help().into(),
+        }
+    }
+
+    pub fn scene(&self) -> Scene {
+        let Some(r) = self.box_rect() else { return Scene::default() };
+        if self.shown == Shown::Pill {
+            let items = vec![Item::Fill { rect: r, color: BACKGROUND, radius: r.h / 2.0 }, text(r, "Menu", 12.0, TEXT, Align::Center)];
+            return Scene { items, opacity: if self.holds_pointer() { 1.0 } else { PILL_ALPHA } };
+        }
+        let at = |y: f64, h: f64| Rect { x: r.x + PAD, y: r.y + y, w: r.w - 2.0 * PAD, h };
+        let line = |y: f64| Item::Fill { rect: Rect { x: r.x, y: r.y + y, w: r.w, h: 1.0 }, color: LINE, radius: 0.0 };
+        let pointed = self.pointer.map(|p| self.target(p));
+        let mut items = vec![Item::Fill { rect: r, color: BACKGROUND, radius: 10.0 }];
+        items.push(text(at(0.0, HEADER_H), "Settings", 13.0, TEXT, Align::Left));
+        let close = Rect { x: r.x + r.w - CLOSE_W, y: r.y, w: CLOSE_W, h: HEADER_H };
+        if pointed == Some(Target::Close) {
+            let inset = Rect { x: close.x + 4.0, y: close.y + 4.0, w: close.w - 8.0, h: close.h - 8.0 };
+            items.push(Item::Fill { rect: inset, color: SELECTED, radius: 5.0 });
+        }
+        items.push(text(close, "\u{d7}", 16.0, DIM, Align::Center));
+        items.push(line(HEADER_H));
+        let stats = if self.stats.is_empty() { "Waiting for the first second of video" } else { &self.stats };
+        items.push(text(at(HEADER_H, STATS_H), stats, 11.0, DIM, Align::Left));
+        let top = HEADER_H + STATS_H;
+        for (i, &row) in ROWS.iter().enumerate() {
+            let y = top + i as f64 * ROW_H;
+            if self.selected == Some(i) {
+                let rect = Rect { x: r.x + 4.0, y: r.y + y + 1.0, w: r.w - 8.0, h: ROW_H - 2.0 };
+                items.push(Item::Fill { rect, color: SELECTED, radius: 5.0 });
+            }
+            let locked = self.lock(row).is_some();
+            let label = match row {
+                Row::Disconnect => DANGER,
+                _ if locked => DIM,
+                _ => TEXT,
+            };
+            items.push(text(at(y, ROW_H), row.label(), 13.0, label, Align::Left));
+            let value = Rect { x: r.x + r.w - PAD - VALUE_W, y: r.y + y, w: VALUE_W, h: ROW_H };
+            let color = if locked { DIM } else { TEXT };
+            if row.steps() {
+                if !locked {
+                    let arrow = |x: f64| Rect { x, y: value.y, w: ARROW_W, h: ROW_H };
+                    items.push(text(arrow(value.x), "\u{2039}", 15.0, DIM, Align::Center));
+                    items.push(text(arrow(value.x + VALUE_W - ARROW_W), "\u{203a}", 15.0, DIM, Align::Center));
+                }
+                items.push(text(value, self.value(row), 13.0, color, Align::Center));
+            } else if row != Row::Disconnect {
+                let on = self.value(row) == "On";
+                let color = if locked || !on { DIM } else { ON };
+                items.push(text(Rect { w: VALUE_W - ARROW_W, ..value }, self.value(row), 13.0, color, Align::Right));
+            }
+        }
+        let hint_y = top + ROWS.len() as f64 * ROW_H;
+        items.push(line(hint_y));
+        let hint = Rect { y: r.y + hint_y + 6.0, h: HINT_H - 10.0, ..at(0.0, 0.0) };
+        items.push(Item::Text { rect: hint, text: self.hint(), size: 11.0, color: DIM, align: Align::Left, wrap: true });
+        Scene { items, opacity: if self.holds_pointer() { 1.0 } else { PANEL_ALPHA } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn menu() -> Menu {
+        let mut m = Menu::new(Prefs::default(), Pinned::default(), Instant::now());
+        m.resize(1280.0, 800.0);
+        m
+    }
+
+    /// Escape twice: the pill shows, and both presses go to the PC.
+    fn show_pill(m: &mut Menu, t: Instant) {
+        assert!(m.key_down(MenuKey::Escape, false, t));
+        assert!(m.key_down(MenuKey::Escape, false, t + ms(200)));
+        assert_eq!(m.shown(), Shown::Pill);
+    }
+
+    fn centre(r: Rect) -> (f64, f64) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn row_point(m: &Menu, row: Row, back: bool) -> (f64, f64) {
+        let r = m.box_rect().unwrap();
+        let i = ROWS.iter().position(|&x| x == row).unwrap();
+        let y = r.y + HEADER_H + STATS_H + i as f64 * ROW_H + ROW_H / 2.0;
+        let value_x = r.x + r.w - PAD - VALUE_W;
+        (if back { value_x + 4.0 } else { value_x + VALUE_W - 4.0 }, y)
+    }
+
+    fn click(m: &mut Menu, p: (f64, f64)) -> (bool, bool) {
+        m.pointer_moved(p);
+        (m.button(0, true), m.button(0, false))
+    }
+
+    /// Positions are saved as f32: equal to within a hundredth of a point.
+    fn near(a: (f64, f64), b: (f64, f64)) {
+        assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} != {b:?}");
+    }
+
+    fn click_row(m: &mut Menu, row: Row, back: bool) {
+        let p = row_point(m, row, back);
+        assert_eq!(click(m, p), (false, false));
+    }
+
+    #[test]
+    fn a_double_tap_is_two_presses_close_together() {
+        let t = Instant::now();
+        let mut tap = DoubleTap::new(DOUBLE_ESCAPE);
+        assert!(!tap.press(t));
+        assert!(tap.press(t + ms(350)));
+        // A third press starts a new pair.
+        assert!(!tap.press(t + ms(400)));
+        assert!(tap.press(t + ms(500)));
+        // Too slow.
+        assert!(!tap.press(t + ms(1000)));
+        assert!(!tap.press(t + ms(1351)));
+        // Another key in between.
+        assert!(!tap.press(t + ms(2000)));
+        tap.other();
+        assert!(!tap.press(t + ms(2100)));
+        assert!(tap.press(t + ms(2200)));
+    }
+
+    #[test]
+    fn escape_twice_shows_the_pill_and_every_key_still_goes_to_the_pc() {
+        let t = Instant::now();
+        let mut m = menu();
+        // Key repeats and other keys do not count.
+        assert!(m.key_down(MenuKey::Escape, false, t));
+        assert!(m.key_down(MenuKey::Escape, true, t + ms(100)));
+        assert!(m.key_down(MenuKey::Other, false, t + ms(150)));
+        assert!(m.key_down(MenuKey::Escape, false, t + ms(200)));
+        assert_eq!(m.shown(), Shown::Hidden);
+        show_pill(&mut m, t + ms(1000));
+        assert!(m.take_actions().is_empty(), "showing the pill sends nothing");
+        assert!(!m.holds_pointer());
+        // With the shortcut off, Escape is only Escape.
+        let mut m = Menu::new(Prefs { shortcut: Shortcut::Off, ..Prefs::default() }, Pinned::default(), t);
+        m.resize(1280.0, 800.0);
+        for i in 0..4 {
+            assert!(m.key_down(MenuKey::Escape, false, t + ms(i * 100)));
+        }
+        assert_eq!(m.shown(), Shown::Hidden);
+        m.toggle();
+        assert_eq!(m.shown(), Shown::Open);
+    }
+
+    #[test]
+    fn a_pill_the_pointer_never_reaches_hides_after_a_while() {
+        let t = Instant::now();
+        let mut m = menu();
+        show_pill(&mut m, t);
+        m.tick(t + ms(4000));
+        assert_eq!(m.shown(), Shown::Pill);
+        m.tick(t + ms(5300));
+        assert_eq!(m.shown(), Shown::Hidden);
+        // Once reached, it stays.
+        show_pill(&mut m, t + ms(6000));
+        m.pointer_moved(centre(m.box_rect().unwrap()));
+        m.pointer_moved((10.0, 700.0));
+        m.tick(t + ms(20_000));
+        assert_eq!(m.shown(), Shown::Pill);
+    }
+
+    #[test]
+    fn the_pointer_over_the_menu_keeps_the_mouse_and_keys_off_the_pc() {
+        let t = Instant::now();
+        let mut m = menu();
+        show_pill(&mut m, t);
+        let pill = m.box_rect().unwrap();
+        // The pill sits centred at the top by default.
+        assert_eq!((pill.x + pill.w / 2.0, pill.y), (640.0, MARGIN));
+        m.pointer_moved(centre(pill));
+        assert!(m.holds_pointer());
+        assert_eq!(m.take_actions(), [Action::Release]);
+        assert_eq!(m.scene().opacity, 1.0);
+        assert!(!m.key_down(MenuKey::Other, false, t));
+        assert!(!m.key_down(MenuKey::Modifier, false, t));
+        assert!(!m.wheel());
+        // A button pressed before the pointer came keeps going to the PC.
+        assert!(m.button(1, false));
+        // A right click on the pill is the menu's, down and up.
+        assert!(!m.button(1, true));
+        assert!(!m.button(1, false));
+        assert_eq!(m.shown(), Shown::Pill);
+        // Off it again: the video has the mouse.
+        m.pointer_moved((10.0, 700.0));
+        assert!(!m.holds_pointer());
+        assert!(m.wheel());
+        assert_eq!(m.scene().opacity, PILL_ALPHA);
+        // A key while the pointer is elsewhere hides the pill and goes on.
+        assert!(m.key_down(MenuKey::Other, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn a_click_on_the_pill_opens_the_settings_and_a_click_outside_closes_them() {
+        let t = Instant::now();
+        let mut m = menu();
+        show_pill(&mut m, t);
+        let pill = centre(m.box_rect().unwrap());
+        assert_eq!(click(&mut m, pill), (false, false));
+        assert_eq!(m.shown(), Shown::Open);
+        assert_eq!(m.take_actions(), [Action::Release, Action::Release]);
+        // Outside the settings, the click closes them and stays here.
+        assert_eq!(click(&mut m, (10.0, 790.0)), (false, false));
+        assert_eq!(m.shown(), Shown::Hidden);
+        // Outside the pill, it hides the pill and goes on to the PC.
+        show_pill(&mut m, t + ms(1000));
+        assert_eq!(click(&mut m, (10.0, 790.0)), (true, true));
+        assert_eq!(m.shown(), Shown::Hidden);
+        // A button down on the menu that comes up after it hid stays here.
+        m.toggle();
+        m.pointer_moved(centre(m.box_rect().unwrap()));
+        assert!(!m.button(2, true));
+        assert!(!m.key_down(MenuKey::Escape, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(!m.button(2, false));
+        assert!(m.button(2, false));
+    }
+
+    #[test]
+    fn the_keys_drive_the_open_settings_and_any_other_key_closes_them() {
+        let t = Instant::now();
+        let mut m = menu();
+        m.toggle();
+        assert_eq!(m.take_actions(), [Action::Release]);
+        assert_eq!(m.selected, Some(0));
+        // Right on the bitrate: the next choice.
+        assert!(!m.key_down(MenuKey::Right, false, t));
+        assert_eq!(m.prefs().bitrate_kbps, 5_000);
+        assert_eq!(m.take_actions(), [Action::Changed(Key::Bitrate)]);
+        // A held arrow steps once: each step can reconnect.
+        assert!(!m.key_down(MenuKey::Right, true, t));
+        assert!(!m.key_down(MenuKey::Left, false, t));
+        assert_eq!(m.prefs().bitrate_kbps, 0);
+        // Up from the top: Disconnect, which Left and Right leave alone.
+        assert!(!m.key_down(MenuKey::Up, false, t));
+        assert_eq!(m.selected, Some(ROWS.len() - 1));
+        m.take_actions();
+        assert!(!m.key_down(MenuKey::Right, false, t));
+        assert!(m.take_actions().is_empty());
+        assert!(!m.key_down(MenuKey::Enter, false, t));
+        assert_eq!(m.take_actions(), [Action::Disconnect]);
+        // Modifiers go to the PC and leave the menu open (Ctrl+Option+Cmd+M
+        // closes it); another key closes it and goes on.
+        assert!(m.key_down(MenuKey::Modifier, false, t));
+        assert_eq!(m.shown(), Shown::Open);
+        assert!(m.key_down(MenuKey::Other, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        m.toggle();
+        assert!(!m.key_down(MenuKey::Escape, false, t));
+        assert_eq!(m.shown(), Shown::Hidden);
+        m.toggle();
+        m.toggle();
+        assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn clicks_step_the_choices_both_ways_and_flip_the_switches() {
+        let mut m = menu();
+        m.toggle();
+        click_row(&mut m, Row::Fps, false);
+        assert_eq!(m.prefs().fps, 30);
+        click_row(&mut m, Row::Fps, true);
+        click_row(&mut m, Row::Fps, true);
+        assert_eq!(m.prefs().fps, 60);
+        click_row(&mut m, Row::Codec, false);
+        assert_eq!(m.prefs().codecs, Codec::Hevc.mask());
+        click_row(&mut m, Row::Keys, true);
+        assert_eq!(m.prefs().key_mode, Mode::CmdAsAlt);
+        click_row(&mut m, Row::Clipboard, true);
+        assert!(!m.prefs().clipboard);
+        click_row(&mut m, Row::Shortcut, false);
+        assert_eq!(m.prefs().shortcut, Shortcut::Off);
+        let changed: Vec<Action> = [Key::Fps, Key::Fps, Key::Fps, Key::Codec, Key::Keys, Key::Clipboard, Key::MenuShortcut]
+            .into_iter()
+            .map(Action::Changed)
+            .collect();
+        let actions: Vec<Action> = m.take_actions().into_iter().filter(|a| *a != Action::Release).collect();
+        assert_eq!(actions, changed);
+        // A press that moves to another row before it comes up does nothing.
+        m.pointer_moved(row_point(&m, Row::Fps, false));
+        assert!(!m.button(0, true));
+        m.pointer_moved(row_point(&m, Row::Codec, false));
+        assert!(!m.button(0, false));
+        assert_eq!(m.prefs().fps, 60);
+        // The close cross.
+        let r = m.box_rect().unwrap();
+        assert_eq!(click(&mut m, (r.x + r.w - 10.0, r.y + 10.0)), (false, false));
+        assert_eq!(m.shown(), Shown::Hidden);
+    }
+
+    #[test]
+    fn the_bitrate_steps_through_its_list_from_any_value() {
+        assert_eq!(step(&BITRATES, 0, true), 5_000);
+        assert_eq!(step(&BITRATES, 0, false), 80_000);
+        assert_eq!(step(&BITRATES, 80_000, true), 0);
+        assert_eq!(step(&BITRATES, 12_500, true), 20_000);
+        assert_eq!(step(&BITRATES, 12_500, false), 10_000);
+        assert_eq!(step(&BITRATES, 150_000, true), 0);
+        assert_eq!(step(&BITRATES, 150_000, false), 80_000);
+        assert_eq!(step(&FRAME_RATES, 120, true), 0);
+        assert_eq!(step(&FRAME_RATES, 120, false), 60);
+        assert_eq!(cycle(&codecs(), 0, true), wire::CODEC_MASK_ALL);
+        let m = Menu::new(Prefs { bitrate_kbps: 12_500, fps: 120, ..Prefs::default() }, Pinned::default(), Instant::now());
+        assert_eq!((m.value(Row::Bitrate), m.value(Row::Fps)), ("12.5 Mbit/s".into(), "120 fps".into()));
+        assert_eq!((m.value(Row::Codec), m.value(Row::Keys)), ("Auto".into(), "Windows".into()));
+    }
+
+    #[test]
+    fn a_setting_an_option_gave_is_locked_but_full_screen_still_switches() {
+        let mut pinned = Pinned::default();
+        pinned.pin(Key::Fps, "--fps");
+        pinned.pin(Key::Fullscreen, "--fullscreen");
+        let mut m = Menu::new(Prefs { fps: 30, fullscreen: true, ..Prefs::default() }, pinned, Instant::now());
+        m.resize(1280.0, 800.0);
+        m.toggle();
+        click_row(&mut m, Row::Fps, false);
+        assert_eq!(m.prefs().fps, 30);
+        assert_eq!(m.hint(), "Set by --fps for this run.");
+        click_row(&mut m, Row::Fullscreen, false);
+        assert!(!m.prefs().fullscreen);
+        assert!(m.take_actions().contains(&Action::Changed(Key::Fullscreen)));
+        assert!(m.hint().contains("not saved"));
+        // A host that cannot change its bitrate.
+        m.session(true);
+        click_row(&mut m, Row::Bitrate, false);
+        assert_eq!(m.prefs().bitrate_kbps, 0);
+        assert!(m.hint().contains("fixed bitrate"));
+        m.session(false);
+        click_row(&mut m, Row::Bitrate, false);
+        assert_eq!(m.prefs().bitrate_kbps, 5_000);
+    }
+
+    #[test]
+    fn dragging_moves_the_menu_and_saves_once_it_is_let_go() {
+        let t = Instant::now();
+        let mut m = menu();
+        show_pill(&mut m, t);
+        let start = centre(m.box_rect().unwrap());
+        m.pointer_moved(start);
+        assert!(!m.button(0, true));
+        // A small slip is still a click.
+        m.pointer_moved((start.0 + 2.0, start.1 + 1.0));
+        assert_eq!(m.prefs().position, (0.5, 0.0));
+        // Into the bottom-left corner, and past it.
+        m.pointer_moved((-500.0, 5000.0));
+        assert_eq!(m.prefs().position, (0.0, 1.0));
+        assert!(m.holds_pointer(), "the drag keeps the mouse");
+        // Another button during the drag stays here too.
+        assert_eq!((m.button(1, true), m.button(1, false)), (false, false));
+        assert_eq!(m.shown(), Shown::Pill);
+        m.take_actions();
+        m.pointer_moved((start.0 - 300.0, start.1 + 100.0));
+        assert!(m.take_actions().is_empty());
+        assert!(!m.button(0, false));
+        assert_eq!(m.take_actions(), [Action::Moved]);
+        assert_eq!(m.shown(), Shown::Pill, "a drag is not a click");
+        let r = m.box_rect().unwrap();
+        near((r.x, r.y), (640.0 - PILL.0 / 2.0 - 300.0, MARGIN + 100.0));
+        // The settings open at the same place in their own room.
+        m.toggle();
+        let p = m.box_rect().unwrap();
+        let (fx, fy) = m.prefs().position;
+        assert_eq!((p.x, p.y), (MARGIN + fx as f64 * (1280.0 - 2.0 * MARGIN - PANEL_W), MARGIN + fy as f64 * (800.0 - 2.0 * MARGIN - p.h)));
+        // They drag by their title only.
+        m.pointer_moved(row_point(&m, Row::Codec, false));
+        m.button(0, true);
+        m.pointer_moved((10.0, 10.0));
+        m.button(0, false);
+        assert_eq!(m.box_rect().unwrap(), p);
+        m.pointer_moved((p.x + 20.0, p.y + 10.0));
+        m.button(0, true);
+        m.pointer_moved((p.x + 60.0, p.y + 10.0));
+        m.button(0, false);
+        near((m.box_rect().unwrap().x, 0.0), (p.x + 40.0, 0.0));
+        // A window too narrow for the menu shows it at the left edge, and
+        // its saved place stays.
+        let saved = m.prefs().position;
+        m.resize(200.0, 800.0);
+        assert_eq!((m.box_rect().unwrap().x, m.prefs().position), (MARGIN, saved));
+    }
+
+    #[test]
+    fn the_scene_stays_inside_the_menu() {
+        let t = Instant::now();
+        let mut m = menu();
+        assert_eq!(m.scene(), Scene::default());
+        m.stats(&Stats {
+            fps: 58.0,
+            mbps: 18.44,
+            latency_ms: Some(12.4),
+            handler_ms: 3.0,
+            rtt_ms: Some(1.0),
+            frames_dropped: 10,
+            nacks: 0,
+            keyframe_requests: 0,
+            duplicate_frags: 0,
+            relayed: true,
+        });
+        // The first second has no earlier count of dropped frames to compare with.
+        assert_eq!(m.stats, "Latency 12 ms   58 fps   18.4 Mbit/s   Loss 0.0%   Relay");
+        let s = Stats { fps: 58.0, mbps: 1.0, latency_ms: None, handler_ms: 0.0, rtt_ms: None, frames_dropped: 12, nacks: 0, keyframe_requests: 0, duplicate_frags: 0, relayed: false };
+        m.stats(&s);
+        assert_eq!(m.stats, "Latency -   58 fps   1.0 Mbit/s   Loss 3.3%");
+        show_pill(&mut m, t);
+        m.toggle();
+        let scene = m.scene();
+        let r = m.box_rect().unwrap();
+        assert_eq!(scene.opacity, PANEL_ALPHA);
+        for item in &scene.items {
+            let (Item::Fill { rect, .. } | Item::Text { rect, .. }) = item;
+            assert!(rect.x >= r.x && rect.y >= r.y && rect.x + rect.w <= r.x + r.w && rect.y + rect.h <= r.y + r.h + 0.001, "{item:?}");
+        }
+        let texts: Vec<&str> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect();
+        for row in ROWS {
+            assert!(texts.contains(&row.label()));
+        }
+        assert!(texts.contains(&"Auto") && texts.contains(&"Display") && texts.contains(&"Double Esc"));
+    }
+}

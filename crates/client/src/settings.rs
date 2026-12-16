@@ -112,7 +112,7 @@ fn on_off(b: bool) -> &'static str {
 
 /// Kbit/s as Mbit/s, with no trailing zeros: 20000 is "20", 12500 "12.5".
 pub fn mbit_text(kbps: u32) -> String {
-    if kbps % 1000 == 0 {
+    if kbps.is_multiple_of(1000) {
         (kbps / 1000).to_string()
     } else {
         format!("{}", kbps as f64 / 1000.0)

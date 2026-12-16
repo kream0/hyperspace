@@ -8,6 +8,9 @@ mod headless;
 mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
+// The window's menu, apart from AppKit, so its tests run everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod menu;
 mod relay;
 mod session;
 // The window client reads and writes it; the tests check it everywhere.
