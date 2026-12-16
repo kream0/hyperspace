@@ -793,17 +793,32 @@ impl Displays {
     }
 
     /// The display to capture when a session starts. `--display` does not
-    /// apply while a virtual display stands in.
-    pub fn open(&mut self, cfg: &Config, stop: &AtomicBool) -> Result<Capture, String> {
+    /// apply while a virtual display stands in. `None`: the session was
+    /// stopped meanwhile (a new client replaced it, or it ended); it captures
+    /// nothing and has nothing to log.
+    pub fn open(&mut self, cfg: &Config, stop: &AtomicBool) -> Result<Option<Capture>, String> {
+        let stopped = || stop.load(Ordering::Relaxed);
         if self.policy.decide(false) == Action::Add && !monitor_present() {
             match self.try_add(stop, None) {
-                Ok(cap) => return Ok(cap),
+                Ok(cap) => return Ok(Some(cap)),
                 // The session ends with INIT_FAILED, this line in the log.
                 Err(e @ VddError::SecureDesktop(_)) => return Err(e.line()),
+                Err(VddError::Stopped) => return Ok(None),
                 Err(_) => {}
             }
         }
-        Capture::new(cfg.display)
+        // A stopped session does not capture what Windows keeps of the
+        // monitor either: just after a mode is put back, that ghost refuses
+        // the capture with the same error as the lock screen, and its log
+        // line would blame a lock screen that is not there.
+        if stopped() {
+            return Ok(None);
+        }
+        match Capture::new(cfg.display) {
+            Ok(cap) => Ok(Some(cap)),
+            Err(_) if stopped() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the display captured now is a virtual one.

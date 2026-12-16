@@ -230,7 +230,11 @@ pub fn run(cfg: &Config, req: StreamRequest, ctl: Arc<Control>, sink: Arc<dyn Si
         // Declared before the capture so it is dropped after it: dropping it
         // removes the virtual display, on every way out of here.
         let mut displays = vdisplay::Displays::new(cfg.virtual_display);
-        let mut cap = displays.open(cfg, &ctl.stop)?;
+        let Some(mut cap) = displays.open(cfg, &ctl.stop)? else {
+            // Stopped before it had a display (a new client replaced it, or
+            // it ended): nothing to say.
+            return Ok(());
+        };
         log_capture(&cap, &displays);
         let mut force_software = cfg.encoder == EncoderPref::Software;
         // Bitrate the client last asked for; survives encoder restarts.
