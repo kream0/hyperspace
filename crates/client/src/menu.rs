@@ -220,7 +220,10 @@ impl Row {
 
     fn help(self) -> &'static str {
         match self {
-            Row::Microphone => "Sends this Mac's microphone to the PC while on. Off at every start.",
+            Row::Microphone => {
+                "Sends this Mac's microphone to the PC while on. Turn it on before you press record on the PC. \
+                 Off at every start."
+            }
             Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by a quick reconnect.",
             Row::Fps => "Display follows this screen's refresh rate. Applies by a quick reconnect.",
             Row::Codec => "Auto takes the best one the PC offers. Applies by a quick reconnect.",
@@ -299,7 +302,7 @@ impl MicNote {
             MicNote::Refused => {
                 "macOS refused microphone access: allow your terminal in System Settings > Privacy & Security > Microphone."
             }
-            MicNote::NotTaken => "This PC has no virtual microphone, or its host runs with --mic off.",
+            MicNote::NotTaken => "The PC has no virtual microphone ready: run hyperspace-host --mic-setup on the PC.",
             MicNote::Failed => "This Mac's microphone could not start.",
         }
     }
@@ -1157,8 +1160,9 @@ mod tests {
         assert!(!m.key_down(MenuKey::Up, false, t));
         assert!(!m.key_down(MenuKey::Enter, false, t));
         assert_eq!(m.hint(), Row::Microphone.help());
+        assert!(m.hint().contains("before you press record on the PC"));
         m.set_mic_note(Some(MicNote::NotTaken));
-        assert!(m.hint().contains("no virtual microphone"));
+        assert!(m.hint().contains("no virtual microphone ready: run hyperspace-host --mic-setup on the PC"));
         m.set_mic_note(None);
         assert_eq!(m.hint(), Row::Microphone.help());
     }

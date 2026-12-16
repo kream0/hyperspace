@@ -328,10 +328,11 @@ impl Args {
             // Headless only too: the Mac app must never press keys on the
             // PC for a test.
             test_paste: self.headless && self.test_paste,
-            // The window's first hello never offers the microphone: its
-            // menu asks for a new session (Control::Mic) the first time it
-            // is switched on. Only the headless test tone offers it at once.
-            mic: self.headless && self.mic_tone.is_some(),
+            // The window offers the microphone in every hello: one bit, and
+            // the host's welcome says at once whether its menu can send it.
+            // Nothing is sent before the switch is on. Headless, only the
+            // test tone offers it.
+            mic: !self.headless || self.mic_tone.is_some(),
         }
     }
 
@@ -459,17 +460,17 @@ mod tests {
         assert!(a.session_options(60).test_paste);
     }
 
-    /// The window's hello stays as in 0.5.1 until the microphone is
-    /// switched on in its menu.
+    /// The window offers the microphone in every hello; headless, only the
+    /// test tone does.
     #[test]
-    fn the_mic_is_offered_by_the_headless_test_tone_only() {
+    fn the_mic_is_offered_by_the_window_and_the_headless_test_tone() {
         let mut a = Args::defaults();
+        a.headless = false;
+        assert!(a.session_options(60).mic);
         a.headless = true;
         assert!(!a.session_options(60).mic);
         a.mic_tone = Some(1000);
         assert!(a.session_options(60).mic);
-        a.headless = false;
-        assert!(!a.session_options(60).mic);
     }
 
     #[test]
@@ -610,6 +611,23 @@ mod tests {
         assert_eq!(hello_fields(&a), (60, 0, wire::CODEC_MASK_ALL, 0, hello_fields(&before).4));
         assert!(!matches!(a.session_options(60).clipboard, hyperspace_proto::clip::Setting::Off(_)));
         assert_eq!((a.key_mode, a.fullscreen), (keymap::Mode::CmdAsWin, false));
+    }
+
+    /// The window's hello with no option and no settings file is 0.5.1's
+    /// with one more bit: the microphone offered in its features byte.
+    #[test]
+    fn the_window_s_hello_is_0_5_1_s_and_the_mic_bit() {
+        let mut a = Args::defaults();
+        a.headless = false;
+        a.apply(&settings::parse("").0);
+        let mut o = a.session_options(60);
+        let now = wire::hello(&session::hello_of(&o));
+        o.mic = false;
+        let then = wire::hello(&session::hello_of(&o));
+        assert_eq!(now.len(), then.len());
+        let differ: Vec<u8> = now.iter().zip(&then).filter(|(x, y)| x != y).map(|(x, y)| x ^ y).collect();
+        assert_eq!(differ, [wire::feature::MIC]);
+        assert_eq!(session::hello_of(&o).features, Some(o.clipboard.features()));
     }
 
     #[test]

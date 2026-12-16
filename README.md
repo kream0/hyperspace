@@ -496,7 +496,7 @@ out of the way while you control the PC.
 | Full screen | On, Off | At once |
 | Stats in the title | On, Off | At once |
 | Menu shortcut | Double Esc, Off (`Ctrl+Option+Cmd+M` only) | At once |
-| Microphone | Off, On (see [The microphone](#the-microphone)); off at every start | At once; the first time in a run, a quick reconnect |
+| Microphone | Off, On (see [The microphone](#the-microphone)); off at every start | At once |
 | Disconnect | Ends the session and closes the window | At once |
 
 A quick reconnect starts a new session at once with the new setting: the
@@ -517,19 +517,20 @@ the menu.
 The menu's *Microphone* row sends this Mac's microphone to the PC, where
 programs can record it as a microphone, for a voice message or a call. It
 is off at every start and the menu never remembers it. While it is off, the
-client opens no audio device, asks macOS nothing and sends nothing more
-than without it.
+client opens no audio device, asks macOS nothing and sends nothing: its
+hello only says it can send a microphone (one bit), and the host's answer
+says whether it takes one.
 
 - **Turning it on:** open the settings (`Escape` twice then the *Menu*
   button, or `Ctrl+Option+Cmd+M`) and click *Microphone*. A bar next to the
   switch shows the level, so you can see that it hears you. Click again to
   turn it off: the sound stops at once.
+- **Before you press record on the PC:** turn it on first. A program that
+  is already recording keeps the microphone it started with.
 - **The first time,** macOS asks whether the microphone may be used. The
   answer goes to the terminal app that started the client (Terminal, iTerm
   and so on), not to hyperspace, and macOS remembers it. To change it later:
   System Settings > Privacy & Security > Microphone.
-- **The first time in a run,** the client offers the microphone to the host,
-  which takes a quick reconnect. Later switches are instant.
 - **What is sent:** the Mac's default input, mixed down to mono, as 48 kHz
   16-bit samples: under 1 Mbit/s, only while the switch is on. If that input
   goes away (a headset unplugged), the client starts again on the new
@@ -542,7 +543,7 @@ line under the rows says why:
 | --- | --- |
 | *Answer the macOS dialog…* | macOS is asking; the sound starts once you allow it |
 | *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
-| *This PC has no virtual microphone…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
+| *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
 | *This Mac's microphone could not start.* | No input on this Mac, or macOS could not open it; the client's log says why |
 
 On the PC, the host plays the sound into a virtual microphone (`--mic-device

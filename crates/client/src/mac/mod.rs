@@ -80,9 +80,9 @@ enum UserEvent {
     InputBlocked(bool),
     Stats(Stats),
     /// A new session replaced the last (after a reconnect). `fixed_bitrate`:
-    /// its host takes no bitrate changes. `mic`: once the microphone was
-    /// offered, whether this host took it.
-    Session { relayed: bool, fixed_bitrate: bool, mic: Option<bool> },
+    /// its host takes no bitrate changes. `mic`: its host takes the
+    /// microphone.
+    Session { relayed: bool, fixed_bitrate: bool, mic: bool },
     Ended { exit: Exit, decoded: u64, presented: u64 },
     /// A stop signal came (Ctrl+C, a stop signal or a hangup): stop as a
     /// closed window does. The frames asked for arriving does not send it:
@@ -137,8 +137,6 @@ struct NetHandler {
     last_surface: (u32, u32),
     /// Settings changed in the menu.
     controls: mpsc::Receiver<Control>,
-    /// The microphone was offered: each new session says whether its host took it.
-    mic_asked: bool,
 }
 
 impl Handler for NetHandler {
@@ -190,16 +188,12 @@ impl Handler for NetHandler {
     fn new_session(&mut self, w: &Welcome, relayed: bool) {
         // The new stream starts over with its own parameter sets.
         self.decoder = Decoder::new(w.codec);
-        let mic = self.mic_asked.then(|| crate::mic::granted(w));
+        let mic = crate::mic::granted(w);
         let _ = self.proxy.send_event(UserEvent::Session { relayed, fixed_bitrate: w.max_bitrate_kbps == 0, mic });
     }
 
     fn control(&mut self) -> Option<Control> {
-        let c = self.controls.try_recv().ok();
-        if matches!(c, Some(Control::Mic)) {
-            self.mic_asked = true;
-        }
-        c
+        self.controls.try_recv().ok()
     }
 
     fn idle(&mut self) {
@@ -283,10 +277,8 @@ struct Running {
     mic_capture: Option<mic::Capture>,
     /// The last capture's number.
     mic_next_id: u64,
-    /// The session was asked to offer the microphone to the host.
-    mic_offered: bool,
-    /// Once offered, whether the session's host took the microphone.
-    mic_granted: Option<bool>,
+    /// The session's host takes the microphone: its welcome says so.
+    mic_granted: bool,
     /// macOS's microphone dialog is open.
     mic_asking: bool,
     proxy: EventLoopProxy<UserEvent>,
@@ -405,7 +397,7 @@ impl App {
         let input = Arc::new(InputTx::new(conn.link.clone()));
         // Nothing goes to the microphone's session before it is switched on.
         let mic_sessions = Arc::new(crate::mic::Sessions::default());
-        mic_sessions.connected(&conn);
+        let mic_granted = mic_sessions.connected(&conn);
         let net = {
             let (input, shared, proxy) = (input.clone(), shared.clone(), self.proxy.clone());
             let sessions = mic_sessions.clone();
@@ -428,7 +420,6 @@ impl App {
                         print_stats,
                         last_surface: (0, 0),
                         controls: control_rx,
-                        mic_asked: false,
                     };
                     let mut on_connect = |c: &session::Connection| {
                         args.remember(c);
@@ -477,8 +468,7 @@ impl App {
             mic_tx: None,
             mic_capture: None,
             mic_next_id: 0,
-            mic_offered: false,
-            mic_granted: None,
+            mic_granted,
             mic_asking: false,
             proxy: self.proxy.clone(),
         })
@@ -603,11 +593,14 @@ impl Running {
         self.overlay.draw(&self.menu.scene(), self.window.scale_factor());
     }
 
-    /// The menu's microphone switch. On, it goes through macOS's permission,
-    /// then the host's, before anything is captured.
+    /// The menu's microphone switch. On, it needs the host to take it, then
+    /// macOS's permission, before anything is captured.
     fn mic_switch(&mut self, on: bool) {
         if !on {
             return self.mic_stop();
+        }
+        if !self.mic_granted {
+            return self.mic_not_taken();
         }
         match mic::access() {
             mic::Access::Granted => self.mic_want(),
@@ -648,29 +641,26 @@ impl Running {
         }
     }
 
-    /// macOS allows the microphone: capture it if the host takes it, or offer
-    /// it to the host first (the session reconnects once).
+    /// macOS allows the microphone: capture it if the session's host takes it.
     fn mic_want(&mut self) {
-        match self.mic_granted {
-            Some(true) => self.mic_start(),
-            Some(false) => {
-                self.menu.set_mic(false);
-                self.menu.set_mic_note(Some(MicNote::NotTaken));
-            }
-            None => {
-                if !self.mic_offered {
-                    self.mic_offered = true;
-                    log!("offering the microphone to the host: the session reconnects");
-                    let _ = self.controls.send(Control::Mic);
-                }
-            }
+        if self.mic_granted {
+            self.mic_start();
+        } else {
+            self.mic_not_taken();
         }
     }
 
-    /// A new session, after the microphone was offered: `granted` says
-    /// whether its host took it.
+    /// The switch goes back off: the host does not take the microphone.
+    fn mic_not_taken(&mut self) {
+        log!("the host does not take the microphone");
+        self.menu.set_mic(false);
+        self.menu.set_mic_note(Some(MicNote::NotTaken));
+    }
+
+    /// A new session (after a reconnect): `granted` says whether its host
+    /// takes the microphone.
     fn mic_session(&mut self, granted: bool) {
-        self.mic_granted = Some(granted);
+        self.mic_granted = granted;
         // Off, or still waiting for macOS: the switch decides later.
         if !self.menu.mic() || self.mic_asking {
             return;
@@ -679,9 +669,7 @@ impl Running {
             self.mic_start();
         } else {
             self.mic_stop();
-            log!("the host does not take the microphone");
-            self.menu.set_mic(false);
-            self.menu.set_mic_note(Some(MicNote::NotTaken));
+            self.mic_not_taken();
         }
     }
 
@@ -1018,9 +1006,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Session { relayed, fixed_bitrate, mic } => {
                 r.menu.session(fixed_bitrate);
-                if let Some(granted) = mic {
-                    r.mic_session(granted);
-                }
+                r.mic_session(mic);
                 r.relayed = relayed;
                 r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
                 r.window.set_title(&r.title);

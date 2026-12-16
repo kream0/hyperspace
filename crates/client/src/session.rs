@@ -207,20 +207,25 @@ fn through_tunnel(iface: &str, relay_set: bool) -> String {
     )
 }
 
-/// Connect: authenticate with the pairing key over whichever address answers
-/// first, then wait for the host to start its stream. With a relay, its link
-/// starts at once and joins the race after the direct addresses' head start
-/// (at once if there is no direct address, or if the relay carried the last
-/// session); if the host answers directly, the link closes.
-pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, String> {
-    let hello = wire::hello(&Hello {
+/// The hello these options send.
+pub fn hello_of(opts: &Options) -> Hello {
+    Hello {
         nonce: 0,
         codecs: opts.codecs,
         fps: opts.fps,
         bitrate_kbps: opts.bitrate_kbps,
         max_datagram: opts.max_datagram,
         features: Some(opts.clipboard.features() | if opts.mic { wire::feature::MIC } else { 0 }),
-    });
+    }
+}
+
+/// Connect: authenticate with the pairing key over whichever address answers
+/// first, then wait for the host to start its stream. With a relay, its link
+/// starts at once and joins the race after the direct addresses' head start
+/// (at once if there is no direct address, or if the relay carried the last
+/// session); if the host answers directly, the link closes.
+pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool) -> Result<Connection, String> {
+    let hello = wire::hello(&hello_of(opts));
     let mut init = Initiator::new(&opts.key, &hello);
     let mut socks: Vec<(UdpSocket, SocketAddr)> = Vec::new();
     let add = |socks: &mut Vec<(UdpSocket, SocketAddr)>, addr: SocketAddr| {
@@ -660,10 +665,6 @@ pub enum Control {
     Fps(u16),
     Codecs(u8),
     Clipboard(Setting),
-    /// Offer the microphone from now on: a new session, once. After that,
-    /// switching it off and on is the client's alone (bursts in the same
-    /// stream), so the hello stays as it is.
-    Mic,
 }
 
 impl Control {
@@ -674,7 +675,6 @@ impl Control {
             Control::Fps(f) => opts.fps = *f,
             Control::Codecs(c) => opts.codecs = *c,
             Control::Clipboard(s) => opts.clipboard = s.clone(),
-            Control::Mic => opts.mic = true,
         }
     }
 }
@@ -1053,7 +1053,6 @@ fn receive_loop(
                     BitratePlan::Reconnect => retune = true,
                     BitratePlan::Fixed => log!("bitrate set in the menu: this host keeps its own"),
                 },
-                Control::Mic if opts.mic => {}
                 _ => retune = true,
             }
             changes.push(c);
@@ -1463,14 +1462,12 @@ mod tests {
             Control::Fps(30),
             Control::Codecs(1),
             Control::Clipboard(Setting::Off("test")),
-            Control::Mic,
         ];
         for c in changes {
             c.apply(&mut opts);
         }
         assert_eq!((opts.bitrate_kbps, opts.fps, opts.codecs), (20_000, 30, 1));
         assert!(matches!(opts.clipboard, Setting::Off("test")));
-        assert!(opts.mic);
     }
 
     #[test]
