@@ -816,13 +816,14 @@ side. The pipeline only runs while a client is connected.
 - The cursor image is resampled to match the video scale, so it can look
   slightly soft on Retina displays.
 - The protocol version has not changed since 0.3.0: host and client
-  versions 0.3.0 to 0.5.1 should connect to each other, but this has not
+  versions 0.3.0 to 0.6.0 should connect to each other, but this has not
   been tried with older binaries, apart from a 0.5.0 test client with the
   published 0.4.0 host in an automated test. Updating both brings every
   fix; the notice of refused mouse and keyboard needs both at 0.3.2 or
   later, and clipboard sharing needs both at 0.4.0 or later (with an older
-  side the clipboard is off). For any other pair, keep the host and the
-  client on the same version.
+  side the clipboard is off). The microphone needs both at 0.6.0 or later
+  (with an older host, the client's Microphone switch turns off). For any
+  other pair, keep the host and the client on the same version.
 
 ## Building
 
