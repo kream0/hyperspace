@@ -228,6 +228,28 @@ pub fn connect(opts: &Options, relay: Option<&mut Relay>, stop: &AtomicBool) -> 
     try_connect(opts, relay, stop).map_err(Failed::text)
 }
 
+/// The window's first [`connect`]. If the host refuses the hello (it cannot
+/// start a stream with these settings) and `fallback` is given, the connect
+/// goes once more with it: the same hello without the saved settings. The
+/// flag says the session runs on the fallback.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn connect_at_launch(
+    opts: &Options,
+    fallback: Option<&Options>,
+    mut relay: Option<&mut Relay>,
+    stop: &AtomicBool,
+) -> Result<(Connection, bool), String> {
+    match (try_connect(opts, relay.as_deref_mut(), stop), fallback) {
+        (Ok(conn), _) => Ok((conn, false)),
+        (Err(Failed::Refused(e)), Some(fallback)) => {
+            log!("{e}");
+            log!("connecting again without the saved settings");
+            try_connect(fallback, relay, stop).map(|conn| (conn, true)).map_err(Failed::text)
+        }
+        (Err(e), _) => Err(e.text()),
+    }
+}
+
 /// Why a connect failed.
 #[derive(Debug, PartialEq, Eq)]
 enum Failed {
@@ -1747,6 +1769,116 @@ mod tests {
             assert!(matches!(refusal(reason), Failed::Other(_)), "{reason}");
         }
         assert_eq!(Failed::from("stopped").text(), "stopped");
+    }
+
+    /// A host on the loopback: it answers each hello with the goodbye
+    /// `answer` gives, or else with a welcome, and keeps every hello it saw.
+    struct FakeHost {
+        addr: SocketAddr,
+        hellos: Arc<Mutex<Vec<Hello>>>,
+        done: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeHost {
+        fn start(answer: fn(&Hello) -> Option<u8>) -> FakeHost {
+            let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            let addr = sock.local_addr().unwrap();
+            let (hellos, done) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+            let (key, seen, end) = (options().key, hellos.clone(), done.clone());
+            let thread = std::thread::spawn(move || {
+                // Each client socket's session, and the goodbye it gets.
+                let mut peers: Vec<(SocketAddr, secure::Session, Option<u8>)> = Vec::new();
+                let (mut buf, mut plain, mut out) = ([0u8; 2048], Vec::new(), Vec::new());
+                while !end.load(Ordering::Relaxed) {
+                    let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                    if let Some((_, session, goodbye)) = peers.iter().find(|(p, ..)| *p == from) {
+                        // A resent handshake does not open: only a request does.
+                        if session.open(&buf[..n], &mut plain) == Some(&wire::req_welcome()[..]) {
+                            let reply = match goodbye {
+                                Some(reason) => wire::bye(*reason).to_vec(),
+                                None => wire::welcome(&welcome(8_000, 40_000)),
+                            };
+                            session.seal(&reply, &mut out);
+                            sock.send_to(&out, from).unwrap();
+                        }
+                        continue;
+                    }
+                    let Some((responder, payload)) = secure::Responder::accept(&key, &buf[..n]) else { continue };
+                    let Some(Packet::Hello(hello)) = wire::parse(&payload) else { continue };
+                    let (session, reply) = responder.finish(&wire::accept(wire::ACCEPT_OK));
+                    sock.send_to(&reply, from).unwrap();
+                    peers.push((from, session, answer(&hello)));
+                    seen.lock().unwrap().push(hello);
+                }
+            });
+            FakeHost { addr, hellos, done, thread: Some(thread) }
+        }
+
+        fn options(&self, codecs: u8) -> Options {
+            Options { candidates: vec![self.addr], codecs, ..options() }
+        }
+
+        /// The codecs each hello offered, in order.
+        fn offered(&self) -> Vec<u8> {
+            self.hellos.lock().unwrap().iter().map(|h| h.codecs).collect()
+        }
+    }
+
+    impl Drop for FakeHost {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// A host held to H.264: it cannot start a stream for a hello that
+    /// offers only HEVC.
+    fn h264_only(h: &Hello) -> Option<u8> {
+        (h.codecs & wire::Codec::H264.mask() == 0).then_some(bye::INIT_FAILED)
+    }
+
+    #[test]
+    fn a_saved_setting_the_host_refuses_at_launch_falls_back_to_the_defaults() {
+        let (hevc, all, stop) = (wire::Codec::Hevc.mask(), wire::CODEC_MASK_ALL, AtomicBool::new(false));
+        let host = FakeHost::start(h264_only);
+        let (saved, defaults) = (host.options(hevc), host.options(all));
+        let (conn, fell_back) = connect_at_launch(&saved, Some(&defaults), None, &stop).unwrap();
+        assert!(fell_back);
+        assert_eq!(conn.welcome, welcome(8_000, 40_000));
+        assert_eq!(host.offered(), [hevc, all]);
+        // A host that takes the saved settings: no second hello.
+        let host = FakeHost::start(|_| None);
+        let (saved, defaults) = (host.options(hevc), host.options(all));
+        let (_, fell_back) = connect_at_launch(&saved, Some(&defaults), None, &stop).unwrap();
+        assert!(!fell_back);
+        assert_eq!(host.offered(), [hevc]);
+    }
+
+    #[test]
+    fn only_a_refused_hello_with_saved_settings_goes_again_at_launch() {
+        let (hevc, all, stop) = (wire::Codec::Hevc.mask(), wire::CODEC_MASK_ALL, AtomicBool::new(false));
+        let refused = format!("host refused the connection: {}", bye::describe(bye::INIT_FAILED));
+        // The saved settings are the defaults: nothing to fall back to.
+        let host = FakeHost::start(h264_only);
+        let err = connect_at_launch(&host.options(hevc), None, None, &stop).err();
+        assert_eq!(err, Some(refused.clone()));
+        assert_eq!(host.offered(), [hevc]);
+        // Another goodbye says nothing about the settings: no second hello.
+        let host = FakeHost::start(|_| Some(bye::VERSION_MISMATCH));
+        let (saved, defaults) = (host.options(hevc), host.options(all));
+        let err = connect_at_launch(&saved, Some(&defaults), None, &stop).err();
+        assert_eq!(err, Some(format!("host refused the connection: {}", bye::describe(bye::VERSION_MISMATCH))));
+        assert_eq!(host.offered(), [hevc]);
+        // Refused with the defaults too: that refusal ends the launch.
+        let host = FakeHost::start(|_| Some(bye::INIT_FAILED));
+        let (saved, defaults) = (host.options(hevc), host.options(all));
+        let err = connect_at_launch(&saved, Some(&defaults), None, &stop).err();
+        assert_eq!(err, Some(refused));
+        assert_eq!(host.offered(), [hevc, all]);
     }
 
     #[test]
