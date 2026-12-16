@@ -6,9 +6,14 @@ use crate::Args;
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::Frame;
 use hyperspace_proto::input::InputEvent;
-use hyperspace_proto::wire::Welcome;
+use hyperspace_proto::mic::{sample_from_f32, Cutter, SAMPLE_RATE};
+use hyperspace_proto::secure::DATA_OVERHEAD;
+use hyperspace_proto::wire::{feature, Welcome, FRAG_HEADER_LEN};
 use hyperspace_proto::{annexb, log, Codec};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Ends the session: the client says goodbye to the host, then exits. Set
 /// by Ctrl+C (or a stop signal, a hangup, closing the console window, a
@@ -143,6 +148,7 @@ fn run_client(args: &Args) -> i32 {
     };
     args.remember(&conn);
     log_connected(&conn);
+    let mut tone = args.mic_tone.and_then(|hz| Tone::start(hz, &conn));
     let w = conn.welcome;
     let input = InputTx::new(conn.link.clone());
     if args.test_input {
@@ -170,9 +176,19 @@ fn run_client(args: &Args) -> i32 {
     let mut on_connect = |c: &session::Connection| {
         args.remember(c);
         log_connected(c);
+        if let Some(hz) = args.mic_tone {
+            // Each session has its own link, and the host its own stream.
+            if let Some(t) = tone.take() {
+                t.finish();
+            }
+            tone = Tone::start(hz, c);
+        }
     };
     let keyframes = args.test_keyframes.then_some(150_000);
     let exit = session::run_sessions(&opts, conn, &input, stop, &mut h, keyframes, relay.as_mut(), &mut on_connect);
+    if let Some(t) = tone.take() {
+        t.finish();
+    }
     log!(
         "{}: {} frames ({} invalid), {} dropped, {} nacks, {} keyframe requests, {} cursor shapes, input acked: {}",
         hyperspace_bridge::clause(&exit.describe()),
@@ -192,6 +208,108 @@ fn run_client(args: &Args) -> i32 {
     } else {
         1
     }
+}
+
+/// Testing (--mic-tone): a tone sent as the microphone, in bursts of 0.6 s
+/// once a second, as someone pressing record and letting go would. At half
+/// scale, the host's burst lines read "level -9.0 dBFS, peak -6.0 dBFS".
+struct Tone {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<(u64, u64)>>,
+}
+
+/// The tone's pace: one packet's worth of samples (10 ms) at a time.
+const TONE_TICK: Duration = Duration::from_millis(10);
+const TONE_TICK_SAMPLES: usize = 480;
+/// Ticks of a burst (0.6 s: 600 whole periods at 1000 Hz), and of a burst
+/// and the pause after it.
+const TONE_ON: u64 = 60;
+const TONE_CYCLE: u64 = 100;
+
+impl Tone {
+    /// Start sending in this session, if the host took the microphone.
+    fn start(hz: u32, conn: &session::Connection) -> Option<Tone> {
+        if !conn.welcome.features.is_some_and(|f| f & feature::MIC != 0) {
+            log!("mic: not taken by the host");
+            return None;
+        }
+        let datagram = usize::from(conn.welcome.chunk) + DATA_OVERHEAD + FRAG_HEADER_LEN;
+        let link = conn.link.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new().name("mic-tone".into()).spawn(move || {
+            let stopped = || flag.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed);
+            tone(hz, datagram, &stopped, &mut |p| link.send(p))
+        });
+        match thread {
+            Ok(thread) => {
+                log!("mic: on, sending a {hz} Hz test tone in bursts");
+                Some(Tone { stop, thread: Some(thread) })
+            }
+            Err(e) => {
+                log!("mic: cannot start the test tone: {e}");
+                None
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some((bursts, packets)) = self.thread.take().and_then(|t| t.join().ok()) {
+            log!("mic: sent {bursts} bursts of the test tone, {packets} packets");
+        }
+    }
+}
+
+/// `out.len()` samples of a `hz` tone at half scale, from sample `at` of
+/// the burst.
+fn tone_samples(hz: u32, at: u64, out: &mut [i16]) {
+    let rate = u64::from(SAMPLE_RATE);
+    for (n, s) in (at..).zip(out.iter_mut()) {
+        // Exact phase however long the burst: the fraction of a period.
+        let phase = (n * u64::from(hz) % rate) as f64 / rate as f64;
+        *s = sample_from_f32((0.5 * (std::f64::consts::TAU * phase).sin()) as f32);
+    }
+}
+
+/// Send the tone until `stopped`: every second a burst of 0.6 s, packet by
+/// packet at the pace of a microphone, ended by its LAST packet. A stop
+/// mid-burst sends no LAST: the session is ending. Returns the bursts begun
+/// and the packets sent.
+fn tone(hz: u32, datagram: usize, stopped: &dyn Fn() -> bool, send: &mut dyn FnMut(&[u8])) -> (u64, u64) {
+    let mut cutter = Cutter::new(datagram);
+    let mut samples = [0i16; TONE_TICK_SAMPLES];
+    let (mut bursts, mut packets) = (0, 0);
+    let mut count = |p: &[u8]| {
+        packets += 1;
+        send(p);
+    };
+    let mut next = Instant::now();
+    let mut tick = 0u64;
+    while !stopped() {
+        let at = tick % TONE_CYCLE;
+        if at < TONE_ON {
+            if at == 0 {
+                bursts += 1;
+            }
+            tone_samples(hz, at * TONE_TICK_SAMPLES as u64, &mut samples);
+            cutter.push(&samples, &mut count);
+            if at == TONE_ON - 1 {
+                cutter.end(&mut count);
+            }
+        }
+        tick += 1;
+        next += TONE_TICK;
+        let now = Instant::now();
+        match next.checked_duration_since(now) {
+            Some(wait) => std::thread::sleep(wait),
+            // Far behind (the machine stalled): go on from now, as a
+            // microphone that skipped would.
+            None if now.duration_since(next) > 10 * TONE_TICK => next = now,
+            None => {}
+        }
+    }
+    (bursts, packets)
 }
 
 /// Ctrl+C and the like set STOP instead of killing the process, so the host
@@ -605,5 +723,63 @@ mod tests {
         assert_eq!(stopped_before_session(Some(0)), 0);
         assert_eq!(stopped_before_session(Some(1)), 1);
         assert_eq!(stopped_before_session(Some(180)), 1);
+    }
+
+    #[test]
+    fn the_test_tone_is_half_scale() {
+        use hyperspace_proto::mic::Level;
+        // Whole periods of 1000 Hz (48 samples): a quarter in is the peak,
+        // exactly.
+        let mut out = vec![0i16; 4800];
+        tone_samples(1000, 0, &mut out);
+        assert_eq!(out[12], 16384);
+        assert_eq!(out[36], -16384);
+        assert_eq!(out.iter().map(|s| s.unsigned_abs()).max(), Some(16384));
+        let mut level = Level::default();
+        out.iter().for_each(|&s| level.add(s));
+        assert_eq!(level.to_string(), "level -9.0 dBFS, peak -6.0 dBFS");
+        // Far into a burst the phase is still exact.
+        let mut far = vec![0i16; 48];
+        tone_samples(1000, 48 * 1_000_000, &mut far);
+        assert_eq!(far, out[..48]);
+    }
+
+    /// A MIC packet as sent: its start, its samples, whether it is the LAST.
+    type Sent = (u32, usize, bool);
+
+    /// Sends the tone into a list until `until` says stop, as the session's
+    /// link would.
+    fn record(until: fn(&[Sent]) -> bool) -> (Vec<Sent>, (u64, u64), Duration) {
+        use hyperspace_proto::wire::{self, Packet};
+        let sent = std::cell::RefCell::new(Vec::new());
+        let t = Instant::now();
+        let stopped = || until(&sent.borrow());
+        let counts = tone(1000, 1200, &stopped, &mut |p| match wire::parse(p) {
+            Some(Packet::Mic(m)) => sent.borrow_mut().push((m.start, m.pcm16_len(), m.last)),
+            _ => panic!("not a MIC packet"),
+        });
+        (sent.into_inner(), counts, t.elapsed())
+    }
+
+    #[test]
+    fn a_burst_of_the_test_tone_is_0_6_s_in_packets_of_10_ms_then_its_end() {
+        let (sent, counts, took) = record(|s| s.last().is_some_and(|p| p.2));
+        // 60 full packets, then the end with nothing held: an empty LAST.
+        assert_eq!(sent.len(), 61, "{sent:?}");
+        for (i, p) in sent[..60].iter().enumerate() {
+            assert_eq!(*p, (480 * i as u32, 480, false));
+        }
+        assert_eq!(sent[60], (28_800, 0, true));
+        assert_eq!(counts, (1, 61));
+        // At the pace of a microphone, not all at once.
+        assert!(took >= Duration::from_millis(590), "{took:?}");
+    }
+
+    #[test]
+    fn a_stop_mid_burst_sends_no_end() {
+        let (sent, counts, _) = record(|s| s.len() == 10);
+        assert_eq!(sent.len(), 10);
+        assert!(sent.iter().all(|p| !p.2));
+        assert_eq!(counts, (1, 10));
     }
 }

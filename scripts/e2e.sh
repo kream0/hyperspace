@@ -826,10 +826,12 @@ clip_says() { # text-bytes image-bytes: how a log line names that copy (an ERE)
   fi
 }
 clip_host() { # name port ready-ERE host-args...: a host sharing the seam in $LOGS/<name>-host, until its log shows ready-ERE
+  # With MIC_SEAM set, it takes the microphone into the test sink too.
   local name=$1 port=$2 ready=$3
   shift 3
   mkdir -p "$LOGS/$name-host"
-  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-host" HYPERSPACE_LOG_INPUT=1 "$BIN/hyperspace-host" --file testdata/testsrc_720p.h264 --port "$port" \
+  HYPERSPACE_TEST_CLIPBOARD="$LOGS/$name-host" HYPERSPACE_LOG_INPUT=1 HYPERSPACE_TEST_MIC="${MIC_SEAM:-}" \
+    "$BIN/hyperspace-host" --file testdata/testsrc_720p.h264 --port "$port" \
     --no-upnp --no-dht --bitrate 32 "$@" >"$LOGS/$name.host.log" 2>&1 &
   HOST_PID=$!
   clip_until 10 "$LOGS/$name.host.log" "$ready" || ERRS+="  $name.host.log: no \"$ready\" within 10 s"$'\n'
@@ -1184,6 +1186,57 @@ echo "$((SECONDS - T)) s"
 end_case $N "$LOGS/$N.client.log" "$LOGS/$N.host.log" "$LOGS/clip.relay.log"
 echo "clipboard cases: $((SECONDS - CLIP_T0)) s"
 
+# The microphone, client to host: a headless client sends a test tone in
+# bursts of 0.6 s once a second. Only counts and levels are logged, so a
+# tone at half scale proves each burst arrived whole and in order.
+MIC_T0=$SECONDS
+echo "=== mic-on (--mic-tone into the host's test sink: each burst arrives whole, at the tone's level)"
+T=$SECONDS
+MIC_SEAM=1
+clip_direct_host mic-on 45993
+MIC_SEAM=
+clip_client mic-on 127.0.0.1:45993 --config-dir "$LOGS/cc-mic-on" --mic-tone 1000
+clip_until 15 "$LOGS/mic-on.host.log" "mic: burst [0-9]+ ended after" 3 || ERRS+="  mic-on.host.log: 3 bursts did not end within 15 s"$'\n'
+clip_stop
+[ "$RC" = 0 ] || ERRS+="  client exited with $RC"$'\n'
+clip_until 10 "$LOGS/mic-on.host.log" "session [0-9]+ ended" || ERRS+="  mic-on.host.log: the session did not end"$'\n'
+expect "$LOGS/mic-on.client.log" "CLIENT OK" "CLIENT OK"
+expect "$LOGS/mic-on.host.log" "disconnected: peer quit" "a clean goodbye"
+expect "$LOGS/mic-on.client.log" "mic: on, sending a 1000 Hz test tone in bursts$" "the client's mic line"
+expect "$LOGS/mic-on.client.log" "mic: sent [0-9]+ bursts of the test tone, [0-9]+ packets$" "the client's tone totals"
+expect "$LOGS/mic-on.host.log" "mic: on, into a test sink that plays nothing \(HYPERSPACE_TEST_MIC\)$" "the host's mic line"
+expect "$LOGS/mic-on.host.log" "mic: burst 1 started$" "the first burst's start"
+# Nothing lost or out of order on loopback; the sink's pace is not the
+# client's, so underruns and drops are not counted on.
+whole=$(clip_count "$LOGS/mic-on.host.log" "mic: burst [0-9]+ ended after [0-9.]+s: [0-9]+ packets, 0 late, 0 gaps \(0 ms of silence\), [0-9]+ underruns, [0-9]+ ms dropped; level -9\.0 dBFS, peak -6\.0 dBFS$")
+[ "${whole:-0}" -ge 3 ] || ERRS+="  mic-on.host.log: ${whole:-0} bursts ended whole at the tone's level, not 3 or more"$'\n'
+reject "$LOGS/mic-on.host.log" "mic: burst [0-9]+ (cut short|unplayed)" "a burst cut short or unplayed"
+expect "$LOGS/mic-on.host.log" "session [0-9]+ ended .*; mic: [0-9]+ bursts, [0-9]+ packets, 0 late, 0 gaps$" "the mic totals on the end line"
+grep -h "mic: " "$LOGS/mic-on.client.log" "$LOGS/mic-on.host.log" || true
+stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case mic-on "$LOGS/mic-on.client.log" "$LOGS/mic-on.host.log"
+
+echo "=== mic-none (--mic-tone to a host with no virtual microphone: both sides say so, the session goes on)"
+T=$SECONDS
+clip_direct_host mic-none 45994
+clip_client mic-none 127.0.0.1:45994 --config-dir "$LOGS/cc-mic-none" --frames 60 --mic-tone 1000
+for _ in $(seq 300); do kill -0 "$CLIENT_PID" 2>/dev/null || break; sleep 0.1; done
+clip_stop
+[ "$RC" = 0 ] || ERRS+="  client exited with $RC"$'\n'
+clip_until 10 "$LOGS/mic-none.host.log" "session [0-9]+ ended" || ERRS+="  mic-none.host.log: the session did not end"$'\n'
+expect "$LOGS/mic-none.client.log" "CLIENT OK" "CLIENT OK"
+expect "$LOGS/mic-none.client.log" "mic: not taken by the host$" "the client's not-taken line"
+expect "$LOGS/mic-none.host.log" "mic: not available: this host has no virtual microphone to play it into$" "the host's not-available line"
+reject "$LOGS/mic-none.client.log" "mic: on" "the tone on"
+reject "$LOGS/mic-none.host.log" "mic: burst" "a burst"
+reject "$LOGS/mic-none.host.log" "; mic: " "mic totals on the end line"
+grep -h "mic: " "$LOGS/mic-none.client.log" "$LOGS/mic-none.host.log" || true
+stop_pid $HOST_PID
+echo "$((SECONDS - T)) s"
+end_case mic-none "$LOGS/mic-none.client.log" "$LOGS/mic-none.host.log"
+echo "mic cases: $((SECONDS - MIC_T0)) s"
+
 # These hosts never watch for refused input (only a Windows host does), so
 # no client may say the PC refuses the remote mouse and keyboard. A failure
 # here is recorded, not fatal at once, so the summary below still lists the
@@ -1196,6 +1249,17 @@ if [ -n "$refused" ]; then
   CHECKS_FAILED+=" refused-input"
 else
   echo "no client said the PC refuses the remote mouse and keyboard ($(ls "$LOGS"/*client.log | wc -l) client logs)"
+fi
+
+# Only the mic cases' clients offer the microphone: no other host has
+# anything to say about it.
+mic_said=$(grep -lE "(^|[^a-z])mic: " "$LOGS"/*.host.log | grep -v "/mic-[a-z]*\.host\.log$" || true)
+if [ -n "$mic_said" ]; then
+  echo "FAILED: a host with no microphone offered says something about it:"
+  for f in $mic_said; do echo "  $(basename "$f")"; done
+  CHECKS_FAILED+=" mic-unoffered"
+else
+  echo "no host spoke of a microphone no client offered ($(ls "$LOGS"/*.host.log | wc -l) host logs)"
 fi
 
 # No copied content in any file but the copies themselves: the marker that
@@ -1224,7 +1288,7 @@ else
 fi
 
 FAILED=
-if [ -n "$RELAY_FAILED" ]; then echo "FAILED relay or clipboard cases:$RELAY_FAILED"; FAILED=1; fi
+if [ -n "$RELAY_FAILED" ]; then echo "FAILED relay, clipboard or mic cases:$RELAY_FAILED"; FAILED=1; fi
 if [ -n "$CHECKS_FAILED" ]; then echo "FAILED checks:$CHECKS_FAILED"; FAILED=1; fi
 [ -z "$FAILED" ] || exit 1
 echo "ALL E2E TESTS PASSED"

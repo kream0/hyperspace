@@ -53,6 +53,7 @@ OPTIONS:
     --frames <N>          Exit after N frames (testing)
     --test-input          Headless: send a few synthetic input events
     --test-keyframes      Headless: request a keyframe every 150 ms
+    --mic-tone <HZ>       Headless: send a test tone as the microphone, in bursts
     -h, --help            Show this help
     -V, --version         Show version
 
@@ -102,10 +103,20 @@ pub struct Args {
     /// The test paste's variable is set (session::TEST_PASTE_ENV); only a
     /// headless client acts on it.
     pub test_paste: bool,
+    /// Headless: the test tone sent as the microphone (--mic-tone), in Hz.
+    pub mic_tone: Option<u32>,
     /// The relay to fall back on (canonical address), if any.
     pub relay: Option<String>,
     /// The relay entry of the saved pairing string, kept when it is updated.
     pub pairing_relay: Option<String>,
+}
+
+/// The --mic-tone frequency: an audible one, in whole Hz.
+fn mic_tone(v: &str) -> Result<u32, String> {
+    match v.parse() {
+        Ok(hz @ 20..=20_000) => Ok(hz),
+        _ => Err("--mic-tone is a frequency in Hz (20 to 20000)".to_string()),
+    }
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
@@ -183,6 +194,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "--frames" => a.frames = Some(val("--frames")?.parse().map_err(|_| "invalid --frames")?),
             "--test-input" => a.test_input = true,
             "--test-keyframes" => a.test_keyframes = true,
+            "--mic-tone" => a.mic_tone = Some(mic_tone(&val("--mic-tone")?)?),
             // Not in the help: e2e only. Ends the first session 2 s in
             // without a goodbye, so the client connects again (with a relay).
             "--test-reconnect" => a.test_reconnect = true,
@@ -288,6 +300,7 @@ impl Args {
             test_keyframes: false,
             test_reconnect: false,
             test_paste: false,
+            mic_tone: None,
             relay: None,
             pairing_relay: None,
         }
@@ -311,6 +324,9 @@ impl Args {
             // Headless only too: the Mac app must never press keys on the
             // PC for a test.
             test_paste: self.headless && self.test_paste,
+            // The window does not send the microphone yet: only the
+            // headless test tone offers it.
+            mic: self.headless && self.mic_tone.is_some(),
         }
     }
 
@@ -436,6 +452,36 @@ mod tests {
         assert!(!a.session_options(60).test_paste);
         a.headless = true;
         assert!(a.session_options(60).test_paste);
+    }
+
+    #[test]
+    fn the_mic_is_offered_by_the_headless_test_tone_only() {
+        let mut a = Args::defaults();
+        a.headless = true;
+        assert!(!a.session_options(60).mic);
+        a.mic_tone = Some(1000);
+        assert!(a.session_options(60).mic);
+        a.headless = false;
+        assert!(!a.session_options(60).mic);
+    }
+
+    #[test]
+    fn the_mic_tone_is_an_audible_frequency() {
+        let dir = scratch_dir("mic-tone");
+        let p = Pairing { key: Key::from_bytes([8; 32]), addrs: vec!["192.0.2.10/45800".into()] };
+        p.save(&dir.join("host.txt")).unwrap();
+        let d = dir.to_str().unwrap();
+        let tone = |v: &str| parse(&["--config-dir", d, "--mic-tone", v]).map(|a| a.and_then(|a| a.mic_tone));
+        assert_eq!(tone("1000"), Ok(Some(1000)));
+        assert_eq!(tone("20"), Ok(Some(20)));
+        assert_eq!(tone("20000"), Ok(Some(20_000)));
+        let refused = Err("--mic-tone is a frequency in Hz (20 to 20000)".to_string());
+        for v in ["19", "20001", "0", "-5", "440.5", "loud", ""] {
+            assert_eq!(tone(v), refused, "{v:?}");
+        }
+        assert_eq!(parse(&["--config-dir", d, "--mic-tone"]).err().as_deref(), Some("--mic-tone needs a value"));
+        assert_eq!(parse(&["--config-dir", d]).map(|a| a.and_then(|a| a.mic_tone)), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

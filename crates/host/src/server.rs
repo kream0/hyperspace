@@ -11,6 +11,7 @@
 
 use crate::focus::{self, FocusWatch};
 use crate::inject::{new_injector, Injector};
+use crate::mic::{self, MicSession};
 use crate::pipeline::{self, Config, Control, Sink, StreamInfo, StreamRequest};
 use hyperspace_proto::clip::{self, Arrival, Incoming, Setting, Share};
 use hyperspace_proto::clock::now_us;
@@ -163,15 +164,25 @@ impl Repairs {
 /// keyframes beside the frames), without the rises of the 5-second line.
 /// `blocked_events` of the input events (keys, clicks, wheel turns) went to
 /// a window with higher rights, which Windows keeps them from. `clip`: the
-/// clipboard's totals, when the session shared it.
-fn ended_line(session: u32, secs: f64, st: &Stats, input_events: u64, blocked_events: u64, clip: Option<&str>) -> String {
+/// clipboard's totals, when the session shared it; `mic`: the microphone's,
+/// when the host took it.
+fn ended_line(
+    session: u32,
+    secs: f64,
+    st: &Stats,
+    input_events: u64,
+    blocked_events: u64,
+    clip: Option<&str>,
+    mic: Option<&str>,
+) -> String {
     let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
     let r = Repairs::now(st);
     let input = focus::input_events_text(input_events, blocked_events);
     let clip = clip.map(|t| format!("; clipboard: {t}")).unwrap_or_default();
+    let mic = mic.map(|t| format!("; mic: {t}")).unwrap_or_default();
     format!(
         "session {session} ended after {secs:.1}s: {} frames ({} keyframes), {:.1} MB, {} retransmits, \
-         {input}, {} keyframe requests, {} resend requests, {} too old to resend{clip}",
+         {input}, {} keyframe requests, {} resend requests, {} too old to resend{clip}{mic}",
         n(&st.frames),
         r.keyframes,
         n(&st.bytes) as f64 / 1e6,
@@ -406,6 +417,8 @@ struct Session {
     next_clip_tick: u64,
     /// A paste waiting for the copy the client is sending.
     hold: PasteHold,
+    /// The client's microphone, when the host took it.
+    mic: Option<MicSession>,
 }
 
 pub struct Server {
@@ -419,6 +432,8 @@ pub struct Server {
     relayed: RelayedPeers,
     /// The clipboard this host shares, for every session.
     clipboard: Setting,
+    /// The microphone this host takes, for every session.
+    mic: mic::Setting,
     /// The socket's read timeout as last set.
     read_timeout: Duration,
 }
@@ -465,7 +480,7 @@ fn roamed(from: SocketAddr, relayed: bool, was_wan: bool) -> (String, Option<boo
 }
 
 impl Server {
-    pub fn new(cfg: Config, clipboard: Setting) -> Result<Server, String> {
+    pub fn new(cfg: Config, clipboard: Setting, mic: mic::Setting) -> Result<Server, String> {
         let sock =
             bind_socket(cfg.bind, cfg.port).map_err(|e| format!("cannot bind UDP port {}: {}", cfg.port, plain_error(&e)))?;
         sock.set_read_timeout(Some(READ_TIMEOUT)).map_err(|e| plain_error(&e))?;
@@ -478,6 +493,7 @@ impl Server {
             plain: Vec::new(),
             relayed: RelayedPeers::new(),
             clipboard,
+            mic,
             read_timeout: READ_TIMEOUT,
         })
     }
@@ -671,6 +687,13 @@ impl Server {
                     share.on_ack(&a, now_us(), &mut |p: &[u8]| shared.send(p));
                 }
             }
+            Packet::Mic(m) => {
+                if let Some(mic) = s.mic.as_mut() {
+                    for line in mic.packet(&m, Instant::now()) {
+                        log!("{line}");
+                    }
+                }
+            }
             Packet::Ping { id, t_us, cursor_serial } => {
                 s.client_cursor_serial = cursor_serial;
                 s.shared.send(&wire::pong(id, t_us, now_us()));
@@ -707,13 +730,17 @@ impl Server {
                 None
             }
         });
+        // The one check that grants the microphone: the WELCOME says
+        // whether the host takes it. Nothing is opened before it plays.
+        let (mic_device, mic_line) = self.mic.negotiate(h.features);
+        let mic_bit = if mic_device.is_some() { wire::feature::MIC } else { 0 };
         let shared = Arc::new(Shared {
             sock: self.sock.clone(),
             addr: RwLock::new(from),
             secure: p.secure,
             session: self.next_session_id,
             chunk: datagram - DATA_OVERHEAD - FRAG_HEADER_LEN,
-            features: h.features.map(|_| self.clipboard.features()),
+            features: h.features.map(|_| self.clipboard.features() | mic_bit),
             welcome: Mutex::new(None),
             info: Mutex::new(None),
             video: Mutex::new(VideoTx { dump, ..Default::default() }),
@@ -745,6 +772,9 @@ impl Server {
                 None
             }
         };
+        if let Some(line) = mic_line {
+            log!("{line}");
+        }
         let thread = {
             let (cfg, ctl, shared) = (self.cfg.clone(), ctl.clone(), shared.clone());
             std::thread::Builder::new()
@@ -776,6 +806,7 @@ impl Server {
             streaming: false,
             next_clip_tick: 0,
             hold: PasteHold::default(),
+            mic: mic_device.map(MicSession::new),
         });
     }
 
@@ -845,6 +876,11 @@ impl Server {
             self.end_session(Some(bye::TIMEOUT));
             return;
         }
+        if let Some(mic) = s.mic.as_mut() {
+            for line in mic.tick(now) {
+                log!("{line}");
+            }
+        }
         if now.duration_since(s.last_status) >= STATUS_INTERVAL {
             s.last_status = now;
             // Between events too: a refused window may have gone, or
@@ -902,6 +938,13 @@ impl Server {
         }
         // Never leave a key or button held down on the host.
         s.injector.release_all();
+        // Nor the microphone playing, nor the recording default switched.
+        let mic = s.mic.as_mut().map(|m| m.end(Instant::now())).map(|(lines, totals)| {
+            for line in lines {
+                log!("{line}");
+            }
+            totals
+        });
         if let Some(t) = s.thread.take() {
             match t.join() {
                 Ok(Err(e)) => log!("pipeline failed: {e}"),
@@ -917,7 +960,8 @@ impl Server {
                 &s.shared.stats,
                 s.injector.injected(),
                 s.focus.blocked_events(),
-                s.clip.as_ref().map(|c| c.totals()).as_deref()
+                s.clip.as_ref().map(|c| c.totals()).as_deref(),
+                mic.as_deref()
             )
         );
         // Dropping the session's Share ends its clipboard.
@@ -1617,24 +1661,31 @@ mod tests {
         add(&st.too_old, 1);
         // Totals only: the session is over, there is no rise to show.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52, 0, None),
+            ended_line(3, 12.34, &st, 52, 0, None, None),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
              13 keyframe requests, 350 resend requests, 1 too old to resend"
         );
         // Input that went to a window with higher rights, and so did not
         // land: said beside the count.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52, 40, None),
+            ended_line(3, 12.34, &st, 52, 40, None, None),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events \
              (40 refused by a window with higher rights), 13 keyframe requests, 350 resend requests, \
              1 too old to resend"
         );
         // A session that shared the clipboard: its totals, numbers only.
         assert_eq!(
-            ended_line(3, 12.34, &st, 52, 0, Some("1 sent (3145728 bytes), 2 received (1500 bytes), 7 chunks resent")),
+            ended_line(3, 12.34, &st, 52, 0, Some("1 sent (3145728 bytes), 2 received (1500 bytes), 7 chunks resent"), None),
             "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
              13 keyframe requests, 350 resend requests, 1 too old to resend; \
              clipboard: 1 sent (3145728 bytes), 2 received (1500 bytes), 7 chunks resent"
+        );
+        // A session whose microphone the host took: its totals, counts only.
+        assert_eq!(
+            ended_line(3, 12.34, &st, 52, 0, None, Some("2 bursts, 310 packets, 1 late, 0 gaps")),
+            "session 3 ended after 12.3s: 369 frames (14 keyframes), 4.2 MB, 84 retransmits, 52 input events, \
+             13 keyframe requests, 350 resend requests, 1 too old to resend; \
+             mic: 2 bursts, 310 packets, 1 late, 0 gaps"
         );
     }
 

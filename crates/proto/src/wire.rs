@@ -35,6 +35,9 @@ pub mod pt {
     /// clipboard on.
     pub const CLIP: u8 = 15;
     pub const CLIP_ACK: u8 = 16;
+    /// Microphone audio, client to host only, and only in a session whose
+    /// HELLO offered [`super::feature::MIC`] and whose WELCOME granted it.
+    pub const MIC: u8 = 17;
 }
 
 /// Bits of the features byte that 0.4.0 added at the end of HELLO (the
@@ -45,6 +48,25 @@ pub mod feature {
     /// Clipboard sharing is on. The session shares the clipboard only when
     /// both sides set it.
     pub const CLIPBOARD: u8 = 1;
+    /// Microphone: in a HELLO, the client can send its microphone; in a
+    /// WELCOME, the host will play it (the host sets it only for a client
+    /// that offered it). The client sends MIC packets only when both are
+    /// set; with the bit not offered, nothing on the wire changes.
+    pub const MIC: u8 = 2;
+}
+
+/// The format byte of a MIC packet. A host ignores a format it does not
+/// know, so a codec can be added later.
+pub mod mic_format {
+    /// Signed 16-bit little-endian PCM, mono, 48 kHz.
+    pub const PCM16: u8 = 0;
+}
+
+/// Bits of the flags byte of a MIC packet; bits not listed here are
+/// ignored, kept for later.
+pub mod mic_flag {
+    /// The last packet of a burst: the microphone was switched off.
+    pub const LAST: u8 = 1;
 }
 
 pub mod bye {
@@ -190,6 +212,58 @@ pub struct ClipAck {
     pub refused: bool,
 }
 
+/// Header of a MIC datagram: type, start, format, flags.
+pub const MIC_HEADER_LEN: usize = 7;
+
+/// A run of microphone audio (see [`crate::mic`] for the sender's cutter).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MicChunk<'a> {
+    /// Position in the session's microphone stream of the first sample: the
+    /// count of samples sent before it. It wraps at 2^32 (24.8 hours at 48
+    /// kHz); compare positions with wrapping arithmetic.
+    pub start: u32,
+    /// [`mic_format`]; a packet in a format the receiver does not know is
+    /// ignored.
+    pub format: u8,
+    /// [`mic_flag::LAST`]: the burst ends after this packet.
+    pub last: bool,
+    /// The samples; for [`mic_format::PCM16`] a whole number of them (the
+    /// parser refuses an odd length). May be empty on a LAST packet.
+    pub data: &'a [u8],
+}
+
+impl MicChunk<'_> {
+    /// The samples of a [`mic_format::PCM16`] packet; None for another
+    /// format.
+    pub fn pcm16(&self) -> Option<impl Iterator<Item = i16> + '_> {
+        (self.format == mic_format::PCM16)
+            .then(|| self.data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])))
+    }
+
+    /// The number of samples of a [`mic_format::PCM16`] packet; 0 for
+    /// another format.
+    pub fn pcm16_len(&self) -> usize {
+        if self.format == mic_format::PCM16 {
+            self.data.len() / 2
+        } else {
+            0
+        }
+    }
+}
+
+/// Never the audio: a panic message or a debug line (of the chunk, or of a
+/// `Packet::Mic` holding it) shows its length only.
+impl fmt::Debug for MicChunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MicChunk")
+            .field("start", &self.start)
+            .field("format", &self.format)
+            .field("last", &self.last)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
 /// Header of VIDEO / CURSOR fragments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragHeader {
@@ -285,6 +359,7 @@ pub enum Packet<'a> {
     SetBitrate(u32),
     Clip(ClipChunk<'a>),
     ClipAck(ClipAck),
+    Mic(MicChunk<'a>),
 }
 
 struct R<'a>(&'a [u8]);
@@ -370,6 +445,16 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
             // Bits other than bit 0 are ignored, kept for later.
             refused: r.u8()? & 1 != 0,
         }),
+        pt::MIC => {
+            let start = r.u32()?;
+            let format = r.u8()?;
+            // Bits other than LAST are ignored, kept for later.
+            let last = r.u8()? & mic_flag::LAST != 0;
+            if format == mic_format::PCM16 && r.0.len() % 2 != 0 {
+                return None;
+            }
+            Packet::Mic(MicChunk { start, format, last, data: r.0 })
+        }
         pt::HELLO => {
             r.magic()?;
             if r.u16()? != PROTOCOL_VERSION {
@@ -529,6 +614,22 @@ pub fn clip_ack(a: &ClipAck) -> [u8; CLIP_ACK_LEN] {
     b[13..29].copy_from_slice(&a.bits.to_le_bytes());
     b[29] = a.refused as u8;
     b
+}
+
+/// Write the header of a MIC datagram to `out` (cleared first); the
+/// samples follow it.
+pub fn mic_header(out: &mut Vec<u8>, start: u32, format: u8, last: bool) {
+    out.clear();
+    out.push(pt::MIC);
+    out.extend_from_slice(&start.to_le_bytes());
+    out.push(format);
+    out.push(if last { mic_flag::LAST } else { 0 });
+}
+
+/// Write a MIC datagram to `out` (cleared first).
+pub fn mic(out: &mut Vec<u8>, m: &MicChunk) {
+    mic_header(out, m.start, m.format, m.last);
+    out.extend_from_slice(m.data);
 }
 
 pub fn set_bitrate(kbps: u32) -> [u8; 5] {
@@ -786,8 +887,109 @@ mod tests {
             later.extend_from_slice(&[1, 2, 3]);
             assert_eq!(parse(&later), Some(Packet::ClipAck(a)));
         }
-        // Types past CLIP_ACK are still unknown.
-        assert_eq!(parse(&[17, 0, 0, 0, 0]), None);
+        // Types past MIC are still unknown.
+        assert_eq!(parse(&[18, 0, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn mic_round_trip_and_layout() {
+        let data: Vec<u8> = (0..960u32).map(|i| (i * 7) as u8).collect();
+        let m = MicChunk { start: 0x0102_0304, format: mic_format::PCM16, last: false, data: &data };
+        let mut v = Vec::new();
+        mic(&mut v, &m);
+        assert_eq!(v.len(), MIC_HEADER_LEN + data.len());
+        assert_eq!(v[..MIC_HEADER_LEN], [pt::MIC, 4, 3, 2, 1, 0, 0]);
+        assert_eq!(parse(&v), Some(Packet::Mic(m.clone())));
+        let Some(Packet::Mic(p)) = parse(&v) else { panic!() };
+        assert_eq!(p.pcm16_len(), 480);
+        let samples: Vec<i16> = p.pcm16().unwrap().collect();
+        assert_eq!(samples[0], i16::from_le_bytes([data[0], data[1]]));
+        assert_eq!(samples[479], i16::from_le_bytes([data[958], data[959]]));
+
+        // The end of a burst, with no samples left.
+        let end = MicChunk { start: u32::MAX, last: true, data: &[], ..m };
+        mic(&mut v, &end);
+        assert_eq!(v, [pt::MIC, 0xff, 0xff, 0xff, 0xff, 0, mic_flag::LAST]);
+        assert_eq!(parse(&v), Some(Packet::Mic(end.clone())));
+        // A short header.
+        assert_eq!(parse(&v[..MIC_HEADER_LEN - 1]), None);
+        // Flag bits other than LAST are ignored.
+        v[6] = 0xfe;
+        assert_eq!(parse(&v), Some(Packet::Mic(MicChunk { last: false, ..end.clone() })));
+        v[6] = 0xff;
+        assert_eq!(parse(&v), Some(Packet::Mic(end)));
+
+        // PCM16 carries a whole number of samples.
+        mic(&mut v, &MicChunk { data: &data[..5], ..m });
+        assert_eq!(parse(&v), None);
+        // A format this side does not know parses, with its bytes as they
+        // are, and has no PCM16 samples.
+        let later = MicChunk { format: 1, data: &data[..5], ..m };
+        mic(&mut v, &later);
+        let Some(Packet::Mic(p)) = parse(&v) else { panic!() };
+        assert_eq!(p, later);
+        assert!(p.pcm16().is_none());
+        assert_eq!(p.pcm16_len(), 0);
+    }
+
+    #[test]
+    fn the_mic_bit_is_its_own_and_old_readers_take_it_as_any_feature_byte() {
+        assert_eq!(feature::MIC & feature::CLIPBOARD, 0);
+        let both = feature::CLIPBOARD | feature::MIC;
+        let h = Hello {
+            nonce: 0x0403_0201,
+            codecs: 3,
+            fps: 60,
+            bitrate_kbps: 20000,
+            max_datagram: 1232,
+            features: Some(both),
+        };
+        // Still the one features byte after the 0.3.3 fields.
+        let new = hello(&h);
+        assert_eq!(new[..20], HELLO_033);
+        assert_eq!(new[20..], [both]);
+        assert_eq!(read_hello_033(&new), read_hello_033(&HELLO_033));
+        assert_eq!(parse(&new), Some(Packet::Hello(h)));
+        let w = Welcome {
+            nonce: 0x0403_0201,
+            session: 9,
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20000,
+            max_bitrate_kbps: 40000,
+            chunk: 1187,
+            features: Some(both),
+        };
+        let new = welcome(&w);
+        assert_eq!(new[..32], WELCOME_033);
+        assert_eq!(new[32..], [both]);
+        assert_eq!(parse(&new), Some(Packet::Welcome(w)));
+    }
+
+    #[test]
+    fn mic_debug_shows_the_length_never_the_samples() {
+        // Every byte 200 or more, as in the clipboard test below.
+        let data: Vec<u8> = (0..600u32).map(|i| 200 + (i * 13 % 56) as u8).collect();
+        let m = MicChunk { start: 7, format: mic_format::PCM16, last: true, data: &data };
+        let mut v = Vec::new();
+        mic(&mut v, &m);
+        let parsed = parse(&v).unwrap();
+        for shown in [format!("{m:?}"), format!("{parsed:?}"), format!("{m:#?}"), format!("{:?}", Some(&parsed))] {
+            assert!(shown.contains("MicChunk"), "{shown}");
+            assert!(shown.contains("data_len: 600"), "{shown}");
+            assert!(shown.contains("start: 7"), "{shown}");
+            let nums: Vec<u32> = shown
+                .split(|ch: char| !ch.is_ascii_digit())
+                .filter_map(|t| t.parse().ok())
+                .collect();
+            assert!(!nums.iter().any(|&n| (200..256).contains(&n)), "{shown}");
+            for k in (0..data.len() - 2).step_by(31) {
+                let hex: String = data[k..k + 2].iter().map(|x| format!("{x:02x}")).collect();
+                assert!(!shown.to_ascii_lowercase().contains(&hex), "hex bytes at {k} in {shown}");
+            }
+        }
     }
 
     #[test]
