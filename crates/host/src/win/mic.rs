@@ -387,8 +387,10 @@ impl Device for WinMic {
             return Ok(None);
         }
         let (ours, file) = (self.ours.clone(), self.file.clone());
+        let asked = Instant::now();
         match run_com(LIMIT, move || switch_now(ours, file)) {
-            Some(done) => done.map(Some),
+            // How long it held up the burst's start.
+            Some(done) => done.map(|said| Some(format!("{said} in {} ms", asked.elapsed().as_millis()))),
             // It may still happen: what it switches is written down first,
             // and put back like any other.
             None => Ok(Some(format!(
