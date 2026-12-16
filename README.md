@@ -494,21 +494,21 @@ out of the way while you control the PC.
 
 | Setting | Values | Takes effect |
 | --- | --- | --- |
-| Video bitrate | Auto, 5, 10, 20, 40, 80 Mbit/s | At once, up to the ceiling the session started with; otherwise by a quick reconnect |
-| Frame rate | Display (this screen's refresh rate), 30, 60 | Quick reconnect |
-| Codec | Auto, HEVC, H.264 | Quick reconnect |
+| Video bitrate | Auto, 5, 10, 20, 40, 80 Mbit/s | At once, up to the ceiling the session started with; otherwise by reconnecting |
+| Frame rate | Display (this screen's refresh rate), 30, 60 | By reconnecting |
+| Codec | Auto, HEVC, H.264 | By reconnecting |
 | Command key sends | Windows, Ctrl, Alt (see above) | At once |
-| Shared clipboard | On, Off | Quick reconnect |
+| Shared clipboard | On, Off | By reconnecting |
 | Full screen | On, Off | At once |
 | Stats in the title | On, Off | At once |
 | Menu shortcut | Double Esc, Off (`Ctrl+Option+Cmd+M` only) | At once |
 | Microphone | Off, On (see [The microphone](#the-microphone)); off at every start | At once |
 | Disconnect | Ends the session and closes the window (by a click only) | At once |
 
-A quick reconnect starts a new session at once with the new setting: the
-picture stops for a moment, and the settings' top line says *Applying the
-new settings…* until the new session is up. Changes made close together go
-in one reconnect. Such a setting is saved only once the new session uses
+To apply such a setting, the client reconnects: a new session starts at
+once with the new setting, the picture stops until it is up, and the
+settings' top line says *Applying the new settings…* meanwhile. Changes
+made close together go in one reconnect. Such a setting is saved only once the new session uses
 it. If the PC refuses it (a host started with `--codec hevc`, asked for
 H.264), the client connects again with the settings it had, the row goes
 back to its old value, nothing is saved, and the top line says *The PC
@@ -530,25 +530,36 @@ the menu.
 The menu's *Microphone* row sends this Mac's microphone to the PC, where
 programs can record it as a microphone, for a voice message or a call. It
 is off at every start and the menu never remembers it. While it is off, the
-client opens no audio device, asks macOS nothing and sends nothing: its
-hello only says it can send a microphone (one bit), and the host's answer
-says whether it takes one.
+client opens no audio device and asks macOS nothing. The only difference on
+the wire is one more bit in its hello, which says it can send a microphone;
+the host's answer says whether it takes one.
 
 - **Turning it on:** open the settings (`Escape` twice then the *Menu*
   button, or `Ctrl+Option+Cmd+M`) and click *Microphone*. A bar next to the
   switch shows the level, so you can see that it hears you. Click again to
-  turn it off: the sound stops at once.
+  turn it off: capture stops at once; the last 100-150 ms already captured
+  still go out.
+- **While it is on,** it always shows: with the menu hidden, a small red
+  dot stays where the *Menu* button sits (the pointer over it stays on the
+  Mac, like over the button, and a click opens the settings), and the
+  window's title ends with *- microphone on*.
 - **Before you press record on the PC:** turn it on first. A program that
   is already recording keeps the microphone it started with.
 - **The first time,** macOS asks whether the microphone may be used. The
-  answer goes to the terminal app that started the client (Terminal, iTerm
-  and so on), not to hyperspace, and macOS remembers it. To change it later:
-  System Settings > Privacy & Security > Microphone.
+  answer goes to the terminal app that started the client, not to
+  hyperspace, and macOS remembers it. Terminal and iTerm2 are known to carry
+  the text macOS needs to ask; another terminal may refuse the microphone.
+  To change the answer later: System Settings > Privacy & Security >
+  Microphone.
 - **What is sent:** the Mac's default input, mixed down to mono, as 48 kHz
-  16-bit samples: under 1 Mbit/s, only while the switch is on. If that input
-  goes away (a headset unplugged), the client starts again on the new
-  default input, and the PC keeps its default meanwhile (from the code; not
-  yet tried on a Mac).
+  16-bit samples: under 1 Mbit/s, only while the switch is on. Of an
+  interface with several inputs, only those that carried sound in the last
+  2 seconds are mixed, so one microphone on a many-input interface is not
+  made quieter. If that input goes away (a headset unplugged) or another
+  becomes the default, the client starts again on the new default input,
+  and the PC keeps its default meanwhile. After 3 such restarts in 30
+  seconds, or when one fails, the switch goes off and the line says the
+  microphone could not start (from the code; not yet tried on a Mac).
 
 When the microphone cannot go to the PC, the switch goes back off and a
 line under the rows says why:
@@ -559,7 +570,7 @@ line under the rows says why:
 | *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
 | *This Mac does not allow the microphone…* | The Mac's administrator forbids it (a managed Mac): no setting of yours changes that |
 | *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
-| *This Mac's microphone could not start.* | No input on this Mac, or macOS could not open it; the client's log says why |
+| *This Mac's microphone could not start.* | No input on this Mac, macOS could not open it, or its input changed too often; the client's log says why |
 
 On the PC, the host plays the sound into a virtual microphone (`--mic-device
 NAME`, by default *Steam Streaming Microphone*). While the switch is on,

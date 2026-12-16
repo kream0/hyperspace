@@ -228,14 +228,14 @@ impl Row {
                 "Sends this Mac's microphone to the PC while on. Turn it on before you press record on the PC. \
                  Off at every start."
             }
-            Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by a quick reconnect.",
-            Row::Fps => "Display follows this screen's refresh rate. Applies by a quick reconnect.",
+            Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by reconnecting.",
+            Row::Fps => "Display follows this screen's refresh rate. Applies by reconnecting.",
             Row::Codec => {
-                "Auto takes the best one the PC offers. Applies by a quick reconnect; if the PC refuses it, \
+                "Auto takes the best one the PC offers. Applies by reconnecting; if the PC refuses it, \
                  the one before comes back."
             }
             Row::Keys => "What the Command keys send to the PC. Applies at once.",
-            Row::Clipboard => "Copy on one side, paste on the other. Applies by a quick reconnect.",
+            Row::Clipboard => "Copy on one side, paste on the other. Applies by reconnecting.",
             Row::Fullscreen => "Also Ctrl+Option+Cmd+F.",
             Row::TitleStats => "Frame rate, bitrate and latency in the title bar. Also Ctrl+Option+Cmd+S.",
             Row::Shortcut => "What opens this menu. Ctrl+Option+Cmd+M always does.",
@@ -321,7 +321,7 @@ impl MicNote {
 /// What the panel's top line says in place of the stats, for a while.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Notice {
-    /// A change is on its way by a quick reconnect.
+    /// A change is on its way: the client is reconnecting with it.
     Applying,
     /// The PC refused a change: the panel shows the settings from before it.
     Refused,
@@ -539,8 +539,8 @@ impl Menu {
         }
     }
 
-    /// A change is on its way by a quick reconnect: the top line says so
-    /// until the next session starts.
+    /// A change is on its way: the client reconnects with it, and the top
+    /// line says so until the next session starts.
     pub fn applying(&mut self) {
         self.notice = Some(Notice::Applying);
     }
@@ -1739,7 +1739,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_reconnect_shows_on_the_top_line_until_the_session_starts() {
+    fn a_reconnect_shows_on_the_top_line_until_the_session_starts() {
         let mut m = menu();
         m.toggle(KEY_M);
         assert_eq!(top_line(&m), ("Waiting for the first second of video".into(), DIM));
