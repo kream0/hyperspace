@@ -640,12 +640,71 @@ pub trait Handler {
     /// A new session replaced the last one (after a reconnect): the stream
     /// starts over with a keyframe.
     fn new_session(&mut self, _welcome: &Welcome, _relayed: bool) {}
+    /// A change the window asks of the session, polled with `idle` until None.
+    fn control(&mut self) -> Option<Control> {
+        None
+    }
+}
+
+/// A setting changed while a session runs (from the menu of the macOS window).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum Control {
+    /// Video bitrate in kbit/s, 0 to leave it to the host. Live when the
+    /// session allows it (see [`bitrate_plan`]), otherwise by a new session.
+    Bitrate(u32),
+    /// The rest is part of the hello, so it takes a new session.
+    Fps(u16),
+    Codecs(u8),
+    Clipboard(Setting),
+}
+
+impl Control {
+    /// Records the change in the options every later connect uses.
+    pub fn apply(&self, opts: &mut Options) {
+        match self {
+            Control::Bitrate(k) => opts.bitrate_kbps = *k,
+            Control::Fps(f) => opts.fps = *f,
+            Control::Codecs(c) => opts.codecs = *c,
+            Control::Clipboard(s) => opts.clipboard = s.clone(),
+        }
+    }
+}
+
+/// How a bitrate asked during a session reaches the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitratePlan {
+    /// SET_BITRATE to `start`, with rate control up to `max` from there.
+    Live { start: u32, max: u32 },
+    /// Above this session's ceiling, or back to the host's choice after
+    /// asking for a figure: only a new hello can ask for it.
+    Reconnect,
+    /// The host has no ceiling and takes no SET_BITRATE (an old host).
+    Fixed,
+}
+
+/// `asked` is what this session's hello asked for, `want` the new bitrate
+/// (0 for the host's choice, in both).
+pub fn bitrate_plan(asked: u32, w: &Welcome, want: u32) -> BitratePlan {
+    if w.max_bitrate_kbps == 0 {
+        BitratePlan::Fixed
+    } else if want == asked {
+        // What this session started with.
+        BitratePlan::Live { start: w.bitrate_kbps, max: w.max_bitrate_kbps }
+    } else if want != 0 && want <= w.max_bitrate_kbps {
+        BitratePlan::Live { start: want, max: want }
+    } else {
+        BitratePlan::Reconnect
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Exit {
     /// We were asked to stop (window closed, frame budget reached).
     Local,
+    /// A setting changed that only a new session can carry: connect again at
+    /// once, without a goodbye (the new session replaces this one).
+    Retune,
     /// The host said goodbye.
     Host(u8),
     HostTimeout,
@@ -660,6 +719,7 @@ impl Exit {
     pub fn describe(&self) -> String {
         match self {
             Exit::Local => "disconnected".into(),
+            Exit::Retune => "the settings changed".into(),
             Exit::Host(r) => format!("host closed the session: {}", bye::describe(*r)),
             Exit::HostTimeout => "lost contact with the host".into(),
             Exit::NewHost => "the host reconnected to the relay (restarted or replaced)".into(),
@@ -793,9 +853,12 @@ fn rate_interval_line(t_us: u64, iv: &IntervalSample) -> String {
 /// the host for a keyframe, and `cut_after` ends the session without a
 /// goodbye (testing only). `clipboard` is shared when the host shares its
 /// own; the session's totals are logged at the end.
+/// `opts` are the options this session connected with; the window's changes
+/// during it go to `changes`, for the next connect.
 #[allow(clippy::too_many_arguments)]
 fn receive_loop(
     conn: &Connection,
+    opts: &Options,
     input: &InputTx,
     stop: &AtomicBool,
     handler: &mut dyn Handler,
@@ -803,9 +866,9 @@ fn receive_loop(
     cut_after: Option<Duration>,
     mut relay: Option<&mut Relay>,
     input_blocked: &mut bool,
-    clipboard: &Setting,
-    paste_wanted: bool,
+    changes: &mut Vec<Control>,
 ) -> Exit {
+    let (clipboard, paste_wanted) = (&opts.clipboard, opts.test_paste);
     let cut_at = cut_after.map(|d| Instant::now() + d);
     let link = &*conn.link;
     let sock = &link.sock;
@@ -970,6 +1033,25 @@ fn receive_loop(
         }
 
         handler.idle();
+        let mut retune = false;
+        while let Some(c) = handler.control() {
+            match c {
+                Control::Bitrate(k) => match bitrate_plan(opts.bitrate_kbps, &conn.welcome, k) {
+                    BitratePlan::Live { start, max } => {
+                        log!("bitrate set in the menu: asking the host for {:.1} Mbit/s", start as f64 / 1000.0);
+                        rate = RateControl::new(start, max);
+                        link.send(&wire::set_bitrate(start));
+                    }
+                    BitratePlan::Reconnect => retune = true,
+                    BitratePlan::Fixed => log!("bitrate set in the menu: this host keeps its own"),
+                },
+                _ => retune = true,
+            }
+            changes.push(c);
+        }
+        if retune {
+            break Exit::Retune;
+        }
 
         let now = now_us();
         video.poll(now, |a| match a {
@@ -1099,7 +1181,8 @@ fn retryable(exit: &Exit) -> bool {
     match exit {
         Exit::HostTimeout | Exit::NewHost | Exit::RelayClosed | Exit::Error(_) => true,
         Exit::Host(reason) => matches!(*reason, bye::TIMEOUT | bye::UNKNOWN_SESSION),
-        Exit::Local => false,
+        // A retune connects again by itself, relay or not.
+        Exit::Local | Exit::Retune => false,
     }
 }
 
@@ -1125,11 +1208,26 @@ fn wait_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
     }
 }
 
+/// A retune left `conn`'s session running at the host for the next one to
+/// replace; with no next one, it gets the goodbye a window closing sends.
+fn retune_goodbye(conn: &Connection) -> Exit {
+    for _ in 0..3 {
+        conn.link.send(&wire::bye(bye::QUIT));
+    }
+    if conn.relayed {
+        std::thread::sleep(hyperspace_bridge::GOODBYE_PAUSE);
+    }
+    Exit::Local
+}
+
 /// Runs sessions until one ends for good. With a relay configured, a lost
 /// session (silence, a new host at the relay, the host closing the relayed
 /// connection) is followed by a new connect, racing the direct addresses and
 /// the relay again, with a growing wait between attempts. `on_connect` sees
 /// each new connection; the handler hears about it through `new_session`.
+/// A setting the handler changes (see [`Handler::control`]) holds for every
+/// later connect; one the hello carries is followed by a connect at once,
+/// relay or not.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sessions(
     opts: &Options,
@@ -1141,14 +1239,17 @@ pub fn run_sessions(
     mut relay: Option<&mut Relay>,
     on_connect: &mut dyn FnMut(&Connection),
 ) -> Exit {
+    let mut opts = opts.clone();
     let mut wait = RETRY_FIRST;
     let mut cut = opts.cut_first_session;
     // What the handler last heard in this session, about refused input.
     let mut input_blocked = false;
+    let mut changes = Vec::new();
     loop {
         let began = Instant::now();
         let exit = receive_loop(
             &conn,
+            &opts,
             input,
             stop,
             handler,
@@ -1156,39 +1257,62 @@ pub fn run_sessions(
             cut.take(),
             relay.as_deref_mut(),
             &mut input_blocked,
-            &opts.clipboard,
-            opts.test_paste,
+            &mut changes,
         );
+        for c in changes.drain(..) {
+            c.apply(&mut opts);
+        }
         input_flag_session_ended(handler, &mut input_blocked);
-        if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
+        let retune = exit == Exit::Retune;
+        if retune {
+            if stop.load(Ordering::Relaxed) {
+                return retune_goodbye(&conn);
+            }
+            wait = RETRY_FIRST;
+            log!("{}: connecting again", exit.describe());
+        } else if relay.is_none() || stop.load(Ordering::Relaxed) || !retryable(&exit) {
             if exit == Exit::Local && conn.relayed {
                 // The goodbyes are queued on the relay link: give it a moment
                 // to carry them before it closes.
                 std::thread::sleep(hyperspace_bridge::GOODBYE_PAUSE);
             }
             return exit;
-        }
-        if began.elapsed() >= STABLE_SESSION {
-            wait = RETRY_FIRST;
-        }
-        log!("{}; connecting again", clause(&exit.describe()));
-        let mut attempts = 0;
-        conn = loop {
-            if !wait_unless_stopped(jittered(wait), stop) {
-                return Exit::Local;
+        } else {
+            if began.elapsed() >= STABLE_SESSION {
+                wait = RETRY_FIRST;
             }
-            wait = (wait * 2).min(RETRY_MAX);
-            match connect(opts, relay.as_deref_mut(), stop) {
-                Ok(c) => break c,
-                Err(_) if stop.load(Ordering::Relaxed) => return Exit::Local,
+            log!("{}; connecting again", clause(&exit.describe()));
+        }
+        let mut attempts = 0;
+        // A retune's first connect does not wait.
+        let mut at_once = retune;
+        let next = loop {
+            if !std::mem::take(&mut at_once) {
+                if !wait_unless_stopped(jittered(wait), stop) {
+                    break Err(Exit::Local);
+                }
+                wait = (wait * 2).min(RETRY_MAX);
+            }
+            match connect(&opts, relay.as_deref_mut(), stop) {
+                Ok(c) => break Ok(c),
+                Err(_) if stop.load(Ordering::Relaxed) => break Err(Exit::Local),
                 Err(e) => {
                     attempts += 1;
                     if attempts >= RETRY_ATTEMPTS {
-                        return Exit::Error(e);
+                        break Err(Exit::Error(e));
                     }
                     log!("{e}");
                     log!("connecting again");
                 }
+            }
+        };
+        conn = match next {
+            Ok(c) => c,
+            Err(exit) => {
+                if retune {
+                    retune_goodbye(&conn);
+                }
+                return exit;
             }
         };
         on_connect(&conn);
@@ -1249,10 +1373,86 @@ mod tests {
         }
         assert!(retryable(&Exit::Host(bye::TIMEOUT)));
         assert!(retryable(&Exit::Host(bye::UNKNOWN_SESSION)));
-        // The host said goodbye, another client took over, or we stopped.
-        for exit in [Exit::Local, Exit::Host(bye::QUIT), Exit::Host(bye::REPLACED), Exit::Host(bye::STREAM_ENDED)] {
+        // The host said goodbye, another client took over, or we stopped. A
+        // retune is not a retry: it connects again by itself.
+        for exit in
+            [Exit::Local, Exit::Retune, Exit::Host(bye::QUIT), Exit::Host(bye::REPLACED), Exit::Host(bye::STREAM_ENDED)]
+        {
             assert!(!retryable(&exit), "{exit:?}");
         }
+    }
+
+    fn welcome(start: u32, max: u32) -> Welcome {
+        Welcome {
+            nonce: 1,
+            session: 2,
+            codec: wire::Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: start,
+            max_bitrate_kbps: max,
+            chunk: 1200,
+            features: Some(0),
+        }
+    }
+
+    #[test]
+    fn a_bitrate_under_the_ceiling_goes_out_live() {
+        use BitratePlan::*;
+        // The host's own choice: 10 Mbit/s to start, up to 40.
+        let w = welcome(10_000, 40_000);
+        assert_eq!(bitrate_plan(0, &w, 20_000), Live { start: 20_000, max: 20_000 });
+        assert_eq!(bitrate_plan(0, &w, 40_000), Live { start: 40_000, max: 40_000 });
+        // Back to the host's choice: the session's own start and ceiling.
+        assert_eq!(bitrate_plan(0, &w, 0), Live { start: 10_000, max: 40_000 });
+        // Above the ceiling only a new hello can ask.
+        assert_eq!(bitrate_plan(0, &w, 80_000), Reconnect);
+    }
+
+    #[test]
+    fn leaving_an_asked_bitrate_for_auto_takes_a_new_session() {
+        use BitratePlan::*;
+        // The hello asked for 20: the host gave 20 to 20.
+        let w = welcome(20_000, 20_000);
+        assert_eq!(bitrate_plan(20_000, &w, 0), Reconnect);
+        assert_eq!(bitrate_plan(20_000, &w, 5_000), Live { start: 5_000, max: 5_000 });
+        assert_eq!(bitrate_plan(20_000, &w, 20_000), Live { start: 20_000, max: 20_000 });
+        assert_eq!(bitrate_plan(20_000, &w, 40_000), Reconnect);
+    }
+
+    #[test]
+    fn a_host_held_bitrate_is_not_asked_again() {
+        use BitratePlan::*;
+        // The hello asked for 80 and the PC keeps its own 30: a new session
+        // would get 30 again.
+        let w = welcome(30_000, 30_000);
+        assert_eq!(bitrate_plan(80_000, &w, 80_000), Live { start: 30_000, max: 30_000 });
+        // A host with no ceiling takes no change at all.
+        assert_eq!(bitrate_plan(0, &welcome(8_000, 0), 20_000), Fixed);
+        assert_eq!(bitrate_plan(0, &welcome(8_000, 0), 0), Fixed);
+    }
+
+    #[test]
+    fn a_change_holds_for_later_connects() {
+        let mut opts = Options {
+            key: Key::from_bytes([7; 32]),
+            candidates: vec![],
+            lookup: false,
+            timeout: Duration::from_secs(1),
+            fps: 0,
+            bitrate_kbps: 0,
+            codecs: 3,
+            max_datagram: 1200,
+            cut_first_session: None,
+            clipboard: Setting::Unavailable,
+            test_paste: false,
+        };
+        for c in [Control::Bitrate(20_000), Control::Fps(30), Control::Codecs(1), Control::Clipboard(Setting::Off("test"))] {
+            c.apply(&mut opts);
+        }
+        assert_eq!((opts.bitrate_kbps, opts.fps, opts.codecs), (20_000, 30, 1));
+        assert!(matches!(opts.clipboard, Setting::Off("test")));
     }
 
     #[test]
