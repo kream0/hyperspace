@@ -506,7 +506,14 @@ out of the way while you control the PC.
 | Disconnect | Ends the session and closes the window (by a click only) | At once |
 
 A quick reconnect starts a new session at once with the new setting: the
-picture stops for a moment (from the code; not yet tried on a Mac).
+picture stops for a moment, and the settings' top line says *Applying the
+new settings…* until the new session is up. Changes made close together go
+in one reconnect. Such a setting is saved only once the new session uses
+it. If the PC refuses it (a host started with `--codec hevc`, asked for
+H.264), the client connects again with the settings it had, the row goes
+back to its old value, nothing is saved, and the top line says *The PC
+refused the change: settings put back.* until the next change or until the
+settings close. All of this is from the code; not yet tried on a Mac.
 `Ctrl+Option+Cmd+F` and `Ctrl+Option+Cmd+S` change *Full screen* and *Stats
 in the title* for the current run only; the menu's rows remember them.
 Settings are remembered in `settings.txt` in `~/.config/hyperspace`, next to

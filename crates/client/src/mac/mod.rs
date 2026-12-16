@@ -17,7 +17,7 @@ pub(crate) use clip::installed as clipboard;
 use crate::keymap::{mac_modifier, scancode, Held, SC_CAPS};
 use crate::menu::{Action, Menu, MenuKey, MicNote};
 use crate::session::{self, Control, Exit, Handler, InputTx, Stats};
-use crate::settings::{Key as Pref, Pinned, Store};
+use crate::settings::{Key as Pref, Pinned, Store, Unconfirmed};
 use crate::Args;
 use hyperspace_proto::cursor::CursorShape;
 use hyperspace_proto::frag::Frame;
@@ -96,6 +96,14 @@ enum UserEvent {
     MicLevel(Option<u8>),
     /// macOS's answer to its microphone dialog.
     MicAccess(bool),
+    /// A setting from the menu needs a new session: one is on its way.
+    Retuning,
+    /// The session took this many of the settings the menu sent, the
+    /// oldest first.
+    Applied(usize),
+    /// The PC refused this many of them, the oldest first: the session went
+    /// back to the settings it had before them.
+    Refused(usize),
 }
 
 /// Ends the window title while the PC refuses the remote mouse and keyboard.
@@ -197,6 +205,18 @@ impl Handler for NetHandler {
         self.controls.try_recv().ok()
     }
 
+    fn retuning(&mut self) {
+        let _ = self.proxy.send_event(UserEvent::Retuning);
+    }
+
+    fn changes_applied(&mut self, n: usize) {
+        let _ = self.proxy.send_event(UserEvent::Applied(n));
+    }
+
+    fn changes_refused(&mut self, n: usize) {
+        let _ = self.proxy.send_event(UserEvent::Refused(n));
+    }
+
     fn idle(&mut self) {
         let want = (self.shared.surface_w.load(Ordering::Relaxed), self.shared.surface_h.load(Ordering::Relaxed));
         if self.shared.redraw.load(Ordering::Relaxed) || want != self.last_surface {
@@ -260,6 +280,9 @@ struct Running {
     pinned: Pinned,
     /// Settings for the network thread to apply to the session.
     controls: mpsc::Sender<Control>,
+    /// The settings the session uses, and those sent to it it has not taken
+    /// yet: a session setting is saved only once the session takes it.
+    unconfirmed: Unconfirmed,
     /// This display's refresh rate, the frame rate the "Display" setting asks.
     display_hz: u16,
     /// The frame rate the session asks for now.
@@ -460,6 +483,7 @@ impl App {
             store,
             pinned: self.args.pinned.clone(),
             controls,
+            unconfirmed: Unconfirmed::new(prefs),
             display_hz,
             fps_sent: fps,
             host_cursor_visible: true,
@@ -567,6 +591,8 @@ impl Running {
         for action in self.menu.take_actions() {
             match action {
                 Action::Release => self.release_all(),
+                // Saved once the session takes it.
+                Action::Changed(key) if key.in_session() => self.apply_pref(key),
                 Action::Changed(key) => {
                     self.save(key);
                     self.apply_pref(key);
@@ -757,32 +783,53 @@ impl Running {
     }
 
     /// Saves a setting the menu changed, unless an option set it for this run.
+    /// One the session uses is saved as the session took it.
     fn save(&self, key: Pref) {
         if self.pinned.by(key).is_some() {
             return;
         }
-        if let Err(e) = self.store.save(self.menu.prefs(), &[key]) {
+        let prefs = if key.in_session() { self.unconfirmed.confirmed() } else { self.menu.prefs() };
+        if let Err(e) = self.store.save(prefs, &[key]) {
             log!("{e}");
+        }
+    }
+
+    /// Sends a setting to the session, which reports in order whether it
+    /// took it.
+    fn send(&mut self, key: Pref, control: Control) {
+        if self.controls.send(control).is_ok() {
+            self.unconfirmed.sent(key, self.menu.prefs());
+        }
+    }
+
+    /// The PC refused settings sent to the session: the menu shows them as
+    /// they were, and none of them is saved.
+    fn refused(&mut self, n: usize) {
+        let keys = self.unconfirmed.refused(n);
+        let before = *self.unconfirmed.confirmed();
+        self.menu.refused(&keys, &before);
+        if keys.contains(&Pref::Fps) {
+            self.fps_sent = if before.fps == 0 { self.display_hz } else { before.fps };
         }
     }
 
     /// Puts a setting the menu changed to use.
     fn apply_pref(&mut self, key: Pref) {
         let p = *self.menu.prefs();
-        let send = |c| {
-            let _ = self.controls.send(c);
-        };
         match key {
-            Pref::Bitrate => send(Control::Bitrate(p.bitrate_kbps)),
+            Pref::Bitrate => self.send(key, Control::Bitrate(p.bitrate_kbps)),
             Pref::Fps => {
                 let fps = if p.fps == 0 { self.display_hz } else { p.fps };
                 if fps != self.fps_sent {
-                    send(Control::Fps(fps));
+                    self.send(key, Control::Fps(fps));
                     self.fps_sent = fps;
+                } else if self.unconfirmed.unsent(key, &p) {
+                    // "Display" at the rate the session already has.
+                    self.save(key);
                 }
             }
-            Pref::Codec => send(Control::Codecs(p.codecs)),
-            Pref::Clipboard => send(Control::Clipboard(crate::clipboard::chosen(false, p.clipboard))),
+            Pref::Codec => self.send(key, Control::Codecs(p.codecs)),
+            Pref::Clipboard => self.send(key, Control::Clipboard(crate::clipboard::chosen(false, p.clipboard))),
             Pref::Keys => {
                 // Nothing stays held on the PC under the old mapping.
                 self.release_all();
@@ -1035,6 +1082,13 @@ impl ApplicationHandler<UserEvent> for App {
                 r.title = window_title(&self.args.host_name, relayed, r.input_blocked);
                 r.window.set_title(&r.title);
             }
+            UserEvent::Retuning => r.menu.applying(),
+            UserEvent::Applied(n) => {
+                for key in r.unconfirmed.applied(n) {
+                    r.save(key);
+                }
+            }
+            UserEvent::Refused(n) => r.refused(n),
             UserEvent::InputBlocked(blocked) => {
                 r.input_blocked = blocked;
                 r.title = window_title(&self.args.host_name, r.relayed, blocked);
