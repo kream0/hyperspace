@@ -5,6 +5,7 @@ mod clipboard;
 mod file_source;
 mod focus;
 mod inject;
+mod mic;
 mod pipeline;
 mod reach;
 mod server;
@@ -57,6 +58,11 @@ OPTIONS:
     --packet-size <N>     Max UDP payload on the LAN [default: 1400; 1232 is used across the internet]
     --view-only           Ignore remote keyboard/mouse (and share no clipboard)
     --no-clipboard        Do not share the clipboard with the client
+    --mic <auto|off>      Play the client's microphone into a virtual microphone on this PC,
+                          when the client sends it [default: auto]
+    --mic-device <NAME>   The virtual microphone played into [default: Steam Streaming Microphone]
+    --mic-default <switch|keep>  While the client's microphone is on, make the virtual microphone
+                          the recording default, and put it back after [default: switch]
     --once                Exit when the first session ends
     --dump <FILE>         Also write the encoded stream to FILE (Annex B)
     --file <FILE>         Stream an Annex B .h264/.h265 file instead of the desktop
@@ -91,6 +97,7 @@ struct Extra {
     config_dir: PathBuf,
     relay: RelayArg,
     no_clipboard: bool,
+    mic: mic::Options,
 }
 
 fn parse_args() -> Result<(Config, Mode, Extra), String> {
@@ -106,6 +113,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<(Config, Mode, 
         config_dir: config_dir(),
         relay: RelayArg::Unset,
         no_clipboard: false,
+        mic: mic::Options::default(),
     };
     let mut cfg = Config {
         bind: None,
@@ -197,6 +205,27 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<(Config, Mode, 
             }
             "--view-only" => cfg.view_only = true,
             "--no-clipboard" => extra.no_clipboard = true,
+            "--mic" => {
+                extra.mic.on = match val("--mic")?.to_ascii_lowercase().as_str() {
+                    "auto" => true,
+                    "off" => false,
+                    other => return Err(format!("--mic is auto or off, not '{other}'")),
+                }
+            }
+            "--mic-device" => {
+                let name = val("--mic-device")?;
+                if name.trim().is_empty() {
+                    return Err("--mic-device needs a device name".into());
+                }
+                extra.mic.device = name;
+            }
+            "--mic-default" => {
+                extra.mic.switch_default = match val("--mic-default")?.to_ascii_lowercase().as_str() {
+                    "switch" => true,
+                    "keep" => false,
+                    other => return Err(format!("--mic-default is switch or keep, not '{other}'")),
+                }
+            }
             "--once" => cfg.once = true,
             "--dump" => cfg.dump = Some(val("--dump")?.into()),
             "--file" => cfg.source = SourceKind::File(val("--file")?.into()),
@@ -368,8 +397,9 @@ fn start_server(
     cfg: &Config,
     extra: &Extra,
     clipboard: hyperspace_proto::clip::Setting,
+    mic: mic::Setting,
 ) -> Result<(server::Server, Option<RelayUrl>), String> {
-    let server = server::Server::new(cfg.clone(), clipboard)?;
+    let server = server::Server::new(cfg.clone(), clipboard, mic)?;
     log!(
         "hyperspace-host {} listening on udp {}",
         env!("CARGO_PKG_VERSION"),
@@ -448,7 +478,8 @@ fn serve(mut cfg: Config, extra: Extra) -> Result<(), String> {
     }
     cfg.key = load_key(&extra)?;
     let clipboard = clipboard::setting(extra.no_clipboard, cfg.view_only);
-    let (mut server, relay) = start_server(&cfg, &extra, clipboard)?;
+    let mic = mic::setting(&extra.mic, cfg.view_only);
+    let (mut server, relay) = start_server(&cfg, &extra, clipboard, mic)?;
     let local = server.local_addr();
     // Kept until the server stops: dropping it closes the relay link.
     let mut bridge = None;
@@ -668,6 +699,7 @@ mod tests {
             config_dir: dir.to_path_buf(),
             relay,
             no_clipboard: false,
+            mic: mic::Options::default(),
         }
     }
 
@@ -715,6 +747,30 @@ mod tests {
         assert!(HELP.contains("--virtual-display <auto|off>"));
     }
 
+    fn parse_mic(args: &[&str]) -> Result<mic::Options, String> {
+        parse_args_from(args.iter().map(|s| s.to_string())).map(|(_, _, extra)| extra.mic)
+    }
+
+    #[test]
+    fn the_microphone_is_taken_unless_turned_off() {
+        let default = mic::Options { on: true, device: mic::DEFAULT_DEVICE.into(), switch_default: true };
+        assert_eq!(parse_mic(&[]).unwrap(), default);
+        assert_eq!(parse_mic(&["--mic", "auto"]).unwrap(), default);
+        assert_eq!(parse_mic(&["--mic", "OFF"]).unwrap(), mic::Options { on: false, ..default.clone() });
+        assert_eq!(
+            parse_mic(&["--mic-device", "Other Mic", "--mic-default", "keep"]).unwrap(),
+            mic::Options { device: "Other Mic".into(), switch_default: false, ..default.clone() }
+        );
+        assert_eq!(parse_mic(&["--mic-default", "switch"]).unwrap(), default);
+        assert_eq!(parse_mic(&["--mic", "on"]).unwrap_err(), "--mic is auto or off, not 'on'");
+        assert_eq!(parse_mic(&["--mic-default", "set"]).unwrap_err(), "--mic-default is switch or keep, not 'set'");
+        assert_eq!(parse_mic(&["--mic-device", " "]).unwrap_err(), "--mic-device needs a device name");
+        assert_eq!(parse_mic(&["--mic"]).unwrap_err(), "--mic needs a value");
+        for flag in ["--mic <auto|off>", "--mic-device <NAME>", "--mic-default <switch|keep>"] {
+            assert!(HELP.contains(flag), "{flag}");
+        }
+    }
+
     #[test]
     fn a_host_that_cannot_bind_saves_no_relay_setting() {
         let dir = temp_dir("bind");
@@ -722,7 +778,8 @@ mod tests {
         let url = RelayUrl::parse("wss://relay.example").unwrap();
         let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = taken.local_addr().unwrap();
-        let e = start_server(&listening_on(addr), &extra(&dir, RelayArg::Set(url.clone())), Setting::Unavailable)
+        let off = mic::Setting::Off("--mic off");
+        let e = start_server(&listening_on(addr), &extra(&dir, RelayArg::Set(url.clone())), Setting::Unavailable, off)
             .err()
             .expect("the port is taken");
         assert!(e.starts_with(&format!("cannot bind UDP port {}: ", addr.port())), "{e}");
@@ -730,7 +787,12 @@ mod tests {
         assert!(!file.exists(), "{e}");
         // The same run on a free port saves it.
         let (server, relay) =
-            start_server(&listening_on("127.0.0.1:0".parse().unwrap()), &extra(&dir, RelayArg::Set(url)), Setting::Unavailable)
+            start_server(
+                &listening_on("127.0.0.1:0".parse().unwrap()),
+                &extra(&dir, RelayArg::Set(url)),
+                Setting::Unavailable,
+                mic::Setting::Off("--mic off"),
+            )
                 .unwrap();
         assert!(server.local_addr().is_some_and(|a| a.port() != 0));
         assert_eq!(relay.map(|u| u.to_string()).as_deref(), Some("wss://relay.example/v1"));

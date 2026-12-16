@@ -58,6 +58,9 @@ pub struct Options {
     pub clipboard: Setting,
     /// Testing, headless only: send the test paste ([`TEST_PASTE_ENV`]).
     pub test_paste: bool,
+    /// Offer the microphone in the HELLO (`feature::MIC`). The host says in
+    /// its WELCOME whether it takes it; the caller sends the packets.
+    pub mic: bool,
 }
 
 /// An established, encrypted path to the host.
@@ -216,7 +219,7 @@ pub fn connect(opts: &Options, mut relay: Option<&mut Relay>, stop: &AtomicBool)
         fps: opts.fps,
         bitrate_kbps: opts.bitrate_kbps,
         max_datagram: opts.max_datagram,
-        features: Some(opts.clipboard.features()),
+        features: Some(opts.clipboard.features() | if opts.mic { wire::feature::MIC } else { 0 }),
     });
     let mut init = Initiator::new(&opts.key, &hello);
     let mut socks: Vec<(UdpSocket, SocketAddr)> = Vec::new();
