@@ -440,6 +440,8 @@ Only a paired client can connect, and everything is encrypted.
 | `Ctrl+Option+Cmd+Q` | Disconnect and quit |
 | `Ctrl+Option+Cmd+F` | Toggle fullscreen |
 | `Ctrl+Option+Cmd+S` | Toggle the statistics in the title bar |
+| `Ctrl+Option+Cmd+M` | Open or close the settings menu |
+| `Escape` twice | Show the menu button (both presses still reach the PC) |
 
 Keys are forwarded by physical position: `Control` is Ctrl, `Option` is Alt
 and `Command` is the Windows key. So by default `Cmd+V` reaches the PC as
@@ -451,9 +453,59 @@ that `Cmd+V` reaches the PC as `Alt+V` (see
 [Copy and paste](#copy-and-paste) for what that means while a copy is on
 its way). With either option, `Control`, `Shift` and `Caps Lock` are sent
 as without it; `Fn` is never sent. The client refuses `--cmd-as-alt`
-together with `--cmd-as-ctrl`. Both are off by default and not remembered:
-give the option at each launch. System shortcuts that macOS handles itself
+together with `--cmd-as-ctrl`. Both are off by default. The menu's *Command
+key sends* setting makes the same choice and remembers it; an option given at
+launch wins for that run. System shortcuts that macOS handles itself
 (`Cmd+Tab`, Mission Control, …) stay on the Mac.
+
+### The menu
+
+The window has a small settings menu that floats over the video and stays
+out of the way while you control the PC.
+
+- **Calling it up:** press `Escape` twice quickly (within 0.35 s). Both
+  presses still reach the PC, without delay, so `Escape` works on the PC as
+  before. A faint *Menu* button appears at the top of the video; with the
+  pointer over it, it turns opaque, and a click (or `Enter`) opens the
+  settings. Left alone, the button goes away after 5 seconds.
+  `Ctrl+Option+Cmd+M` opens and closes the settings directly, always.
+- **While the pointer is over the menu,** the mouse and keyboard stay on the
+  Mac: nothing reaches the PC. When the pointer comes over the menu, or the
+  settings open, any key or button still held on the PC is released.
+- **Closing it:** `Escape`, the `×`, `Ctrl+Option+Cmd+M`, or a click in the
+  video. A click in the video only closes the settings; with only the button
+  showing, the click also reaches the PC. Typing with the pointer away from
+  the settings closes them and the key goes to the PC.
+- **Moving it:** drag the button or the settings' title. The menu keeps its
+  place, also in full screen and from one launch to the next.
+- **In the settings,** click a value to go to the next one (the arrow on its
+  left goes back), or use the arrow keys and `Enter`. The top line shows the
+  latency, frame rate, bitrate and packet loss, every second.
+
+| Setting | Values | Takes effect |
+| --- | --- | --- |
+| Video bitrate | Auto, 5, 10, 20, 40, 80 Mbit/s | At once, up to the ceiling the session started with; otherwise by a quick reconnect |
+| Frame rate | Display (this screen's refresh rate), 30, 60 | Quick reconnect |
+| Codec | Auto, HEVC, H.264 | Quick reconnect |
+| Command key sends | Windows, Ctrl, Alt (see above) | At once |
+| Shared clipboard | On, Off | Quick reconnect |
+| Full screen | On, Off | At once |
+| Stats in the title | On, Off | At once |
+| Menu shortcut | Double Esc, Off (`Ctrl+Option+Cmd+M` only) | At once |
+| Disconnect | Ends the session and closes the window | At once |
+
+A quick reconnect starts a new session at once with the new setting: the
+picture stops for a moment (from the code; not yet tried on a Mac).
+`Ctrl+Option+Cmd+F` and `Ctrl+Option+Cmd+S` change *Full screen* and *Stats
+in the title* for the current run only; the menu's rows remember them.
+Settings are remembered in `settings.txt` in `~/.config/hyperspace`, next to
+the remembered host. Only the menu writes it, one `key = value` per line,
+and it never holds the pairing key. An option on the command line (`--fps`,
+`--bitrate`, `--codec`, `--fullscreen`, `--cmd-as-ctrl`, `--cmd-as-alt`,
+`--no-clipboard`) wins over the saved value for that run: its row says so
+and cannot be changed, except *Full screen*, which can be toggled but is not
+saved then. With no `settings.txt`, the client behaves exactly as without
+the menu.
 
 ### Options
 
@@ -483,6 +535,9 @@ hyperspace-relay --allow FILE [--listen ADDR:PORT] [--max-rooms N]
   adaptation works under. `--bitrate` pins it.
 - `hyperspace-client 192.168.1.50` connects to the paired host at one
   specific address.
+- The client's `--fps`, `--bitrate`, `--codec`, `--fullscreen`,
+  `--cmd-as-ctrl`, `--cmd-as-alt` and `--no-clipboard` win over the settings
+  saved by [the menu](#the-menu) for that run, and leave them as they are.
 - `hyperspace-host --list` shows displays and available encoders;
   `hyperspace-host --self-test` checks capture and encoding locally and
   prints how long a frame takes to encode.
