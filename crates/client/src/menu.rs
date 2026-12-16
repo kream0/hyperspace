@@ -502,6 +502,11 @@ impl Menu {
         self.mic_level = level.map(|l| l.min(LEVEL_STEPS));
     }
 
+    /// The settings are open: only then is the microphone's level wanted.
+    pub fn shows_level(&self) -> bool {
+        self.shown == Shown::Open
+    }
+
     /// Whether the microphone is captured. While it is and the menu is
     /// hidden, a red dot shows where the pill sits, and takes the mouse as
     /// the pill does: never a click to the PC by accident.
@@ -1504,7 +1509,12 @@ mod tests {
     #[test]
     fn the_microphone_level_shows_as_a_bar_left_of_its_switch() {
         let mut m = menu();
+        // Wanted only while the settings are open, where the bar is.
+        assert!(!m.shows_level());
+        show_pill(&mut m, Instant::now());
+        assert!(!m.shows_level());
         m.toggle(KEY_M);
+        assert!(m.shows_level());
         let lit = |m: &Menu| {
             let fills: Vec<Rgba> = m
                 .scene()

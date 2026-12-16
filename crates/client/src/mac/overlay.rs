@@ -28,6 +28,8 @@ pub struct Overlay {
     font: Retained<AnyObject>,
     /// What is drawn now, and for what view size and scale.
     last: (Scene, CGRect, f64),
+    /// The layers of `last`'s items, in the same order.
+    layers: Vec<Retained<CALayer>>,
 }
 
 impl Overlay {
@@ -43,17 +45,18 @@ impl Overlay {
         container.setZPosition(1000.0);
         container.setHidden(true);
         root.addSublayer(&container);
-        Some(Overlay { view, root, container, font: font?, last: (Scene::default(), CGRect::default(), 0.0) })
+        let last = (Scene::default(), CGRect::default(), 0.0);
+        Some(Overlay { view, root, container, font: font?, last, layers: Vec::new() })
     }
 
     /// Shows the scene; `scale` is the window's pixels per point. Does
     /// nothing when neither it nor the view changed.
     pub fn draw(&mut self, scene: &Scene, scale: f64) {
         let bounds = self.root.bounds();
-        if self.last.0 == *scene && self.last.1 == bounds && self.last.2 == scale {
+        let (was, was_bounds, was_scale) = &self.last;
+        if was == scene && *was_bounds == bounds && *was_scale == scale {
             return;
         }
-        self.last = (scene.clone(), bounds, scale);
         CATransaction::begin();
         // No fades: the menu follows the pointer at once.
         CATransaction::setDisableActions(true);
@@ -61,13 +64,27 @@ impl Overlay {
             // Nothing over the video, so the system can show it directly.
             self.container.setHidden(true);
             unsafe { self.container.setSublayers(None) };
+            self.layers.clear();
+        } else if *was_bounds == bounds && *was_scale == scale && was.items.len() == scene.items.len() {
+            // The same view and as many items (the level bar moving, the
+            // pointer over another row): only the items that changed get
+            // new layers, the others stay as they are.
+            for (i, (old, item)) in was.items.iter().zip(&scene.items).enumerate() {
+                if old != item {
+                    let layer = self.layer(item, bounds.origin, scale);
+                    unsafe { self.container.replaceSublayer_with(&self.layers[i], &layer) };
+                    self.layers[i] = layer;
+                }
+            }
+            self.container.setOpacity(scene.opacity as f32);
         } else {
             self.container.setFrame(bounds);
-            let layers: Vec<Retained<CALayer>> = scene.items.iter().map(|item| self.layer(item, bounds.origin, scale)).collect();
-            unsafe { self.container.setSublayers(Some(&NSArray::from_retained_slice(&layers))) };
+            self.layers = scene.items.iter().map(|item| self.layer(item, bounds.origin, scale)).collect();
+            unsafe { self.container.setSublayers(Some(&NSArray::from_retained_slice(&self.layers))) };
             self.container.setOpacity(scene.opacity as f32);
             self.container.setHidden(false);
         }
+        self.last = (scene.clone(), bounds, scale);
         CATransaction::commit();
     }
 

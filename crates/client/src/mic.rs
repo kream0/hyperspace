@@ -8,6 +8,7 @@
 //! menu. Nothing here keeps, writes or logs the sound itself.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -308,8 +309,14 @@ impl Meter {
         }
     }
 
-    /// The level to show, when it changed since last asked.
-    fn take(&mut self) -> Option<Option<u8>> {
+    /// The level to show, when it changed since last asked and `watched`
+    /// (the menu shows it). Unwatched, nothing: once watched again, the
+    /// level as it is then, changed or not.
+    fn take(&mut self, watched: bool) -> Option<Option<u8>> {
+        if !watched {
+            self.changed = true;
+            return None;
+        }
         std::mem::take(&mut self.changed).then_some(self.shown)
     }
 }
@@ -430,10 +437,10 @@ impl Sender {
         }
     }
 
-    /// The level to show in the menu, when it changed: None once the
-    /// microphone is off.
-    pub fn take_level(&mut self) -> Option<Option<u8>> {
-        self.meter.take()
+    /// The level to show in the menu, when it changed and the menu shows it
+    /// (`watched`): None once the microphone is off.
+    pub fn take_level(&mut self, watched: bool) -> Option<Option<u8>> {
+        self.meter.take(watched)
     }
 }
 
@@ -474,9 +481,10 @@ impl Sessions {
 
 /// The sender thread: takes the capture's messages, sends the packets at
 /// their pace to the session in `sessions`, and passes each change of level
-/// to `show`, until `show` returns false (the window is gone) or every
-/// sender of `rx` is dropped. Idle, it waits without waking.
-pub fn run(rx: Receiver<Msg>, sessions: &Sessions, show: &mut dyn FnMut(Option<u8>) -> bool) {
+/// to `show` while `watched` (the menu's settings are open), until `show`
+/// returns false (the window is gone) or every sender of `rx` is dropped.
+/// Idle, it waits without waking.
+pub fn run(rx: Receiver<Msg>, sessions: &Sessions, watched: &AtomicBool, show: &mut dyn FnMut(Option<u8>) -> bool) {
     let mut sender = Sender::new(Instant::now());
     loop {
         let first = if sender.busy() {
@@ -501,7 +509,7 @@ pub fn run(rx: Receiver<Msg>, sessions: &Sessions, show: &mut dyn FnMut(Option<u
                 link.send(p);
             }
         });
-        if let Some(level) = sender.take_level() {
+        if let Some(level) = sender.take_level(watched.load(Ordering::Relaxed)) {
             if !show(level) {
                 return;
             }
@@ -1077,17 +1085,37 @@ mod tests {
         let t = Instant::now();
         let mut s = Sender::new(t);
         s.message(Msg::Begin(1), t);
-        assert_eq!(s.take_level(), None);
+        assert_eq!(s.take_level(true), None);
         s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] }, t);
-        assert_eq!(s.take_level(), Some(Some(0)));
+        assert_eq!(s.take_level(true), Some(Some(0)));
         s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] }, t);
-        assert_eq!(s.take_level(), None);
+        assert_eq!(s.take_level(true), None);
         // A full-scale square wave.
         let square: Vec<f32> = (0..4_800).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
         s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: square }, t);
-        assert_eq!(s.take_level(), Some(Some(LEVEL_STEPS)));
+        assert_eq!(s.take_level(true), Some(Some(LEVEL_STEPS)));
         s.message(Msg::End(1), t);
         s.message(Msg::Off, t);
-        assert_eq!(s.take_level(), Some(None));
+        assert_eq!(s.take_level(true), Some(None));
+    }
+
+    #[test]
+    fn the_level_goes_to_the_menu_only_while_its_settings_are_open() {
+        let t = Instant::now();
+        let mut s = Sender::new(t);
+        let square: Vec<f32> = (0..4_800).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: square.clone() }, t);
+        assert_eq!(s.take_level(false), None, "closed: nothing, however it changes");
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: square.clone() }, t);
+        assert_eq!(s.take_level(false), None);
+        // Opened: the level as it is, though it did not change since.
+        assert_eq!(s.take_level(true), Some(Some(LEVEL_STEPS)));
+        assert_eq!(s.take_level(true), None);
+        // Closed and opened again with the level unchanged: given again.
+        assert_eq!(s.take_level(false), None);
+        assert_eq!(s.take_level(true), Some(Some(LEVEL_STEPS)));
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.0; 4_800] }, t);
+        assert_eq!(s.take_level(true), Some(Some(0)));
     }
 }

@@ -301,6 +301,8 @@ struct Running {
     menu_cursor: bool,
     /// Where the microphone's sender finds the session.
     mic_sessions: Arc<crate::mic::Sessions>,
+    /// The menu's settings are open: the sender sends the level only then.
+    mic_watched: Arc<AtomicBool>,
     /// To the microphone's sender thread, started with the first capture.
     mic_tx: Option<mpsc::SyncSender<crate::mic::Msg>>,
     /// The microphone, while it is captured.
@@ -499,6 +501,7 @@ impl App {
             custom_cursor: None,
             menu_cursor: false,
             mic_sessions,
+            mic_watched: Arc::new(AtomicBool::new(false)),
             mic_tx: None,
             mic_capture: None,
             mic_next_id: 0,
@@ -627,6 +630,7 @@ impl Running {
                 self.window.set_cursor_visible(self.host_cursor_visible);
             }
         }
+        self.mic_watched.store(self.menu.shows_level(), Ordering::Relaxed);
         self.overlay.draw(&self.menu.scene(), self.window.scale_factor());
     }
 
@@ -720,12 +724,13 @@ impl Running {
     fn mic_sender(&mut self) -> Option<mpsc::SyncSender<crate::mic::Msg>> {
         if self.mic_tx.is_none() {
             let (tx, rx) = crate::mic::channel();
-            let (sessions, proxy) = (self.mic_sessions.clone(), self.proxy.clone());
+            let (sessions, watched, proxy) = (self.mic_sessions.clone(), self.mic_watched.clone(), self.proxy.clone());
             // Not joined: it ends with the window, or with the process.
             let spawned = std::thread::Builder::new().name("mic-send".into()).spawn(move || {
                 // Sound sent late is heard late: ahead of background work.
                 unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-                crate::mic::run(rx, &sessions, &mut |level| proxy.send_event(UserEvent::MicLevel(level)).is_ok());
+                let show = &mut |level| proxy.send_event(UserEvent::MicLevel(level)).is_ok();
+                crate::mic::run(rx, &sessions, &watched, show);
             });
             if let Err(e) = spawned {
                 log!("cannot start the microphone's sender: {e}");
