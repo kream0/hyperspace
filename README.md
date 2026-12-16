@@ -400,9 +400,10 @@ travels inside the same encrypted session, directly or through a relay.
 - **Options:** `--mic off` turns it off; `--mic-device <NAME>` plays into
   another virtual microphone (the name shown under it in Sound settings);
   `--view-only` turns it off too.
-- **From the client:** this version's client window does not send its
-  microphone yet. `hyperspace-client --headless --mic-tone 440` sends a test
-  tone instead, to check the PC side.
+- **From the client:** the Mac switches its microphone on and off in the
+  window's menu (see [The microphone](#the-microphone)).
+  `hyperspace-client --headless --mic-tone 440` sends a test tone instead,
+  to check the PC side.
 
 ## With the monitor off
 
@@ -582,19 +583,28 @@ programs can record it as a microphone, for a voice message or a call. It
 is off at every start and the menu never remembers it. While it is off, the
 client opens no audio device and asks macOS nothing. The only difference on
 the wire is one more bit in its hello, which says it can send a microphone;
-the host's answer says whether it takes one.
+the host's answer says whether it takes one. The Mac side is compiled for
+macOS and its logic tested on Linux, but it has not yet run on a Mac.
 
-- **Turning it on:** open the settings (`Escape` twice then the *Menu*
-  button, or `Ctrl+Option+Cmd+M`) and click *Microphone*. A bar next to the
-  switch shows the level, so you can see that it hears you. Click again to
-  turn it off: capture stops at once; the last 100-150 ms already captured
-  still go out.
+To use it:
+
+1. On the PC, run `hyperspace-host --mic-setup` once (see
+   [Microphone](#microphone)).
+2. On the Mac, open the menu: `Escape` twice then the *Menu* button, or
+   `Ctrl+Option+Cmd+M`.
+3. Click *Microphone* to switch it on, before you press record in the
+   program on the PC: a program that is already recording keeps the
+   microphone it started with.
+4. The first time, macOS asks the terminal app that started the client for
+   the microphone permission (see below).
+
+- **The switch:** a bar next to it shows the level, so you can see that it
+  hears you. Click again to turn it off: capture stops at once; the last
+  100-150 ms already captured still go out.
 - **While it is on,** it always shows: with the menu hidden, a small red
   dot stays where the *Menu* button sits (the pointer over it stays on the
   Mac, like over the button, and a click opens the settings), and the
   window's title ends with *- microphone on*.
-- **Before you press record on the PC:** turn it on first. A program that
-  is already recording keeps the microphone it started with.
 - **The first time,** macOS asks whether the microphone may be used. The
   answer goes to the terminal app that started the client, not to
   hyperspace, and macOS remembers it. Terminal and iTerm2 are known to carry
@@ -621,15 +631,14 @@ line under the rows says why:
 | *Answer the macOS dialog…* | macOS is asking; the sound starts once you allow it |
 | *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
 | *This Mac does not allow the microphone…* | The Mac's administrator forbids it (a managed Mac): no setting of yours changes that |
-| *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
+| *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into (run `hyperspace-host --mic-setup` on the PC), or it runs with `--mic off` or `--view-only` |
 | *This Mac's microphone could not start.* | No input on this Mac, macOS could not open it, or its input changed too often; the client's log says why |
 
-On the PC, the host plays the sound into a virtual microphone (`--mic-device
-NAME`, by default *Steam Streaming Microphone*). While the switch is on,
-that microphone is the PC's recording default, through pauses in speech
-too (silence is sent as silence), and the previous default comes back when
-you turn it off or disconnect; `--mic-default keep` leaves the default
-alone. `--mic off` turns it off on the host.
+On the PC, the host plays the sound into a virtual microphone (by default
+*Steam Streaming Microphone*) and, unless told `--mic-default keep`, makes
+it the recording default while the sound comes, through pauses in speech
+too (silence is sent as silence). When the earlier defaults come back, and
+the host's options, are in [Microphone](#microphone).
 
 ### Options
 
@@ -730,9 +739,6 @@ side. The pipeline only runs while a client is connected.
 - No sound from the PC, file transfer or multi-monitor switching
   (`--display N` picks which monitor to stream). The clipboard carries text
   and images only (see [Copy and paste](#copy-and-paste)).
-- The host cannot play the Mac's microphone on Windows yet: it says
-  `mic: not available` and the menu says the PC has no virtual microphone
-  (see [The microphone](#the-microphone)).
 - With every monitor of the PC off, the picture needs the Parsec Virtual
   Display Driver, installed separately; without it the Mac shows a black
   screen (see [With the monitor off](#with-the-monitor-off)).
