@@ -328,8 +328,9 @@ impl Args {
             // Headless only too: the Mac app must never press keys on the
             // PC for a test.
             test_paste: self.headless && self.test_paste,
-            // The window does not send the microphone yet: only the
-            // headless test tone offers it.
+            // The window's first hello never offers the microphone: its
+            // menu asks for a new session (Control::Mic) the first time it
+            // is switched on. Only the headless test tone offers it at once.
             mic: self.headless && self.mic_tone.is_some(),
         }
     }
@@ -458,6 +459,8 @@ mod tests {
         assert!(a.session_options(60).test_paste);
     }
 
+    /// The window's hello stays as in 0.5.1 until the microphone is
+    /// switched on in its menu.
     #[test]
     fn the_mic_is_offered_by_the_headless_test_tone_only() {
         let mut a = Args::defaults();

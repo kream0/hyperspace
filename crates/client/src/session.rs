@@ -660,6 +660,10 @@ pub enum Control {
     Fps(u16),
     Codecs(u8),
     Clipboard(Setting),
+    /// Offer the microphone from now on: a new session, once. After that,
+    /// switching it off and on is the client's alone (bursts in the same
+    /// stream), so the hello stays as it is.
+    Mic,
 }
 
 impl Control {
@@ -670,6 +674,7 @@ impl Control {
             Control::Fps(f) => opts.fps = *f,
             Control::Codecs(c) => opts.codecs = *c,
             Control::Clipboard(s) => opts.clipboard = s.clone(),
+            Control::Mic => opts.mic = true,
         }
     }
 }
@@ -1048,6 +1053,7 @@ fn receive_loop(
                     BitratePlan::Reconnect => retune = true,
                     BitratePlan::Fixed => log!("bitrate set in the menu: this host keeps its own"),
                 },
+                Control::Mic if opts.mic => {}
                 _ => retune = true,
             }
             changes.push(c);
@@ -1452,11 +1458,19 @@ mod tests {
             test_paste: false,
             mic: false,
         };
-        for c in [Control::Bitrate(20_000), Control::Fps(30), Control::Codecs(1), Control::Clipboard(Setting::Off("test"))] {
+        let changes = [
+            Control::Bitrate(20_000),
+            Control::Fps(30),
+            Control::Codecs(1),
+            Control::Clipboard(Setting::Off("test")),
+            Control::Mic,
+        ];
+        for c in changes {
             c.apply(&mut opts);
         }
         assert_eq!((opts.bitrate_kbps, opts.fps, opts.codecs), (20_000, 30, 1));
         assert!(matches!(opts.clipboard, Setting::Off("test")));
+        assert!(opts.mic);
     }
 
     #[test]
