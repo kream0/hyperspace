@@ -477,7 +477,9 @@ out of the way while you control the PC.
   `Ctrl+Option+Cmd+M` opens and closes the settings directly, always.
 - **While the pointer is over the menu,** the mouse and keyboard stay on the
   Mac: nothing reaches the PC. When the pointer comes over the menu, or the
-  settings open, any key or button still held on the PC is released.
+  settings open, any key or button still held on the PC is released. A drag
+  that starts in the video stays the PC's until you let go, even across the
+  menu.
 - **Closing it:** `Escape`, the `×`, `Ctrl+Option+Cmd+M`, or a click in the
   video. A click in the video only closes the settings; with only the button
   showing, the click also reaches the PC. Typing with the pointer away from

@@ -867,7 +867,8 @@ impl Running {
                     MouseButton::Other(_) => return,
                 };
                 let down = state == ElementState::Pressed;
-                if !self.menu.button(b, down) {
+                // Never a release the PC got no press for.
+                if !self.menu.button(b, down) || (!down && self.buttons & (1 << b) == 0) {
                     return;
                 }
                 if down {

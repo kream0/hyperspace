@@ -375,6 +375,9 @@ pub struct Menu {
     /// The mouse buttons (bits by wire number) that went down on the menu:
     /// their release is the menu's too.
     captured: u8,
+    /// The mouse buttons whose press went to the PC: while one is held the
+    /// menu takes nothing, so a drag stays the PC's until it ends.
+    pc_buttons: u8,
     selected: Option<usize>,
     /// The keys (by the Mac's key code) whose press was the menu's: their
     /// repeats and their release are the menu's too.
@@ -407,6 +410,7 @@ impl Menu {
             touched: false,
             press: None,
             captured: 0,
+            pc_buttons: 0,
             selected: None,
             taken: Vec::new(),
             tap: DoubleTap::new(DOUBLE_ESCAPE),
@@ -523,8 +527,14 @@ impl Menu {
         self.shown = Shown::Open;
         self.tap.other();
         self.selected = None;
-        self.actions.push(Action::Release);
+        self.release();
         self.rehover();
+    }
+
+    /// The PC lets go of every key and button held there.
+    fn release(&mut self) {
+        self.pc_buttons = 0;
+        self.actions.push(Action::Release);
     }
 
     fn show_pill(&mut self, now: Instant) {
@@ -555,15 +565,17 @@ impl Menu {
         (PANEL_W, HEADER_H + STATS_H + ROWS.len() as f64 * ROW_H + HINT_H)
     }
 
-    /// Whether the pointer is over the menu, now that something moved.
-    /// When the menu takes the mouse, the PC lets go of what was held. The
-    /// row under the pointer is the selected one; off the panel, none is.
+    /// Whether the pointer is over the menu, now that something moved;
+    /// never while a button pressed in the video is held. When the menu
+    /// takes the mouse, the PC lets go of what was held. The row under the
+    /// pointer is the selected one; off the panel, none is.
     fn rehover(&mut self) {
         let held = self.holds_pointer();
-        self.hover = matches!((self.pointer, self.box_rect()), (Some(p), Some(r)) if r.contains(p));
+        self.hover =
+            self.pc_buttons == 0 && matches!((self.pointer, self.box_rect()), (Some(p), Some(r)) if r.contains(p));
         self.touched |= self.hover;
         if self.holds_pointer() && !held {
-            self.actions.push(Action::Release);
+            self.release();
         }
         if !self.hover {
             self.selected = None;
@@ -613,12 +625,18 @@ impl Menu {
     }
 
     /// A mouse button (by its wire number) went down or up at the pointer.
-    /// True: it goes to the PC.
+    /// True: it goes to the PC. A release goes where its press went, and
+    /// nowhere when the PC got no press for it.
     pub fn button(&mut self, button: u8, down: bool) -> bool {
         let bit = 1u8 << button.min(7);
         if !down {
-            if self.captured & bit == 0 {
+            if self.pc_buttons & bit != 0 {
+                self.pc_buttons &= !bit;
+                self.rehover();
                 return true;
+            }
+            if self.captured & bit == 0 {
+                return false;
             }
             self.captured &= !bit;
             if button == 0 {
@@ -629,7 +647,8 @@ impl Menu {
             self.rehover();
             return false;
         }
-        if self.shown == Shown::Hidden {
+        if self.shown == Shown::Hidden || self.pc_buttons != 0 {
+            self.pc_buttons |= bit;
             return true;
         }
         if self.holds_pointer() {
@@ -645,6 +664,8 @@ impl Menu {
         self.hide();
         if open {
             self.captured |= bit;
+        } else {
+            self.pc_buttons |= bit;
         }
         !open
     }
@@ -676,6 +697,7 @@ impl Menu {
             self.actions.push(Action::Moved);
         }
         self.captured = 0;
+        self.pc_buttons = 0;
         self.taken.clear();
     }
 
@@ -1069,8 +1091,8 @@ mod tests {
         assert!(!m.key_down(code(MenuKey::Other), MenuKey::Other, false, t));
         assert!(!m.key_down(code(MenuKey::Modifier), MenuKey::Modifier, false, t));
         assert!(!m.wheel());
-        // A button pressed before the pointer came keeps going to the PC.
-        assert!(m.button(1, false));
+        // A release the PC got no press for goes nowhere.
+        assert!(!m.button(1, false));
         // A right click on the pill is the menu's, down and up.
         assert!(!m.button(1, true));
         assert!(!m.button(1, false));
@@ -1108,7 +1130,65 @@ mod tests {
         assert!(!m.key_down(code(MenuKey::Escape), MenuKey::Escape, false, t));
         assert_eq!(m.shown(), Shown::Hidden);
         assert!(!m.button(2, false));
-        assert!(m.button(2, false));
+        assert!(!m.button(2, false), "never a release the PC got no press for");
+    }
+
+    #[test]
+    fn a_drag_from_the_video_stays_the_pc_s_across_the_menu() {
+        let t = Instant::now();
+        let mut m = menu();
+        // Pressed in the video; Escape twice shows the pill during the drag.
+        m.pointer_moved((10.0, 700.0));
+        assert!(m.button(0, true));
+        show_pill(&mut m, t);
+        m.pointer_moved(centre(m.box_rect().unwrap()));
+        assert!(!m.holds_pointer(), "the drag keeps the mouse on the PC");
+        assert!(m.take_actions().is_empty(), "nothing is let go on the PC");
+        assert!(m.wheel());
+        assert_eq!(m.scene().opacity, PILL_ALPHA);
+        // Another button goes to the PC too, down and up.
+        assert_eq!((m.button(1, true), m.button(1, false)), (true, true));
+        // Let go over the pill: one release, to the PC; then the pill has
+        // the mouse.
+        assert!(m.button(0, false));
+        assert!(m.holds_pointer());
+        assert_eq!(m.take_actions(), [Action::Release]);
+        assert!(!m.button(0, false));
+        assert_eq!(m.shown(), Shown::Pill);
+        // From the pill: a press in the video hides it and is the PC's, up
+        // to its release, wherever the pointer goes.
+        m.pointer_moved((10.0, 700.0));
+        assert!(m.button(0, true));
+        assert_eq!(m.shown(), Shown::Hidden);
+        assert!(m.button(0, false));
+        // The settings opened by Ctrl+Option+Cmd+M during a drag end it on
+        // the PC; its release then goes nowhere.
+        let mut m = menu();
+        m.pointer_moved((640.0, 100.0));
+        assert!(m.button(0, true));
+        m.toggle(KEY_M);
+        assert!(m.take_actions().contains(&Action::Release));
+        assert!(m.holds_pointer());
+        assert!(!m.button(0, false));
+    }
+
+    #[test]
+    fn a_release_the_pc_got_no_press_for_goes_nowhere() {
+        // Pressed on the settings, focus lost, let go in the video.
+        let mut m = menu();
+        m.toggle(KEY_M);
+        m.pointer_moved(centre(m.box_rect().unwrap()));
+        assert!(!m.button(0, true));
+        m.focus_lost();
+        m.pointer_moved((10.0, 700.0));
+        assert!(!m.button(0, false));
+        // Pressed outside the window, let go inside.
+        assert!(!m.button(1, false));
+        // Pressed in the video, focus lost: the PC let go of it then.
+        let mut m = menu();
+        assert!(m.button(0, true));
+        m.focus_lost();
+        assert!(!m.button(0, false));
     }
 
     #[test]
