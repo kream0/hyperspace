@@ -402,8 +402,9 @@ travels inside the same encrypted session, directly or through a relay.
   `--view-only` turns it off too.
 - **From the client:** the Mac switches its microphone on and off in the
   window's menu (see [The microphone](#the-microphone)).
-  `hyperspace-client --headless --mic-tone 440` sends a test tone instead,
-  to check the PC side.
+  To check the PC side without a Mac,
+  `hyperspace-client --headless --mic-tone 440` sends a test tone in place
+  of the microphone.
 
 ## With the monitor off
 
@@ -631,14 +632,14 @@ line under the rows says why:
 | *Answer the macOS dialog…* | macOS is asking; the sound starts once you allow it |
 | *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
 | *This Mac does not allow the microphone…* | The Mac's administrator forbids it (a managed Mac): no setting of yours changes that |
-| *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into (run `hyperspace-host --mic-setup` on the PC), or it runs with `--mic off` or `--view-only` |
+| *The PC did not take the microphone…* | Nothing to play it into (run `hyperspace-host --mic-setup` on the PC), its hyperspace is older than 0.6.0 (update it), or it runs with `--mic off` or `--view-only` |
 | *This Mac's microphone could not start.* | No input on this Mac, macOS could not open it, or its input changed too often; the client's log says why |
 
 On the PC, the host plays the sound into a virtual microphone (by default
 *Steam Streaming Microphone*) and, unless told `--mic-default keep`, makes
 it the recording default while the sound comes, through pauses in speech
-too (silence is sent as silence). When the earlier defaults come back, and
-the host's options, are in [Microphone](#microphone).
+too (silence is sent as silence). For the host's options, and when the
+earlier defaults come back, see [Microphone](#microphone).
 
 ### Options
 
