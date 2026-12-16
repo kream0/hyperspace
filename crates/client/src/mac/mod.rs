@@ -526,7 +526,7 @@ impl Running {
     fn begin_stop(&mut self, el: &ActiveEventLoop) {
         if self.stopping_since.is_none() {
             self.release_all();
-            self.mic_capture = None;
+            self.mic_stop();
             self.stop.store(true, Ordering::Relaxed);
             self.stopping_since = Some(Instant::now());
             // The network thread says goodbye to the host (and closes the
@@ -713,15 +713,26 @@ impl Running {
             }
             Err(e) => {
                 log!("the microphone could not start: {e}");
+                self.mic_off();
                 self.menu.set_mic(false);
                 self.menu.set_mic_note(Some(MicNote::Failed));
             }
         }
     }
 
+    /// The switch goes off, or the session ends: the capture stops and the
+    /// burst ends with its LAST packet. Only here: each end makes the host
+    /// put the PC's recording default back.
     fn mic_stop(&mut self) {
         if self.mic_capture.take().is_some() {
             log!("microphone off");
+        }
+        self.mic_off();
+    }
+
+    fn mic_off(&self) {
+        if let Some(tx) = &self.mic_tx {
+            let _ = tx.send(crate::mic::Msg::Off);
         }
     }
 
@@ -731,12 +742,14 @@ impl Running {
         if self.mic_capture.as_ref().is_none_or(|c| c.running()) {
             return;
         }
+        // The burst goes on through a new capture: the PC keeps its default.
         let lasted = self.mic_capture.take().map_or(Duration::ZERO, |c| c.started.elapsed());
         if lasted >= MIC_RESTART_AFTER {
             log!("the microphone stopped (its input changed?): starting it again");
             self.mic_start();
         } else {
             log!("the microphone stopped by itself");
+            self.mic_off();
             self.menu.set_mic(false);
             self.menu.set_mic_note(Some(MicNote::Failed));
         }
@@ -1025,7 +1038,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Ended { exit, decoded, presented } => {
-                r.mic_capture = None;
+                r.mic_stop();
                 if let Some(t) = r.net.take() {
                     let _ = t.join();
                 }
@@ -1085,7 +1098,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// the network thread has ended or after that wait: nothing to do then.
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         let Some(r) = self.running.as_mut() else { return };
-        r.mic_capture = None;
+        r.mic_stop();
         if r.net.as_ref().is_none_or(|t| t.is_finished()) {
             return;
         }

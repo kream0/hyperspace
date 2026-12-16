@@ -534,7 +534,8 @@ says whether it takes one.
 - **What is sent:** the Mac's default input, mixed down to mono, as 48 kHz
   16-bit samples: under 1 Mbit/s, only while the switch is on. If that input
   goes away (a headset unplugged), the client starts again on the new
-  default input (from the code; not yet tried on a Mac).
+  default input, and the PC keeps its default meanwhile (from the code; not
+  yet tried on a Mac).
 
 When the microphone cannot go to the PC, the switch goes back off and a
 line under the rows says why:
@@ -547,10 +548,11 @@ line under the rows says why:
 | *This Mac's microphone could not start.* | No input on this Mac, or macOS could not open it; the client's log says why |
 
 On the PC, the host plays the sound into a virtual microphone (`--mic-device
-NAME`, by default *Steam Streaming Microphone*). While it plays, that
-microphone is the PC's recording default, and the previous default comes
-back after; `--mic-default keep` leaves the default alone. `--mic off` turns
-it off on the host.
+NAME`, by default *Steam Streaming Microphone*). While the switch is on,
+that microphone is the PC's recording default, through pauses in speech
+too (silence is sent as silence), and the previous default comes back when
+you turn it off or disconnect; `--mic-default keep` leaves the default
+alone. `--mic off` turns it off on the host.
 
 ### Options
 
