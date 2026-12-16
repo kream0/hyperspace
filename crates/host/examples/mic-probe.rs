@@ -1,7 +1,9 @@
 //! Listens to the recording side of the virtual microphone, as any program
 //! that records would, to check what the host plays into it. Prints the
-//! PC's three recording defaults (device ids), then the level heard each
-//! second. The sound itself stays in memory: only levels are printed.
+//! PC's three recording defaults (device ids), then each second what was
+//! heard: the level of each channel, how much of the second had sound, and
+//! how many samples hit full scale. The sound itself stays in memory: only
+//! levels and counts are printed.
 //!
 //!     cargo run --example mic-probe -- [--device NAME] [--seconds N] [--ids-only]
 //!
@@ -115,19 +117,33 @@ mod probe {
         }
     }
 
-    /// Records for `seconds`, printing each second's level.
+    /// A tenth of a second at 48 kHz, in frames.
+    const TENTH: usize = SAMPLE_RATE as usize / 10;
+
+    /// Records for `seconds`, printing each second: the level of each of
+    /// the two channels, in how many tenths of the second there was sound,
+    /// the level while there was, and how many samples hit full scale.
+    /// Two channels, so that Windows mixing them into one cannot change
+    /// the level read.
     fn listen(dev: &IMMDevice, seconds: u32) -> Result<(), String> {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 1,
+            nChannels: 2,
             nSamplesPerSec: SAMPLE_RATE,
-            nAvgBytesPerSec: SAMPLE_RATE * 2,
-            nBlockAlign: 2,
+            nAvgBytesPerSec: SAMPLE_RATE * 4,
+            nBlockAlign: 4,
             wBitsPerSample: 16,
             cbSize: 0,
         };
         let (client, capture) = unsafe {
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
+            if let Ok(mix) = client.GetMixFormat() {
+                // A packed struct: its fields are copied out, not borrowed.
+                let m = mix.read_unaligned();
+                let (channels, bits, rate) = (m.nChannels, m.wBitsPerSample, m.nSamplesPerSec);
+                println!("the device's own format: {channels} channels, {bits}-bit, {rate} Hz");
+                CoTaskMemFree(Some(mix as *const _));
+            }
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -143,7 +159,8 @@ mod probe {
             (client, capture)
         };
         let started = Instant::now();
-        let mut level = Level::default();
+        let mut sec = Second::default();
+        let mut tenth: Vec<[i16; 2]> = Vec::with_capacity(TENTH);
         let mut second = 1;
         while second <= seconds {
             std::thread::sleep(Duration::from_millis(10));
@@ -154,21 +171,74 @@ mod probe {
                 }
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }.map_err(|e| e.to_string())?;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    (0..frames).for_each(|_| level.add(0));
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
+                let samples: &[i16] = if silent {
+                    &[]
                 } else {
-                    let samples = unsafe { std::slice::from_raw_parts(data.cast::<i16>(), frames as usize) };
-                    samples.iter().for_each(|&s| level.add(s));
+                    unsafe { std::slice::from_raw_parts(data.cast::<i16>(), frames as usize * 2) }
+                };
+                for i in 0..frames as usize {
+                    let frame = if silent { [0, 0] } else { [samples[2 * i], samples[2 * i + 1]] };
+                    sec.add(frame);
+                    tenth.push(frame);
+                    if tenth.len() == TENTH {
+                        sec.end_tenth(&tenth);
+                        tenth.clear();
+                    }
                 }
                 unsafe { capture.ReleaseBuffer(frames) }.map_err(|e| e.to_string())?;
             }
             if started.elapsed() >= Duration::from_secs(u64::from(second)) {
-                println!("{second:>3} s: {level} ({} samples)", level.samples());
-                level = Level::default();
+                println!("{second:>3} s: {sec}");
+                sec = Second::default();
                 second += 1;
             }
         }
         let _ = unsafe { client.Stop() };
         Ok(())
+    }
+
+    /// What one second of recording adds up to.
+    #[derive(Default)]
+    struct Second {
+        channel: [Level; 2],
+        /// Both channels, only the tenths that had sound in them.
+        sound: Level,
+        tenths: u32,
+        sounding: u32,
+        full_scale: u64,
+    }
+
+    impl Second {
+        fn add(&mut self, frame: [i16; 2]) {
+            for (level, s) in self.channel.iter_mut().zip(frame) {
+                level.add(s);
+                if s == i16::MAX || s == i16::MIN {
+                    self.full_scale += 1;
+                }
+            }
+        }
+
+        /// A tenth with sound in it: louder than -50 dBFS.
+        fn end_tenth(&mut self, tenth: &[[i16; 2]]) {
+            let mut level = Level::default();
+            tenth.iter().flatten().for_each(|&s| level.add(s));
+            self.tenths += 1;
+            if level.rms_dbfs().is_some_and(|db| db > -50.0) {
+                self.sounding += 1;
+                tenth.iter().flatten().for_each(|&s| self.sound.add(s));
+            }
+        }
+    }
+
+    impl std::fmt::Display for Second {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let [left, right] = &self.channel;
+            write!(f, "left {left}; right {right}; sound in {} of {} tenths", self.sounding, self.tenths)?;
+            if self.sounding > 0 {
+                write!(f, " ({} while sound)", self.sound)?;
+            }
+            write!(f, "; {} samples at full scale ({} frames)", self.full_scale, left.samples())
+        }
     }
 }
