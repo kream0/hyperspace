@@ -226,7 +226,10 @@ impl Row {
             }
             Row::Bitrate => "How much video the PC sends. Auto lets the PC choose. Applies at once, or by a quick reconnect.",
             Row::Fps => "Display follows this screen's refresh rate. Applies by a quick reconnect.",
-            Row::Codec => "Auto takes the best one the PC offers. Applies by a quick reconnect.",
+            Row::Codec => {
+                "Auto takes the best one the PC offers. Applies by a quick reconnect; if the PC refuses it, \
+                 the one before comes back."
+            }
             Row::Keys => "What the Command keys send to the PC. Applies at once.",
             Row::Clipboard => "Copy on one side, paste on the other. Applies by a quick reconnect.",
             Row::Fullscreen => "Also Ctrl+Option+Cmd+F.",
@@ -304,6 +307,24 @@ impl MicNote {
             }
             MicNote::NotTaken => "The PC has no virtual microphone ready: run hyperspace-host --mic-setup on the PC.",
             MicNote::Failed => "This Mac's microphone could not start.",
+        }
+    }
+}
+
+/// What the panel's top line says in place of the stats, for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    /// A change is on its way by a quick reconnect.
+    Applying,
+    /// The PC refused a change: the panel shows the settings from before it.
+    Refused,
+}
+
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Notice::Applying => "Applying the new settings\u{2026}",
+            Notice::Refused => "The PC refused the change: settings put back.",
         }
     }
 }
@@ -387,6 +408,7 @@ pub struct Menu {
     fixed_bitrate: bool,
     stats: String,
     dropped: Option<u64>,
+    notice: Option<Notice>,
     /// The microphone switch: on while the microphone goes to the PC, or is
     /// on its way there.
     mic: bool,
@@ -417,6 +439,7 @@ impl Menu {
             fixed_bitrate: false,
             stats: String::new(),
             dropped: None,
+            notice: None,
             mic: false,
             mic_note: None,
             mic_level: None,
@@ -486,6 +509,27 @@ impl Menu {
     pub fn session(&mut self, fixed_bitrate: bool) {
         self.fixed_bitrate = fixed_bitrate;
         self.dropped = None;
+        if self.notice == Some(Notice::Applying) {
+            self.notice = None;
+        }
+    }
+
+    /// A change is on its way by a quick reconnect: the top line says so
+    /// until the next session starts.
+    pub fn applying(&mut self) {
+        self.notice = Some(Notice::Applying);
+    }
+
+    /// The PC refused changes: `keys` go back to their values in `before`,
+    /// and the top line says so until the next change, or until the panel
+    /// is closed.
+    pub fn refused(&mut self, keys: &[Key], before: &Prefs) {
+        for &key in keys {
+            self.prefs.set_from(before, key);
+        }
+        if !keys.is_empty() {
+            self.notice = Some(Notice::Refused);
+        }
     }
 
     /// The last second's statistics, for the panel's top line.
@@ -547,6 +591,9 @@ impl Menu {
     fn hide(&mut self) {
         if self.press.take().is_some_and(|p| p.dragging) {
             self.actions.push(Action::Moved);
+        }
+        if self.shown == Shown::Open && self.notice == Some(Notice::Refused) {
+            self.notice = None;
         }
         self.shown = Shown::Hidden;
         self.hover = false;
@@ -834,6 +881,9 @@ impl Menu {
             Row::Shortcut => p.shortcut = cycle(&[Shortcut::DoubleEscape, Shortcut::Off], p.shortcut, forward),
             Row::Microphone | Row::Disconnect => {}
         }
+        if self.notice == Some(Notice::Refused) {
+            self.notice = None;
+        }
         self.actions.push(Action::Changed(key));
     }
 
@@ -900,8 +950,13 @@ impl Menu {
         }
         items.push(text(close, "\u{d7}", 16.0, DIM, Align::Center));
         items.push(line(HEADER_H));
-        let stats = if self.stats.is_empty() { "Waiting for the first second of video" } else { &self.stats };
-        items.push(text(at(HEADER_H, STATS_H), stats, 11.0, DIM, Align::Left));
+        let (top_line, color) = match self.notice {
+            Some(Notice::Refused) => (Notice::Refused.text(), DANGER),
+            Some(Notice::Applying) => (Notice::Applying.text(), TEXT),
+            None if self.stats.is_empty() => ("Waiting for the first second of video", DIM),
+            None => (self.stats.as_str(), DIM),
+        };
+        items.push(text(at(HEADER_H, STATS_H), top_line, 11.0, color, Align::Left));
         let top = HEADER_H + STATS_H;
         for (i, &row) in ROWS.iter().enumerate() {
             let y = top + i as f64 * ROW_H;
@@ -1567,5 +1622,73 @@ mod tests {
             assert!(texts.contains(&row.label()));
         }
         assert!(texts.contains(&"Auto") && texts.contains(&"Display") && texts.contains(&"Double Esc"));
+    }
+
+    /// The panel's top line, under the title: its text and colour.
+    fn top_line(m: &Menu) -> (String, Rgba) {
+        let y = m.box_rect().unwrap().y + HEADER_H;
+        m.scene()
+            .items
+            .into_iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, color, .. } if rect.y == y && rect.h == STATS_H => Some((text, color)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_quick_reconnect_shows_on_the_top_line_until_the_session_starts() {
+        let mut m = menu();
+        m.toggle(KEY_M);
+        assert_eq!(top_line(&m), ("Waiting for the first second of video".into(), DIM));
+        m.applying();
+        assert_eq!(top_line(&m), ("Applying the new settings\u{2026}".into(), TEXT));
+        // Closing the panel during it changes nothing.
+        m.toggle(KEY_M);
+        m.toggle(KEY_M);
+        assert_eq!(top_line(&m).0, "Applying the new settings\u{2026}");
+        m.session(false);
+        assert_eq!(top_line(&m), ("Waiting for the first second of video".into(), DIM));
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_and_says_so_until_the_next_change() {
+        let before = Prefs::default();
+        let mut m = menu();
+        m.toggle(KEY_M);
+        click_row(&mut m, Row::Codec, false);
+        click_row(&mut m, Row::Fps, false);
+        assert_ne!((m.prefs().codecs, m.prefs().fps), (before.codecs, before.fps));
+        m.take_actions();
+        // Only the codec went back: the frame rate was not part of it.
+        m.applying();
+        m.refused(&[Key::Codec], &before);
+        assert_eq!(m.prefs().codecs, before.codecs);
+        assert_ne!(m.prefs().fps, before.fps);
+        let refused = ("The PC refused the change: settings put back.".to_string(), DANGER);
+        assert_eq!(top_line(&m), refused);
+        // The session that follows, on the old settings, leaves the line.
+        m.session(false);
+        assert_eq!(top_line(&m), refused);
+        // The next change clears it.
+        click_row(&mut m, Row::Keys, false);
+        assert_eq!(top_line(&m).1, DIM);
+        // So does closing the panel.
+        m.refused(&[Key::Fps], &before);
+        assert_eq!((m.prefs().fps, top_line(&m)), (before.fps, refused.clone()));
+        m.toggle(KEY_M);
+        m.toggle(KEY_M);
+        assert_eq!(top_line(&m).1, DIM);
+        // Refused while the panel is away: it shows when it opens.
+        m.toggle(KEY_M);
+        m.refused(&[Key::Codec], &before);
+        m.toggle(KEY_M);
+        assert_eq!(top_line(&m), refused);
+        // Nothing went back (it was changed again since): no line.
+        m.toggle(KEY_M);
+        m.toggle(KEY_M);
+        m.refused(&[], &before);
+        assert_eq!(top_line(&m).1, DIM);
     }
 }

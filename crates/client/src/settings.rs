@@ -7,6 +7,7 @@
 
 use crate::keymap::Mode;
 use hyperspace_proto::{log, wire, Codec};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 pub const FILE_NAME: &str = "settings.txt";
@@ -62,6 +63,11 @@ impl Key {
             Key::MenuShortcut => "menu_shortcut",
             Key::MenuPosition => "menu_position",
         }
+    }
+
+    /// Part of the session: in use, and saved, only once the PC takes it.
+    pub fn in_session(self) -> bool {
+        matches!(self, Key::Bitrate | Key::Fps | Key::Codec | Key::Clipboard)
     }
 }
 
@@ -140,6 +146,21 @@ fn codec_mask(name: &str) -> Option<u8> {
 }
 
 impl Prefs {
+    /// Takes one setting from `from`.
+    pub fn set_from(&mut self, from: &Prefs, key: Key) {
+        match key {
+            Key::Bitrate => self.bitrate_kbps = from.bitrate_kbps,
+            Key::Fps => self.fps = from.fps,
+            Key::Codec => self.codecs = from.codecs,
+            Key::Keys => self.key_mode = from.key_mode,
+            Key::Clipboard => self.clipboard = from.clipboard,
+            Key::Fullscreen => self.fullscreen = from.fullscreen,
+            Key::TitleStats => self.title_stats = from.title_stats,
+            Key::MenuShortcut => self.shortcut = from.shortcut,
+            Key::MenuPosition => self.position = from.position,
+        }
+    }
+
     /// A setting as the file writes it.
     pub fn value(&self, key: Key) -> String {
         match key {
@@ -341,6 +362,78 @@ impl Pinned {
     }
 }
 
+/// The session's settings the menu sent and the session has not taken yet,
+/// in the order sent. Only what the session takes is saved: a change the PC
+/// refuses goes back, and never reaches the file.
+pub struct Unconfirmed {
+    /// The settings in use.
+    confirmed: Prefs,
+    /// Each change sent, with the menu's settings when it went.
+    sent: VecDeque<(Key, Prefs)>,
+}
+
+impl Unconfirmed {
+    pub fn new(in_use: Prefs) -> Unconfirmed {
+        Unconfirmed { confirmed: in_use, sent: VecDeque::new() }
+    }
+
+    /// The settings in use: what to save, and what a refused change goes
+    /// back to.
+    pub fn confirmed(&self) -> &Prefs {
+        &self.confirmed
+    }
+
+    /// A change of `key` went to the session; `menu` is the menu's settings.
+    pub fn sent(&mut self, key: Key, menu: &Prefs) {
+        self.sent.push_back((key, *menu));
+    }
+
+    /// A change of `key` the session did not need (it runs that way already).
+    /// With a change of the same key still on its way, this one rides with
+    /// it and false is returned; otherwise it is in use now: true, save it.
+    pub fn unsent(&mut self, key: Key, menu: &Prefs) -> bool {
+        match self.sent.iter_mut().rev().find(|(k, _)| *k == key) {
+            Some((_, p)) => {
+                p.set_from(menu, key);
+                false
+            }
+            None => {
+                self.confirmed.set_from(menu, key);
+                true
+            }
+        }
+    }
+
+    /// The next `n` changes sent are in use: the keys to save.
+    pub fn applied(&mut self, n: usize) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for (key, p) in self.take(n) {
+            self.confirmed.set_from(&p, key);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The next `n` changes sent were refused: the keys the menu puts back to
+    /// [`confirmed`](Self::confirmed). A key changed again since keeps its
+    /// newer value, still on its way.
+    pub fn refused(&mut self, n: usize) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for (key, _) in self.take(n) {
+            if !keys.contains(&key) && self.sent.iter().all(|(k, _)| *k != key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    fn take(&mut self, n: usize) -> Vec<(Key, Prefs)> {
+        self.sent.drain(..n.min(self.sent.len())).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +604,88 @@ mod tests {
         store.save(&p, &[Key::Fps]).unwrap();
         assert_eq!(store.load().fps, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_setting_copies_over_and_only_it() {
+        let from = Prefs {
+            bitrate_kbps: 12_500,
+            fps: 120,
+            codecs: Codec::H264.mask(),
+            key_mode: Mode::CmdAsAlt,
+            clipboard: false,
+            fullscreen: true,
+            title_stats: false,
+            shortcut: Shortcut::Off,
+            position: (0.25, 0.75),
+        };
+        for key in Key::ALL {
+            let mut p = Prefs::default();
+            p.set_from(&from, key);
+            for other in Key::ALL {
+                let want = if other == key { &from } else { &Prefs::default() };
+                assert_eq!(p.value(other), want.value(other), "{} from {}", other.name(), key.name());
+            }
+        }
+        let session: Vec<Key> = Key::ALL.into_iter().filter(|k| k.in_session()).collect();
+        assert_eq!(session, [Key::Bitrate, Key::Fps, Key::Codec, Key::Clipboard]);
+    }
+
+    #[test]
+    fn a_change_is_saved_once_the_session_takes_it() {
+        let mut u = Unconfirmed::new(Prefs::default());
+        let h264 = Prefs { codecs: Codec::H264.mask(), ..Prefs::default() };
+        u.sent(Key::Codec, &h264);
+        let both = Prefs { fps: 30, ..h264 };
+        u.sent(Key::Fps, &both);
+        // Nothing in use yet.
+        assert_eq!(*u.confirmed(), Prefs::default());
+        assert_eq!(u.applied(1), [Key::Codec]);
+        assert_eq!(*u.confirmed(), h264);
+        assert_eq!(u.applied(1), [Key::Fps]);
+        assert_eq!(*u.confirmed(), both);
+        // Nothing more on its way.
+        assert!(u.applied(1).is_empty());
+        assert!(u.refused(1).is_empty());
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_unless_changed_again() {
+        let mut u = Unconfirmed::new(Prefs::default());
+        let h264 = Prefs { codecs: Codec::H264.mask(), ..Prefs::default() };
+        let hevc = Prefs { codecs: Codec::Hevc.mask(), ..Prefs::default() };
+        u.sent(Key::Codec, &h264);
+        u.sent(Key::Clipboard, &Prefs { clipboard: false, ..h264 });
+        u.sent(Key::Codec, &hevc);
+        // The first two were refused: the clipboard goes back, the codec
+        // waits for its newer change.
+        assert_eq!(u.refused(2), [Key::Clipboard]);
+        assert_eq!(*u.confirmed(), Prefs::default());
+        assert_eq!(u.applied(1), [Key::Codec]);
+        assert_eq!(u.confirmed().codecs, Codec::Hevc.mask());
+        // The same key twice in one refusal: named once.
+        u.sent(Key::Fps, &Prefs { fps: 30, ..hevc });
+        u.sent(Key::Fps, &Prefs { fps: 60, ..hevc });
+        assert_eq!(u.refused(2), [Key::Fps]);
+        assert_eq!(u.confirmed().fps, 0);
+    }
+
+    #[test]
+    fn a_change_the_session_needs_not_hear_rides_with_one_on_its_way() {
+        let mut u = Unconfirmed::new(Prefs::default());
+        // Nothing on its way: in use at once.
+        assert!(u.unsent(Key::Fps, &Prefs { fps: 60, ..Prefs::default() }));
+        assert_eq!(u.confirmed().fps, 60);
+        // 30 goes out; back to 60 needs no word of its own, but waits for it.
+        u.sent(Key::Fps, &Prefs { fps: 30, ..Prefs::default() });
+        u.sent(Key::Fps, &Prefs { fps: 120, ..Prefs::default() });
+        assert!(!u.unsent(Key::Fps, &Prefs { fps: 0, ..Prefs::default() }));
+        assert_eq!(u.applied(2), [Key::Fps]);
+        assert_eq!(u.confirmed().fps, 0);
+        // Refused instead, it all goes back.
+        u.sent(Key::Fps, &Prefs { fps: 30, ..Prefs::default() });
+        assert!(!u.unsent(Key::Fps, &Prefs { fps: 60, ..Prefs::default() }));
+        assert_eq!(u.refused(1), [Key::Fps]);
+        assert_eq!(u.confirmed().fps, 0);
     }
 }
