@@ -565,8 +565,8 @@ impl Restarts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperspace_proto::mic::samples_for;
-    use hyperspace_proto::wire::{parse, Packet};
+    use hyperspace_proto::mic::{samples_for, MAX_PACKET_SAMPLES};
+    use hyperspace_proto::wire::{parse, Packet, MAX_DATAGRAM};
 
     /// A datagram whose packets hold 480 samples (10 ms).
     const DATAGRAM: usize = 1_200;
@@ -968,6 +968,37 @@ mod tests {
         // The one LAST is the switch's.
         assert_eq!(p.iter().filter(|p| p.last).count(), 1);
         assert!(p.last().is_some_and(|p| p.last && p.len == 0));
+    }
+
+    #[test]
+    fn no_packet_holds_more_than_the_host_takes_at_the_largest_datagram() {
+        let mut t = Instant::now();
+        let mut s = Sender::new(t);
+        let mut out = Vec::new();
+        let session = Some((7, MAX_DATAGRAM));
+        let x = sample_from_f32(0.1);
+        s.message(Msg::Begin(1), t);
+        s.message(Msg::Chunk { capture: 1, rate: 48_000.0, samples: vec![0.1; 4_801] }, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        // A restart: half a second of silence, then a buffer that does not
+        // fill its last packet.
+        s.message(Msg::End(1), t);
+        s.message(Msg::Begin(2), t);
+        run_for(&mut s, &mut t, 500, session, &mut out);
+        s.message(Msg::Chunk { capture: 2, rate: 48_000.0, samples: vec![0.1; 1_001] }, t);
+        s.message(Msg::End(2), t);
+        s.message(Msg::Off, t);
+        run_for(&mut s, &mut t, 30, session, &mut out);
+        assert!(!s.busy());
+        // sent() parses each packet, and the parser refuses one over the limit.
+        let p = sent(&out);
+        assert!(p.iter().all(|p| p.len <= MAX_PACKET_SAMPLES));
+        assert!(p.iter().any(|p| p.len == MAX_PACKET_SAMPLES));
+        assert!(continuous(&p));
+        let r = runs(&p);
+        assert_eq!(r.first(), Some(&(x, 4_801)));
+        assert!(r.iter().any(|&(v, n)| v == 0 && n >= 12_000));
+        assert!(r.last().is_some_and(|&(v, n)| v == x && n == 1_001));
     }
 
     #[test]
