@@ -51,3 +51,16 @@ NSString *hs_mic_tap_start(AVAudioEngine *engine, AVAudioFormat *format, AVAudio
     }
     return why;
 }
+
+// Removes the tap from the input's bus 0 and stops the engine: the capture
+// ends. Right after the input changed, either can raise; it ends anyway.
+void hs_mic_tap_stop(AVAudioEngine *engine) {
+    @try {
+        [engine.inputNode removeTapOnBus:0];
+    } @catch (...) {
+    }
+    @try {
+        [engine stop];
+    } @catch (...) {
+    }
+}

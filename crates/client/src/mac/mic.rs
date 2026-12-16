@@ -45,6 +45,8 @@ extern "C" {
         frames: u32,
         tap: AVAudioNodeTapBlock,
     ) -> *mut NSString;
+    /// Removes the tap from the input's bus 0 and stops the engine.
+    fn hs_mic_tap_stop(engine: &AVAudioEngine);
 }
 
 /// AVAuthorizationStatus: the person has not answered yet.
@@ -217,8 +219,7 @@ impl Drop for Capture {
         autoreleasepool(|_| unsafe {
             let observer: &AnyObject = (*self.observer).as_ref();
             NSNotificationCenter::defaultCenter().removeObserver(observer);
-            self.engine.inputNode().removeTapOnBus(0);
-            self.engine.stop();
+            hs_mic_tap_stop(&self.engine);
         });
         let _ = self.tx.send(Msg::End(self.id));
     }
