@@ -838,14 +838,15 @@ fn settle(changes: &mut Changes, opts: &mut Options) -> (Options, usize) {
 }
 
 /// Takes the window's waiting changes into `opts` before a connect, so its
-/// hello carries them all; returns how many.
-fn take_controls(handler: &mut dyn Handler, opts: &mut Options) -> usize {
-    let mut n = 0;
+/// hello carries them all; they join the `pending` ones. The failed connects
+/// (`attempts`) count from the last of them: the host never saw the changes
+/// in those before, so they are not the changes' failures.
+fn take_controls(handler: &mut dyn Handler, opts: &mut Options, pending: &mut usize, attempts: &mut u32) {
     while let Some(c) = handler.control() {
         c.apply(opts);
-        n += 1;
+        *pending += 1;
+        *attempts = 0;
     }
-    n
 }
 
 /// What follows a failed connect.
@@ -1471,7 +1472,7 @@ pub fn run_sessions(
             }
             if !fallen_back {
                 // Made while this connect was on its way: one hello for all.
-                pending += take_controls(handler, &mut opts);
+                take_controls(handler, &mut opts, &mut pending, &mut attempts);
             }
             let e = match try_connect(&opts, relay.as_deref_mut(), stop) {
                 Ok(c) => break Ok(c),
@@ -1729,10 +1730,49 @@ mod tests {
         use Control::*;
         let mut opts = options();
         let mut h = Window::with([Codecs(2), Fps(30)]);
-        assert_eq!(take_controls(&mut h, &mut opts), 2);
+        let (mut pending, mut attempts) = (1, 2);
+        take_controls(&mut h, &mut opts, &mut pending, &mut attempts);
         assert_eq!((opts.codecs, opts.fps), (2, 30));
+        assert_eq!((pending, attempts), (3, 0));
         assert!(h.waiting.is_empty());
-        assert_eq!(take_controls(&mut h, &mut opts), 0);
+        attempts = 1;
+        take_controls(&mut h, &mut opts, &mut pending, &mut attempts);
+        assert_eq!((pending, attempts), (3, 1));
+    }
+
+    #[test]
+    fn a_change_made_while_connecting_again_gets_its_own_tries() {
+        use Next::*;
+        let (mut opts, mut pending, mut attempts) = (options(), 0, 0);
+        let mut h = Window::default();
+        // As in `run_sessions`: one connect, the changes taken first.
+        let mut fail = |h: &mut Window, refused: bool| {
+            take_controls(h, &mut opts, &mut pending, &mut attempts);
+            attempts += 1;
+            after_failure(refused, pending > 0, attempts)
+        };
+        // The link is lost; the PC does not answer, twice.
+        assert_eq!(fail(&mut h, false), Retry);
+        assert_eq!(fail(&mut h, false), Retry);
+        // A change made then: the PC never saw it, so it is not put back
+        // after the next failure, but after as many as any connect gets.
+        h.waiting.push_back(Control::Fps(30));
+        for _ in 1..RETRY_ATTEMPTS {
+            assert_eq!(fail(&mut h, false), Retry);
+        }
+        assert_eq!(fail(&mut h, false), FallBack);
+        // A refusal puts it back at once, whatever came before.
+        let (mut opts, mut pending, mut attempts) = (options(), 0, 0);
+        let mut h = Window::default();
+        let mut fail = |h: &mut Window, refused: bool| {
+            take_controls(h, &mut opts, &mut pending, &mut attempts);
+            attempts += 1;
+            after_failure(refused, pending > 0, attempts)
+        };
+        assert_eq!(fail(&mut h, false), Retry);
+        assert_eq!(fail(&mut h, false), Retry);
+        h.waiting.push_back(Control::Codecs(1));
+        assert_eq!(fail(&mut h, true), FallBack);
     }
 
     #[test]
