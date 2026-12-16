@@ -98,9 +98,10 @@ enum UserEvent {
     /// The session took this many of the settings the menu sent, the
     /// oldest first.
     Applied(usize),
-    /// The PC refused this many of them, the oldest first: the session went
-    /// back to the settings it had before them.
-    Refused(usize),
+    /// This many of them did not take, the oldest first: the session went
+    /// back to the settings it had before them. With true the PC refused
+    /// them; with false it never answered.
+    Refused(usize, bool),
     /// The Mac's input changed: AVAudioEngine stopped this capture.
     MicChanged(u64),
 }
@@ -217,8 +218,8 @@ impl Handler for NetHandler {
         let _ = self.proxy.send_event(UserEvent::Applied(n));
     }
 
-    fn changes_refused(&mut self, n: usize) {
-        let _ = self.proxy.send_event(UserEvent::Refused(n));
+    fn changes_refused(&mut self, n: usize, refused: bool) {
+        let _ = self.proxy.send_event(UserEvent::Refused(n, refused));
     }
 
     fn idle(&mut self) {
@@ -868,12 +869,17 @@ impl Running {
         }
     }
 
-    /// The PC refused settings sent to the session: the menu shows them as
-    /// they were, and none of them is saved.
-    fn refused(&mut self, n: usize) {
+    /// Settings sent to the session did not take (`refused` by the PC, or
+    /// never answered): the menu shows them as they were, and none of them
+    /// is saved.
+    fn refused(&mut self, n: usize, refused: bool) {
         let keys = self.unconfirmed.refused(n);
         let before = *self.unconfirmed.confirmed();
-        self.menu.refused(&keys, &before);
+        if refused {
+            self.menu.refused(&keys, &before);
+        } else {
+            self.menu.unanswered(&keys, &before);
+        }
         if keys.contains(&Pref::Fps) {
             self.fps_sent = if before.fps == 0 { self.display_hz } else { before.fps };
         }
@@ -1155,7 +1161,7 @@ impl ApplicationHandler<UserEvent> for App {
                     r.save(key);
                 }
             }
-            UserEvent::Refused(n) => r.refused(n),
+            UserEvent::Refused(n, refused) => r.refused(n, refused),
             UserEvent::InputBlocked(blocked) => {
                 r.input_blocked = blocked;
                 r.retitle();

@@ -325,6 +325,9 @@ enum Notice {
     Applying,
     /// The PC refused a change: the panel shows the settings from before it.
     Refused,
+    /// The PC never answered a connect with a change (the link was down for
+    /// all its tries): the panel shows the settings from before it.
+    NoAnswer,
 }
 
 impl Notice {
@@ -332,7 +335,14 @@ impl Notice {
         match self {
             Notice::Applying => "Applying the new settings\u{2026}",
             Notice::Refused => "The PC refused the change: settings put back.",
+            Notice::NoAnswer => "No answer from the PC: settings put back.",
         }
+    }
+
+    /// A change went back: the line stays until the next change, or until
+    /// the panel is closed.
+    fn put_back(self) -> bool {
+        matches!(self, Notice::Refused | Notice::NoAnswer)
     }
 }
 
@@ -549,11 +559,21 @@ impl Menu {
     /// and the top line says so until the next change, or until the panel
     /// is closed.
     pub fn refused(&mut self, keys: &[Key], before: &Prefs) {
+        self.put_back(keys, before, Notice::Refused);
+    }
+
+    /// The PC never answered with changes: they go back as in
+    /// [`Menu::refused`], and the top line says it did not answer.
+    pub fn unanswered(&mut self, keys: &[Key], before: &Prefs) {
+        self.put_back(keys, before, Notice::NoAnswer);
+    }
+
+    fn put_back(&mut self, keys: &[Key], before: &Prefs, notice: Notice) {
         for &key in keys {
             self.prefs.set_from(before, key);
         }
         if !keys.is_empty() {
-            self.notice = Some(Notice::Refused);
+            self.notice = Some(notice);
         }
     }
 
@@ -631,7 +651,7 @@ impl Menu {
         if self.press.take().is_some_and(|p| p.dragging) {
             self.actions.push(Action::Moved);
         }
-        if self.shown == Shown::Open && self.notice == Some(Notice::Refused) {
+        if self.shown == Shown::Open && self.notice.is_some_and(Notice::put_back) {
             self.notice = None;
         }
         self.shown = Shown::Hidden;
@@ -932,7 +952,7 @@ impl Menu {
             Row::Shortcut => p.shortcut = cycle(&[Shortcut::DoubleEscape, Shortcut::Off], p.shortcut, forward),
             Row::Microphone | Row::Disconnect => {}
         }
-        if self.notice == Some(Notice::Refused) {
+        if self.notice.is_some_and(Notice::put_back) {
             self.notice = None;
         }
         self.actions.push(Action::Changed(key));
@@ -1011,7 +1031,7 @@ impl Menu {
         items.push(text(close, "\u{d7}", 16.0, DIM, Align::Center));
         items.push(line(HEADER_H));
         let (top_line, color) = match self.notice {
-            Some(Notice::Refused) => (Notice::Refused.text(), DANGER),
+            Some(n @ (Notice::Refused | Notice::NoAnswer)) => (n.text(), DANGER),
             Some(Notice::Applying) => (Notice::Applying.text(), TEXT),
             None if self.stats.is_empty() => ("Waiting for the first second of video", DIM),
             None => (self.stats.as_str(), DIM),
@@ -1845,6 +1865,34 @@ mod tests {
         m.toggle(KEY_M);
         m.refused(&[], &before);
         assert_eq!(top_line(&m).1, DIM);
+    }
+
+    #[test]
+    fn a_change_the_pc_never_answered_goes_back_without_blaming_it() {
+        let before = Prefs::default();
+        let mut m = menu();
+        m.toggle(KEY_M);
+        click_row(&mut m, Row::Codec, false);
+        m.take_actions();
+        m.applying();
+        // The link stayed down for all the change's tries: the PC never saw
+        // it, so it did not refuse it.
+        m.unanswered(&[Key::Codec], &before);
+        assert_eq!(m.prefs().codecs, before.codecs);
+        let unanswered = ("No answer from the PC: settings put back.".to_string(), DANGER);
+        assert_eq!(top_line(&m), unanswered);
+        // It goes as the refused line goes: with the next change...
+        click_row(&mut m, Row::Keys, false);
+        assert_eq!(top_line(&m).1, DIM);
+        // ...or when the panel closes.
+        m.unanswered(&[Key::Codec], &before);
+        assert_eq!(top_line(&m), unanswered);
+        m.toggle(KEY_M);
+        m.toggle(KEY_M);
+        assert_eq!(top_line(&m).1, DIM);
+        // A refusal after it says so, in its own words.
+        m.refused(&[Key::Codec], &before);
+        assert_eq!(top_line(&m), ("The PC refused the change: settings put back.".to_string(), DANGER));
     }
 
     #[test]

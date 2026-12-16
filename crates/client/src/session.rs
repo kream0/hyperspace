@@ -722,10 +722,11 @@ pub trait Handler {
     /// The next `n` changes taken from `control`, in the order taken, are in
     /// use: live in this session, or carried by a new session that is up.
     fn changes_applied(&mut self, _n: usize) {}
-    /// The next `n` changes taken from `control` did not take: the host
-    /// refused the session that carried them, and the next connect goes back
-    /// to the settings from before them.
-    fn changes_refused(&mut self, _n: usize) {}
+    /// The next `n` changes taken from `control` did not take, and the next
+    /// connect goes back to the settings from before them. `refused`: the
+    /// host refused the session that carried them; else no host answered,
+    /// connect after connect.
+    fn changes_refused(&mut self, _n: usize, _refused: bool) {}
 }
 
 /// A setting changed while a session runs (from the menu of the macOS window).
@@ -874,12 +875,13 @@ fn after_failure(refused: bool, changed: bool, attempts: u32) -> Next {
 
 /// The window's changes are going back: tells it about the `taken` ones, and
 /// any still waiting (made while they were on their way), which go back too.
-fn refuse_changes(handler: &mut dyn Handler, taken: usize) {
+/// `refused`: the host refused them, as opposed to never answering.
+fn refuse_changes(handler: &mut dyn Handler, taken: usize, refused: bool) {
     let mut n = taken;
     while handler.control().is_some() {
         n += 1;
     }
-    handler.changes_refused(n);
+    handler.changes_refused(n, refused);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1480,7 +1482,8 @@ pub fn run_sessions(
                 Err(e) => e,
             };
             attempts += 1;
-            match after_failure(matches!(e, Failed::Refused(_)), pending > 0, attempts) {
+            let refused = matches!(e, Failed::Refused(_));
+            match after_failure(refused, pending > 0, attempts) {
                 Next::Retry => {
                     log!("{}", e.text());
                     log!("connecting again");
@@ -1489,7 +1492,7 @@ pub fn run_sessions(
                 Next::FallBack => {
                     log!("{}", e.text());
                     log!("connecting again with the settings from before the change");
-                    refuse_changes(handler, std::mem::take(&mut pending));
+                    refuse_changes(handler, std::mem::take(&mut pending), refused);
                     opts = before.clone();
                     (fallen_back, attempts, at_once, wait) = (true, 0, true, RETRY_FIRST);
                 }
@@ -1647,7 +1650,7 @@ mod tests {
     struct Window {
         waiting: std::collections::VecDeque<Control>,
         applied: Vec<usize>,
-        refused: Vec<usize>,
+        refused: Vec<(usize, bool)>,
     }
 
     impl Window {
@@ -1671,8 +1674,8 @@ mod tests {
         fn changes_applied(&mut self, n: usize) {
             self.applied.push(n);
         }
-        fn changes_refused(&mut self, n: usize) {
-            self.refused.push(n);
+        fn changes_refused(&mut self, n: usize, refused: bool) {
+            self.refused.push((n, refused));
         }
     }
 
@@ -1745,34 +1748,47 @@ mod tests {
         use Next::*;
         let (mut opts, mut pending, mut attempts) = (options(), 0, 0);
         let mut h = Window::default();
-        // As in `run_sessions`: one connect, the changes taken first.
+        // As in `run_sessions`: one connect, the changes taken first; back
+        // to the old settings, the window is told why.
         let mut fail = |h: &mut Window, refused: bool| {
             take_controls(h, &mut opts, &mut pending, &mut attempts);
             attempts += 1;
-            after_failure(refused, pending > 0, attempts)
+            let next = after_failure(refused, pending > 0, attempts);
+            if next == FallBack {
+                refuse_changes(h, std::mem::take(&mut pending), refused);
+            }
+            next
         };
         // The link is lost; the PC does not answer, twice.
         assert_eq!(fail(&mut h, false), Retry);
         assert_eq!(fail(&mut h, false), Retry);
         // A change made then: the PC never saw it, so it is not put back
-        // after the next failure, but after as many as any connect gets.
+        // after the next failure, but after as many as any connect gets,
+        // and not as refused.
         h.waiting.push_back(Control::Fps(30));
         for _ in 1..RETRY_ATTEMPTS {
             assert_eq!(fail(&mut h, false), Retry);
         }
+        assert!(h.refused.is_empty());
         assert_eq!(fail(&mut h, false), FallBack);
-        // A refusal puts it back at once, whatever came before.
+        assert_eq!(h.refused, [(1, false)]);
+        // A refusal puts it back at once, whatever came before, as refused.
         let (mut opts, mut pending, mut attempts) = (options(), 0, 0);
         let mut h = Window::default();
         let mut fail = |h: &mut Window, refused: bool| {
             take_controls(h, &mut opts, &mut pending, &mut attempts);
             attempts += 1;
-            after_failure(refused, pending > 0, attempts)
+            let next = after_failure(refused, pending > 0, attempts);
+            if next == FallBack {
+                refuse_changes(h, std::mem::take(&mut pending), refused);
+            }
+            next
         };
         assert_eq!(fail(&mut h, false), Retry);
         assert_eq!(fail(&mut h, false), Retry);
         h.waiting.push_back(Control::Codecs(1));
         assert_eq!(fail(&mut h, true), FallBack);
+        assert_eq!(h.refused, [(1, true)]);
     }
 
     #[test]
@@ -1794,9 +1810,12 @@ mod tests {
     #[test]
     fn changes_still_waiting_go_back_with_the_refused_ones() {
         let mut h = Window::with([Control::Fps(30)]);
-        refuse_changes(&mut h, 2);
-        assert_eq!(h.refused, [3]);
+        refuse_changes(&mut h, 2, true);
+        assert_eq!(h.refused, [(3, true)]);
         assert!(h.waiting.is_empty());
+        let mut h = Window::with([Control::Fps(30)]);
+        refuse_changes(&mut h, 1, false);
+        assert_eq!(h.refused, [(2, false)]);
     }
 
     #[test]
