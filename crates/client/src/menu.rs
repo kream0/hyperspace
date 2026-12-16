@@ -292,6 +292,8 @@ pub enum MicNote {
     Asking,
     /// macOS said no, now or before.
     Refused,
+    /// The Mac's administrator forbids the microphone.
+    Restricted,
     /// The session's host did not take it.
     NotTaken,
     /// The Mac's microphone could not start.
@@ -305,6 +307,7 @@ impl MicNote {
             MicNote::Refused => {
                 "macOS refused microphone access: allow your terminal in System Settings > Privacy & Security > Microphone."
             }
+            MicNote::Restricted => "This Mac does not allow the microphone: its administrator forbids it.",
             MicNote::NotTaken => "The PC has no virtual microphone ready: run hyperspace-host --mic-setup on the PC.",
             MicNote::Failed => "This Mac's microphone could not start.",
         }
@@ -1453,6 +1456,10 @@ mod tests {
         assert!(m.hint().contains("before you press record on the PC"));
         m.set_mic_note(Some(MicNote::NotTaken));
         assert!(m.hint().contains("no virtual microphone ready: run hyperspace-host --mic-setup on the PC"));
+        // A Mac whose administrator forbids it: no advice about the terminal.
+        m.set_mic_note(Some(MicNote::Restricted));
+        assert!(m.hint().starts_with("This Mac does not allow the microphone"));
+        assert!(!m.hint().contains("terminal"));
         m.set_mic_note(None);
         assert_eq!(m.hint(), Row::Microphone.help());
     }

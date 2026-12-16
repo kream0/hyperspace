@@ -647,6 +647,11 @@ impl Running {
                 self.menu.set_mic(false);
                 self.menu.set_mic_note(Some(MicNote::Refused));
             }
+            mic::Access::Restricted => {
+                log!("this Mac does not allow the microphone: its administrator forbids it");
+                self.menu.set_mic(false);
+                self.menu.set_mic_note(Some(MicNote::Restricted));
+            }
             mic::Access::Unavailable => {
                 log!("the microphone cannot be used: no AVFoundation");
                 self.menu.set_mic(false);

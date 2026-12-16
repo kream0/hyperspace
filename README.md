@@ -557,6 +557,7 @@ line under the rows says why:
 | --- | --- |
 | *Answer the macOS dialog…* | macOS is asking; the sound starts once you allow it |
 | *macOS refused microphone access…* | macOS said no, now or before: allow the terminal app in System Settings, then turn the switch on again |
+| *This Mac does not allow the microphone…* | The Mac's administrator forbids it (a managed Mac): no setting of yours changes that |
 | *The PC has no virtual microphone ready…* | The host did not take it: nothing to play it into, or it runs with `--mic off` or `--view-only` |
 | *This Mac's microphone could not start.* | No input on this Mac, or macOS could not open it; the client's log says why |
 

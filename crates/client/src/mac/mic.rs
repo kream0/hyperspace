@@ -31,6 +31,8 @@ extern "C" {
 
 /// AVAuthorizationStatus: the person has not answered yet.
 const NOT_DETERMINED: isize = 0;
+/// AVAuthorizationStatus: a rule of the Mac's administrator forbids it.
+const RESTRICTED: isize = 1;
 /// AVAuthorizationStatus: the microphone may be used.
 const AUTHORIZED: isize = 3;
 
@@ -39,8 +41,11 @@ pub enum Access {
     Granted,
     /// Never asked: asking shows macOS's dialog.
     Undecided,
-    /// Refused, or not allowed by the Mac's administrator.
+    /// Refused in macOS's dialog or in System Settings.
     Refused,
+    /// Forbidden on this Mac by its administrator: no setting of the
+    /// person's changes it.
+    Restricted,
     /// AVFoundation is not there to ask.
     Unavailable,
 }
@@ -55,6 +60,7 @@ pub fn access() -> Access {
     match status {
         AUTHORIZED => Access::Granted,
         NOT_DETERMINED => Access::Undecided,
+        RESTRICTED => Access::Restricted,
         _ => Access::Refused,
     }
 }
